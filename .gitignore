@@ -1,0 +1,11 @@
+target/
+dist/
+build/
+.nsh/
+node_modules/
+*.app
+*.dmg
+*.log
+.DS_Store
+.env
+.env.*
