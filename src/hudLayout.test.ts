@@ -6,6 +6,7 @@ import {
   barOpacity,
   flipPointer,
   hudOrigin,
+  hudVisible,
   PANEL_BAR_MAX,
   PANEL_BAR_MIN,
   panelBarHeight,
@@ -25,6 +26,20 @@ const EXTERNAL = { bounds: rect(1512, -200, 2560, 1440), visibleBounds: rect(151
 const SCREENS = [LAPTOP, EXTERNAL];
 
 describe("hud layout", () => {
+  test("the press is visible before audio; cancellation and error expiry hide it", () => {
+    for (const hudPosition of ["pointer", "bottom", "top"]) {
+      const visible = (phase: string, error?: string) => hudVisible({ phase, hudPosition, error });
+      expect(visible("recording")).toBe(true);
+      expect(visible("cancelling")).toBe(false);
+      expect(visible("error", "Open failed")).toBe(true);
+      expect(visible("error")).toBe(false);
+      expect(visible("idle")).toBe(false);
+    }
+    for (const phase of ["recording", "transcribing", "pasting", "error"]) {
+      expect(hudVisible({ phase, hudPosition: "hidden", error: "Open failed" })).toBe(false);
+    }
+  });
+
   test("pointer flips from Cocoa coordinates and picks its display", () => {
     expect(flipPointer({ x: 100, y: 982 }, SCREENS)).toEqual({ x: 100, y: 0 });
     const onExternal = flipPointer({ x: 2000, y: 1100 }, SCREENS);

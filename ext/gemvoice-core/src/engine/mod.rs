@@ -12,7 +12,7 @@ mod runner;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use crate::hex_import;
 use crate::history::{History, HistoryEntry};
 use crate::hotkey::KeyInput;
 use crate::keychain::{self, KeySource};
-use crate::platform::audio::{Levels, MicInfo, Recorder, list_inputs};
+use crate::platform::audio::{self, Levels, MicInfo, Recorder, list_inputs};
 use crate::platform::key_tap::KeyTap;
 use crate::platform::paste::{self, PasteOutcome};
 use crate::platform::{login, permissions};
@@ -40,7 +40,10 @@ use crate::vocab::{ImportSummary, MAX_TERMS, VocabEntry, VocabSource, Vocabulary
 
 /// Messages for the dictation thread.
 enum Command {
-    Key(KeyInput),
+    Key(KeyInput, Instant),
+    Opened { session: u64, result: Result<audio::Opened, String> },
+    MissingKey(u64),
+    MonitorFailed(Arc<AtomicBool>, String),
     Start,
     Stop,
     Toggle,
@@ -94,6 +97,7 @@ struct Shared {
     data: Mutex<Data>,
     view: Mutex<View>,
     version: AtomicU64,
+    wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
     levels: Arc<Levels>,
     file_cancel: Mutex<Arc<AtomicBool>>,
 }
@@ -108,8 +112,14 @@ impl Shared {
     }
 
     fn update_view(&self, f: impl FnOnce(&mut View)) {
-        f(&mut lock(&self.view));
-        self.bump();
+        {
+            let mut view = lock(&self.view);
+            f(&mut view);
+            self.bump();
+        }
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
     }
 
     fn settings(&self) -> Settings {
@@ -226,21 +236,35 @@ impl Engine {
             data: Mutex::new(data),
             view: Mutex::new(View::default()),
             version: AtomicU64::new(1),
+            wake: OnceLock::new(),
             levels: recorder.levels().clone(),
             file_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
         });
         let (tx, rx) = mpsc::channel();
         let runner = runner::Runner::new(shared.clone(), tx.clone(), recorder);
         let thread = std::thread::Builder::new().name("gemvoice-dictation".into()).spawn(move || runner.run(&rx)).ok();
-        let key_tx = Mutex::new(tx.clone());
+        let key_tx = tx.clone();
         let tap = KeyTap::start(Arc::new(move |input| {
-            let _ = lock(&key_tx).send(Command::Key(input));
+            let _ = key_tx.send(Command::Key(input, Instant::now()));
         }));
         Engine { shared, commands: tx, tap, thread: Mutex::new(thread) }
     }
 
     fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    /// Install one non-blocking notifier for the UI. Read the latest
+    /// snapshot on the UI executor, never from this callback.
+    pub fn on_view_change(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.shared.wake.set(Box::new(wake));
+    }
+
+    /// The main-queue presentation path needs no history, file or level data.
+    pub fn hud_state(&self) -> (Phase, HudPosition) {
+        let position = lock(&self.shared.data).settings.hud_position;
+        let phase = lock(&self.shared.view).phase;
+        (phase, position)
     }
 
     /// Increases on every change.
@@ -257,12 +281,15 @@ impl Engine {
 
     /// The current state with live levels.
     pub fn snapshot(&self) -> Snapshot {
+        // Read the version first. A concurrent edit may cause one extra
+        // refresh, never a stale view tagged with a newer version.
+        let version = self.version();
         let view = lock(&self.shared.view).clone();
         let data = lock(&self.shared.data);
         let levels = &self.shared.levels;
-        let live = view.phase == Phase::Recording || view.monitoring;
+        let live = if view.phase == Phase::Recording { view.recording_started.is_some() } else { view.monitoring };
         Snapshot {
-            version: self.version(),
+            version,
             phase: view.phase.as_str(),
             elapsed_ms: view.recording_started.map_or(0, |t| t.elapsed().as_millis() as u64),
             rms_dbfs: if live { levels.rms_dbfs() } else { crate::wav::FLOOR_DBFS },

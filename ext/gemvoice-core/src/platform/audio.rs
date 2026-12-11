@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
@@ -107,8 +107,25 @@ impl Levels {
     }
 }
 
+/// Submitted in FIFO order by the sole engine owner. Preflight (e.g.
+/// Keychain) and completion both run off the dictation and UI threads.
+pub(crate) struct Open {
+    pub device: Option<String>,
+    pub collect: bool,
+    pub requested: Instant,
+    pub cancelled: Arc<AtomicBool>,
+    pub preflight: Box<dyn FnOnce() -> bool + Send>,
+    pub reply: Box<dyn FnOnce(Result<Opened, String>) + Send>,
+}
+
+pub(crate) struct Opened {
+    pub device: String,
+    pub playing: Instant,
+}
+
 enum Command {
-    Start { device: Option<String>, collect: bool, reply: Sender<Result<String, String>> },
+    Start(Open),
+    Discard,
     Stop { reply: Sender<Option<Recording>> },
     Shutdown,
 }
@@ -149,20 +166,26 @@ impl Recorder {
         &self.levels
     }
 
-    /// Opens the device and starts recording; returns the device name.
-    pub fn start(&self, device: Option<String>) -> Result<String, String> {
-        self.open(device, true)
+    pub(crate) fn open(&self, request: Open) {
+        if let Err(mpsc::SendError(Command::Start(request))) = self.commands.send(Command::Start(request)) {
+            (request.reply)(Err("audio thread stopped".into()));
+        }
     }
 
-    /// Opens the device for the level meter only.
-    pub fn monitor(&self, device: Option<String>) -> Result<String, String> {
-        self.open(device, false)
+    /// Queued before any subsequent open, including a resumed meter.
+    pub(crate) fn discard(&self) {
+        let _ = self.commands.send(Command::Discard);
     }
 
-    fn open(&self, device: Option<String>, collect: bool) -> Result<String, String> {
-        let (reply, rx) = mpsc::channel();
-        self.commands.send(Command::Start { device, collect, reply }).map_err(|_| "audio thread stopped".to_owned())?;
-        rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "the microphone did not respond".to_owned())?
+    #[cfg(test)]
+    pub(crate) fn deferred() -> (Self, impl Fn() -> Option<Open>) {
+        let (commands, rx) = mpsc::channel();
+        let recorder = Recorder { commands, levels: Arc::new(Levels::new()), thread: None };
+        (recorder, move || match rx.try_recv().unwrap() {
+            Command::Start(request) => Some(request),
+            Command::Discard => None,
+            _ => panic!("unexpected audio command"),
+        })
     }
 
     /// Stops and closes the device; the recording when one was collected.
@@ -182,9 +205,16 @@ impl Drop for Recorder {
     }
 }
 
+struct Chunk {
+    samples: Vec<f32>,
+    first: Option<Instant>,
+}
+
 struct Active {
+    configured: Instant,
+    requested: Instant,
     stream: cpal::Stream,
-    chunks: Receiver<Vec<f32>>,
+    chunks: Receiver<Chunk>,
     collect: bool,
     buffer: Vec<f32>,
     sample_rate: u32,
@@ -197,7 +227,15 @@ impl Active {
         let cap = MAX_RECORDING_SECS as usize * self.sample_rate as usize * usize::from(self.channels);
         while let Ok(chunk) = self.chunks.try_recv() {
             if self.collect && self.buffer.len() < cap {
-                self.buffer.extend_from_slice(&chunk);
+                if let Some(first) = chunk.first {
+                    debug_log::event(
+                        "audio.first_sample",
+                        json!({
+                            "from_request_us": first.duration_since(self.requested).as_micros(),
+                        }),
+                    );
+                }
+                self.buffer.extend_from_slice(&chunk.samples);
             }
         }
     }
@@ -205,42 +243,71 @@ impl Active {
 
 fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
     let mut active: Option<Active> = None;
+    let mut cache = DeviceCache::default();
     loop {
-        let command = match commands.recv_timeout(Duration::from_millis(25)) {
-            Ok(command) => Some(command),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => Some(Command::Shutdown),
+        let command = if active.is_none() {
+            Some(commands.recv().unwrap_or(Command::Shutdown))
+        } else {
+            match commands.recv_timeout(Duration::from_millis(25)) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => Some(Command::Shutdown),
+            }
         };
         if let Some(current) = active.as_mut() {
             current.drain();
         }
         match command {
             None => {}
-            Some(Command::Start { device, collect, reply }) => {
-                // Close any previous stream on this thread before opening.
+            Some(Command::Discard) => {
                 drop(active.take());
                 levels.reset();
-                // Start the stream before answering, so a device that opens but will not
-                // play fails the recording instead of capturing silence.
-                let result = open_stream(device.as_deref(), collect, levels).and_then(|a| match a.stream.play() {
-                    Ok(()) => Ok(a),
-                    Err(e) => Err(format!("could not start the microphone: {e}")),
-                });
-                match &result {
-                    Ok(a) => debug_log::event(
-                        "audio.open",
-                        json!({
-                            "device": a.device,
-                            "requested": device,
-                            "collect": collect,
-                            "sample_rate": a.sample_rate,
-                            "channels": a.channels,
-                        }),
-                    ),
-                    Err(e) => debug_log::event("audio.open_failed", json!({ "requested": device, "error": e })),
+            }
+            Some(Command::Start(request)) => {
+                drop(active.take());
+                levels.reset();
+                let Open { device, collect, requested, cancelled, preflight, reply } = request;
+                let stale = || cancelled.load(Ordering::Acquire);
+                if stale() || !preflight() || stale() {
+                    continue;
                 }
-                let _ = reply.send(result.as_ref().map(|a| a.device.clone()).map_err(Clone::clone));
-                active = result.ok();
+                let begin = Instant::now();
+                let result = open_stream(device.as_deref(), collect, levels, requested, &mut cache);
+                let built = Instant::now();
+                if stale() {
+                    continue;
+                }
+                let result = result.and_then(|a| {
+                    a.stream.play().map_err(|e| format!("could not start the microphone: {e}"))?;
+                    Ok(a)
+                });
+                let playing = Instant::now();
+                if stale() {
+                    continue;
+                }
+                match result {
+                    Ok(a) => {
+                        reply(Ok(Opened { device: a.device.clone(), playing }));
+                        debug_log::event(
+                            "audio.open",
+                            json!({
+                                "collect": collect,
+                                "sample_rate": a.sample_rate, "channels": a.channels,
+                                "queue_preflight_us": begin.duration_since(requested).as_micros(),
+                                "lookup_config_us": a.configured.duration_since(begin).as_micros(),
+                                "build_us": built.duration_since(a.configured).as_micros(),
+                                "play_us": playing.duration_since(built).as_micros(),
+                                "from_request_us": playing.duration_since(requested).as_micros(),
+                            }),
+                        );
+                        active = Some(a);
+                    }
+                    Err(e) => {
+                        cache = DeviceCache::default();
+                        reply(Err(e));
+                        debug_log::event("audio.open_failed", json!({ "collect": collect }));
+                    }
+                }
             }
             Some(Command::Stop { reply }) => {
                 let failed = levels.failed();
@@ -272,31 +339,48 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
     }
 }
 
-fn find_device(host: &cpal::Host, id: Option<&str>) -> Option<cpal::Device> {
-    let wanted = id.and_then(|id| id.parse::<cpal::DeviceId>().ok()).and_then(|id| host.device_by_id(&id));
-    if id.is_some() && wanted.is_none() {
-        debug_log::event("audio.device_missing", json!({ "requested": id }));
+/// Only remember an explicitly selected device. A CoreAudio object ID
+/// can be recycled: re-read its UID before every reuse. Never cache a
+/// fallback, the system default, the stream, or the hardware format.
+#[derive(Default)]
+struct DeviceCache(Option<(cpal::Device, String)>);
+
+impl DeviceCache {
+    fn resolve(&mut self, id: Option<&str>) -> Result<(cpal::Device, String), String> {
+        let wanted = id.and_then(|s| s.parse::<cpal::DeviceId>().ok());
+        if let (Some(wanted), Some((device, name))) = (&wanted, &self.0)
+            && device.id().ok().as_ref() == Some(wanted)
+        {
+            return Ok((device.clone(), name.clone()));
+        }
+        self.0 = None;
+        let host = cpal::default_host();
+        let selected = wanted.and_then(|id| host.device_by_id(&id));
+        let cacheable = selected.is_some();
+        if id.is_some() && !cacheable {
+            debug_log::event("audio.device_missing", json!({}));
+        }
+        let device = selected.or_else(|| host.default_input_device()).ok_or("no microphone found")?;
+        let name = device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| "Microphone".into());
+        if cacheable {
+            self.0 = Some((device.clone(), name.clone()));
+        }
+        Ok((device, name))
     }
-    wanted.or_else(|| host.default_input_device())
 }
 
-fn open_stream(id: Option<&str>, collect: bool, levels: &Arc<Levels>) -> Result<Active, String> {
-    let host = cpal::default_host();
-    let device = find_device(&host, id).ok_or("no microphone found")?;
-    let name = device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| device.to_string());
+fn open_stream(
+    id: Option<&str>,
+    collect: bool,
+    levels: &Arc<Levels>,
+    requested: Instant,
+    cache: &mut DeviceCache,
+) -> Result<Active, String> {
+    let (device, name) = cache.resolve(id)?;
     let config = device.default_input_config().map_err(|e| format!("cannot read the microphone format: {e}"))?;
     let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
     let format = config.sample_format();
-    debug_log::event(
-        "audio.format",
-        json!({
-            "device": name,
-            "sample_format": format.to_string(),
-            "sample_rate": config.sample_rate(),
-            "channels": config.channels(),
-            "buffer": format!("{:?}", config.buffer_size()),
-        }),
-    );
+    let configured = Instant::now();
     let stream_config: cpal::StreamConfig = config.into();
     let stream = match format {
         SampleFormat::F32 => build::<f32>(&device, &stream_config, tx, levels),
@@ -308,6 +392,8 @@ fn open_stream(id: Option<&str>, collect: bool, levels: &Arc<Levels>) -> Result<
     }
     .map_err(|e| format!("cannot open the microphone: {e}"))?;
     Ok(Active {
+        requested,
+        configured,
         stream,
         chunks: rx,
         collect,
@@ -321,22 +407,28 @@ fn open_stream(id: Option<&str>, collect: bool, levels: &Arc<Levels>) -> Result<
 fn build<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    tx: SyncSender<Vec<f32>>,
+    tx: SyncSender<Chunk>,
     levels: &Arc<Levels>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample + Sample,
     f32: FromSample<T>,
 {
+    let mut first_buffer = true;
     let data_levels = levels.clone();
     let error_levels = levels.clone();
     device.build_input_stream::<T, _, _>(
         *config,
         move |data: &[T], _| {
+            if data.is_empty() {
+                return;
+            }
+            let first = first_buffer.then(Instant::now);
+            first_buffer = false;
             let chunk: Vec<f32> = data.iter().map(|s| f32::from_sample(*s)).collect();
             data_levels.rms_bits.store(rms_dbfs(&chunk).to_bits(), Ordering::Relaxed);
             data_levels.peak_bits.store(peak_dbfs(&chunk).to_bits(), Ordering::Relaxed);
-            if tx.try_send(chunk).is_err() {
+            if tx.try_send(Chunk { samples: chunk, first }).is_err() {
                 data_levels.dropped.fetch_add(1, Ordering::Relaxed);
             }
         },

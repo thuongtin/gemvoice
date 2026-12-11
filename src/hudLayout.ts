@@ -1,5 +1,12 @@
 // Pure geometry and waveform math for the floating HUD (no native calls, so they are unit tested headless).
 
+/** A press is visible even before there is a device, a level or a clock. */
+export function hudVisible(s: { phase: string; hudPosition: string; error?: string | null }): boolean {
+  if (s.hudPosition === "hidden") return false;
+  if (s.phase === "error") return Boolean(s.error);
+  return s.phase === "recording" || s.phase === "transcribing" || s.phase === "pasting";
+}
+
 /** A rectangle in top-left screen coordinates, as `displays()` reports them. */
 export interface Rect {
   origin: { x: number; y: number };

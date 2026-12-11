@@ -9,6 +9,7 @@ keywords = ["nshm"]
 [workspace]
 
 [dependencies]
+async-channel = "2.5"
 gemvoice-core = { path = "../gemvoice-core" }
 nsh-core = "0.9.0"
 
@@ -17,3 +18,9 @@ NSMicrophoneUsageDescription = "GemVoice records your voice while you hold the d
 
 [package.metadata.nsh.macos.entitlements]
 "com.apple.security.device.audio-input" = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSPanel", "NSResponder", "NSScreen", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSGeometry", "NSString"] }

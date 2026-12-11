@@ -11,6 +11,8 @@ import { Icon } from "./ui";
 export interface HudPillProps {
   /** The engine's phase (`recording`, `transcribing`, `pasting`, `error`). */
   phase: string;
+  /** The requested stream has started. */
+  ready: boolean;
   /** Recent levels (0..1), oldest first. */
   wave: number[];
   elapsedMs: number;
@@ -44,7 +46,9 @@ function Live(props: HudPillProps) {
         </>
       ) : (
         <>
-          {recording() ? <RecordingDot /> : <Spinner />}
+          {recording() ? (
+            props.ready ? <RecordingDot /> : <View class="h-3.5 w-3.5 rounded-full border-2 border-ink-3" />
+          ) : <Spinner />}
           {recording() ? <Waveform levels={props.wave} /> : <Shimmer />}
           {recording() ? (
             <Text class="w-8 text-right font-mono text-xs text-ink">{clock(props.elapsedMs)}</Text>
@@ -93,9 +97,6 @@ function Waveform(props: { levels: number[] }) {
           style={{
             height: barHeight(level, index),
             opacity: barOpacity(index),
-            transitionProperty: "height",
-            transitionDuration: 70,
-            transitionTimingFunction: "ease-out",
           }}
         />
       ))}

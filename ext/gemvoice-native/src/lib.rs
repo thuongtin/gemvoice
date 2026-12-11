@@ -1,9 +1,11 @@
 //! GemVoice's nshm: the TSX UI reaches the dictation engine of
 //! `gemvoice-core` only through the `GemVoice` module below.
 
+#[cfg(target_os = "macos")]
+mod hud;
 mod types;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -18,7 +20,7 @@ use nsh_core::prelude::*;
 
 pub use types::{Entry, FileJob, FileOutput, ImportReport, KeyInfo, Mic, Perms, Prefs, ScreenPoint, Status, Term};
 
-/// How often the status signal follows the engine.
+/// Continuous levels, the recording clock and tap health only.
 const PUMP_PERIOD: Duration = Duration::from_millis(50);
 
 /// How long quitting waits for the engine to restore volume.
@@ -43,7 +45,7 @@ fn read_launched_at_login() -> bool {
 thread_local! {
     /// The pump's task: dropping it would cancel it, so it is kept here
     /// for the life of the app.
-    static PUMP: RefCell<Option<Spawned<()>>> = const { RefCell::new(None) };
+    static PUMP: RefCell<Option<[Spawned<()>; 2]>> = const { RefCell::new(None) };
 }
 
 /// The engine shared by every window, started on first use with the data
@@ -74,23 +76,36 @@ fn start_pump(state: Signal<Status>) {
     if PUMP.with(|p| p.borrow().is_some()) {
         return;
     }
-    let seen = Cell::new(u64::MAX);
-    // Detached: the pump lives as long as the app, not the first caller.
-    let task = Owner::detached().run(|| {
-        set_interval(PUMP_PERIOD, move || {
-            let engine = engine();
-            let version = engine.version();
-            let (live, tap_changed) =
-                state.with(|s| (s.phase == "recording" || s.monitoring, s.key_tap_active != engine.key_tap_active()));
-            if version == seen.get() && !live && !tap_changed {
-                return;
-            }
-            seen.set(version);
-            let snapshot = engine.snapshot();
-            state.set(Status::from(&snapshot));
-        })
+    let (wake, changes) = async_channel::bounded(1);
+    engine().on_view_change(move || {
+        // A pending wake already covers every newer snapshot. Never queue
+        // snapshots: a delayed wake must not revive a cancelled recording.
+        #[cfg(target_os = "macos")]
+        hud::notify();
+        let _ = wake.try_send(());
     });
-    PUMP.with(|p| *p.borrow_mut() = Some(task));
+    let tasks = Owner::detached().run(|| {
+        let edges = spawn(async move {
+            while changes.recv().await.is_ok() {
+                refresh(state, false);
+            }
+        });
+        let meter = set_interval(PUMP_PERIOD, move || refresh(state, true));
+        [edges, meter]
+    });
+    PUMP.with(|p| *p.borrow_mut() = Some(tasks));
+}
+
+fn refresh(state: Signal<Status>, tick: bool) {
+    let engine = engine();
+    let changed = state.with(|s| {
+        s.version != engine.version() as f64
+            || s.key_tap_active != engine.key_tap_active()
+            || (tick && (s.phase == "recording" || s.monitoring))
+    });
+    if changed {
+        state.set(Status::from(&engine.snapshot()));
+    }
 }
 
 /// GemVoice's dictation engine: recording, transcription, history,
@@ -103,8 +118,8 @@ impl GemVoice {
     /// The engine's live status; updates by itself.
     pub async fn status() -> Signal<Status> {
         let state = global::<Status>();
-        state.set(Status::from(&engine().snapshot()));
         start_pump(state);
+        state.set(Status::from(&engine().snapshot()));
         state
     }
 
