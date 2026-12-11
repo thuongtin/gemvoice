@@ -42,11 +42,15 @@ pub(super) struct Runner {
     error_at: Option<Instant>,
     capture: Option<Capture>,
     monitor: bool,
+    /// The microphone pref the open stream uses; a change reopens the mic test.
+    microphone: Option<String>,
 }
 
 impl Runner {
     pub(super) fn new(shared: Arc<Shared>, tx: Sender<Command>, recorder: Recorder) -> Runner {
-        let hotkey = shared.settings().hotkey;
+        let settings = shared.settings();
+        let hotkey = settings.hotkey;
+        let microphone = settings.microphone;
         Runner {
             shared,
             tx,
@@ -59,6 +63,7 @@ impl Runner {
             error_at: None,
             capture: None,
             monitor: false,
+            microphone,
         }
     }
 
@@ -66,7 +71,12 @@ impl Runner {
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(command) => self.handle(command),
+                // A steady stream of commands (key events) must not starve the
+                // recording deadline and error timers, so they tick after each one.
+                Ok(command) => {
+                    self.handle(command);
+                    self.tick();
+                }
                 Err(RecvTimeoutError::Timeout) => self.tick(),
             }
         }
@@ -88,9 +98,15 @@ impl Runner {
             Command::Transcribed { session, result } => self.transcribed(session, *result),
             Command::Pasted { session, outcome } => self.pasted(session, outcome),
             Command::SettingsChanged => {
-                let hotkey = self.shared.settings().hotkey;
-                if self.matcher.hotkey() != hotkey {
-                    self.matcher.set_hotkey(hotkey);
+                let settings = self.shared.settings();
+                if self.matcher.hotkey() != settings.hotkey {
+                    self.matcher.set_hotkey(settings.hotkey);
+                }
+                if self.microphone != settings.microphone {
+                    self.microphone = settings.microphone;
+                    if self.monitor && self.machine.phase() != Phase::Recording {
+                        self.apply_monitor();
+                    }
                 }
                 self.publish();
             }
