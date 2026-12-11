@@ -188,7 +188,7 @@ impl Shared {
         let (next, out) = self.store.update_vocabulary(f).map_err(|e| format!("Could not save the vocabulary: {e}"))?;
         data.vocabulary = next;
         drop(data);
-        self.bump();
+        self.notify();
         Ok(out)
     }
 
@@ -200,7 +200,7 @@ impl Shared {
         self.store.save_history(&next).map_err(|e| format!("Could not save history: {e}"))?;
         data.history = next;
         drop(data);
-        self.bump();
+        self.notify();
         Ok(out)
     }
 

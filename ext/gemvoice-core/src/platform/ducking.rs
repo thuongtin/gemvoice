@@ -63,11 +63,9 @@ impl Journal {
             return;
         };
         let current = read();
-        if current == Some(ducked) && saved != ducked {
-            set(saved);
-        }
-        // An unreadable volume keeps the note for the next start.
-        if current.is_some() {
+        let restored = if current == Some(ducked) && saved != ducked { set(saved) } else { true };
+        // An unreadable volume or a failed restore keeps the note for the next start.
+        if current.is_some() && restored {
             self.clear();
         }
     }
@@ -262,6 +260,17 @@ mod tests {
             },
         );
         assert!(journal.pending(), "an unreadable volume keeps the note");
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_note_for_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::at(dir.path().join("duck.txt"));
+        journal.write(80, 24);
+        journal.recover(|| Some(24), |_| false);
+        assert!(journal.pending());
+        journal.recover(|| Some(24), |_| true);
+        assert!(!journal.pending());
     }
 
     #[test]
