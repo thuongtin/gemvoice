@@ -71,6 +71,28 @@ pub fn build_body(source: &AudioSource, options: &TranscribeOptions) -> Value {
             "fileData": { "mimeType": mime, "fileUri": uri }
         }),
     };
+    json!({
+        "contents": [{ "role": "user", "parts": [part] }],
+        "generationConfig": generation_config(options),
+    })
+}
+
+/// The serialized body of an inline request, byte for byte what
+/// [`build_body`] gives, without its intermediate copies: the audio is
+/// base64-encoded straight into the final buffer (one allocation of the
+/// exact size) instead of through a `Value` and a second serialization.
+pub fn inline_payload(mime: &str, data: &[u8], options: &TranscribeOptions) -> String {
+    let head =
+        format!(r#"{{"contents":[{{"role":"user","parts":[{{"inlineData":{{"mimeType":{},"data":""#, Value::from(mime));
+    let tail = format!(r#""}}}}]}}],"generationConfig":{}}}"#, generation_config(options));
+    let mut out = String::with_capacity(head.len() + data.len().div_ceil(3) * 4 + tail.len());
+    out.push_str(&head);
+    base64::engine::general_purpose::STANDARD.encode_string(data, &mut out);
+    out.push_str(&tail);
+    out
+}
+
+fn generation_config(options: &TranscribeOptions) -> Value {
     let mut config = serde_json::Map::new();
     match options.mode {
         Mode::Vocabulary => {
@@ -92,10 +114,7 @@ pub fn build_body(source: &AudioSource, options: &TranscribeOptions) -> Value {
     if !languages.is_empty() {
         config.insert("languageCodes".into(), json!(languages));
     }
-    json!({
-        "contents": [{ "role": "user", "parts": [part] }],
-        "generationConfig": { "audioTranscriptionConfig": Value::Object(config) },
-    })
+    json!({ "audioTranscriptionConfig": Value::Object(config) })
 }
 
 #[cfg(test)]
@@ -134,6 +153,21 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn inline_payload_is_the_same_json_as_build_body(
+            data in proptest::collection::vec(any::<u8>(), 0..2048),
+            mime in "[a-z]{1,8}/[a-z0-9.+-]{1,8}",
+            terms in proptest::collection::vec(".{0,12}", 0..8),
+            langs in proptest::collection::vec("[a-z]{2}", 0..3),
+            smart in any::<bool>(),
+        ) {
+            let options = TranscribeOptions { mode: Mode::Vocabulary, vocabulary: terms, language_codes: langs, smart };
+            let payload = inline_payload(&mime, &data, &options);
+            let parsed: Value = serde_json::from_str(&payload).expect("valid JSON");
+            let expected = build_body(&AudioSource::Inline { mime, data }, &options);
+            prop_assert_eq!(parsed, expected);
+        }
+
         #[test]
         fn vocabulary_never_mixes_with_diarization(
             terms in proptest::collection::vec(".{0,20}", 0..1200),

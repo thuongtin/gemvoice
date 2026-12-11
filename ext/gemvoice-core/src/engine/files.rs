@@ -9,9 +9,8 @@ use serde_json::json;
 
 use super::{Shared, lock};
 use crate::debug_log;
-use crate::gemini::{Client, ClientConfig, GeminiError, Mode, TranscribeOptions};
+use crate::gemini::{Mode, TranscribeOptions};
 use crate::history::EntryKind;
-use crate::keychain;
 use crate::storage::now_ms;
 use crate::transcribe::{FILE_EXTENSIONS, Outcome, to_srt, to_text, transcribe_path};
 
@@ -158,10 +157,10 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
                 }
             });
         };
-        let result = keychain::resolve()
-            .ok_or(GeminiError::MissingKey)
-            .and_then(|key| Client::new(key.secret, ClientConfig::default()))
-            .and_then(|client| transcribe_path(&client, &path, &options, &cancel, &progress));
+        let result = shared.client().and_then(|client| transcribe_path(&client, &path, &options, &cancel, &progress));
+        if let Err(error) = &result {
+            shared.note_error(error);
+        }
         match result {
             Ok(mut outcome) => {
                 let replaced = outcome.correct(&corrections);

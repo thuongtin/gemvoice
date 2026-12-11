@@ -14,10 +14,9 @@ use serde_json::json;
 use super::{Command, Shared};
 use crate::debug_log;
 use crate::dictation::{Action, action_for, escape_cancels};
-use crate::gemini::{Client, ClientConfig, GeminiError, Mode, TranscribeOptions};
+use crate::gemini::{GeminiError, Mode, TranscribeOptions};
 use crate::history::EntryKind;
 use crate::hotkey::{Capture, CaptureStep, KEY_ESCAPE, KeyInput, Matcher};
-use crate::keychain;
 use crate::platform::audio::{MAX_RECORDING_SECS, Open, Opened, Recorder, Recording};
 use crate::platform::ducking::Ducker;
 use crate::platform::paste::{self, PasteOutcome};
@@ -287,17 +286,24 @@ impl Runner {
         let session = self.machine.session();
         let tx = self.tx.clone();
         let preflight_tx = tx.clone();
+        let shared = self.shared.clone();
         self.recorder.open(Open {
             device: self.shared.settings().microphone,
             collect: true,
             requested: at,
             cancelled: self.cancel.clone(),
             preflight: Box::new(move || {
-                if keychain::resolve().is_none() {
-                    let _ = preflight_tx.send(Command::MissingKey(session));
-                    return false;
+                match shared.client() {
+                    Ok(client) => {
+                        // Refresh the pooled connection while the user is still speaking.
+                        std::thread::spawn(move || client.warm_up());
+                        true
+                    }
+                    Err(_) => {
+                        let _ = preflight_tx.send(Command::MissingKey(session));
+                        false
+                    }
                 }
-                true
             }),
             reply: Box::new(move |result| {
                 let _ = tx.send(Command::Opened { session, result });
@@ -391,6 +397,7 @@ impl Runner {
         let settings = self.shared.settings();
         let vocabulary = self.shared.active_terms();
         let corrections = self.shared.corrections();
+        let shared = self.shared.clone();
         std::thread::spawn(move || {
             let duration = duration_ms(recording.mono.len(), recording.sample_rate);
             let wav = dictation_wav(&recording.mono, recording.sample_rate);
@@ -412,20 +419,17 @@ impl Runner {
                     "smart": options.smart,
                 }),
             );
-            let result = keychain::resolve()
-                .ok_or(GeminiError::MissingKey)
-                .and_then(|key| Client::new(key.secret, ClientConfig::default()))
-                .and_then(|client| {
-                    let started = Instant::now();
-                    let transcript = client.transcribe_inline("audio/wav", wav, &options, &cancel)?;
-                    let latency = started.elapsed().as_millis() as u64;
-                    let mut outcome = Outcome::new(transcript, Mode::Vocabulary, Some(duration), latency);
-                    let replaced = outcome.correct(&corrections);
-                    if replaced > 0 {
-                        debug_log::event("dictation.sounds_like", json!({ "session": session, "replaced": replaced }));
-                    }
-                    Ok(outcome)
-                });
+            let result = shared.client().and_then(|client| {
+                let started = Instant::now();
+                let transcript = client.transcribe_inline("audio/wav", &wav, &options, &cancel)?;
+                let latency = started.elapsed().as_millis() as u64;
+                let mut outcome = Outcome::new(transcript, Mode::Vocabulary, Some(duration), latency);
+                let replaced = outcome.correct(&corrections);
+                if replaced > 0 {
+                    debug_log::event("dictation.sounds_like", json!({ "session": session, "replaced": replaced }));
+                }
+                Ok(outcome)
+            });
             log_result(session, &result);
             let _ = tx.send(Command::Transcribed { session, result: Box::new(result) });
         });
@@ -442,6 +446,7 @@ impl Runner {
         let outcome = match result {
             Err(GeminiError::Cancelled) => return,
             Err(e) => {
+                self.shared.note_error(&e);
                 if current {
                     self.fault(e.code(), e.to_string());
                 }

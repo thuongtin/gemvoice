@@ -33,6 +33,7 @@ impl Fixture {
             levels: recorder.levels().clone(),
             file_cancel: Mutex::new(Arc::new(false.into())),
             wake: OnceLock::new(),
+            client: Mutex::new(None),
         });
         assert!(shared.wake.set(Box::new(move || wake.send(()).unwrap())).is_ok());
         Self { runner: Runner::new(shared, tx, recorder), commands, audio: Box::new(audio), wakes }

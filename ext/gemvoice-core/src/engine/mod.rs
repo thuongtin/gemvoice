@@ -100,6 +100,9 @@ struct Shared {
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
     levels: Arc<Levels>,
     file_cancel: Mutex<Arc<AtomicBool>>,
+    /// One client (and so one TLS connection pool) for every request; it is
+    /// rebuilt only after the key changes or is rejected.
+    client: Mutex<Option<Arc<Client>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -124,6 +127,30 @@ impl Shared {
 
     fn settings(&self) -> Settings {
         lock(&self.data).settings.clone()
+    }
+
+    /// The shared client, resolving the key only when none is cached.
+    fn client(&self) -> Result<Arc<Client>, GeminiError> {
+        let mut slot = lock(&self.client);
+        if let Some(client) = slot.as_ref() {
+            return Ok(client.clone());
+        }
+        let key = keychain::resolve().ok_or(GeminiError::MissingKey)?;
+        let client = Arc::new(Client::new(key.secret, ClientConfig::default())?);
+        *slot = Some(client.clone());
+        Ok(client)
+    }
+
+    /// Forgets the cached client so the next request reads the key again.
+    fn drop_client(&self) {
+        *lock(&self.client) = None;
+    }
+
+    /// Drops the cached client when the server rejected its key.
+    fn note_error(&self, error: &GeminiError) {
+        if matches!(error, GeminiError::InvalidKey(_) | GeminiError::PermissionDenied(_) | GeminiError::MissingKey) {
+            self.drop_client();
+        }
     }
 
     fn active_terms(&self) -> Vec<String> {
@@ -239,6 +266,7 @@ impl Engine {
             wake: OnceLock::new(),
             levels: recorder.levels().clone(),
             file_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+            client: Mutex::new(None),
         });
         let (tx, rx) = mpsc::channel();
         let runner = runner::Runner::new(shared.clone(), tx.clone(), recorder);
@@ -470,9 +498,11 @@ impl Engine {
 
     /// Checks the API key against the model endpoint.
     pub fn test_connection(&self) -> Result<String, String> {
-        let key = keychain::resolve().ok_or_else(|| GeminiError::MissingKey.to_string())?;
-        let client = Client::new(key.secret, ClientConfig::default()).map_err(|e| e.to_string())?;
+        let client = self.shared.client().map_err(|e| e.to_string())?;
         let result = client.test_connection();
+        if let Err(error) = &result {
+            self.shared.note_error(error);
+        }
         debug_log::event(
             "gemini.test_connection",
             json!({ "ok": result.is_ok(), "error": result.as_ref().err().map(GeminiError::code) }),
@@ -499,6 +529,7 @@ impl Engine {
         let saved = keychain::save(raw).map_err(|e| e.to_string());
         debug_log::event("key.save", json!({ "ok": saved.is_ok() }));
         let masked = saved?;
+        self.shared.drop_client();
         self.shared.bump();
         Ok(masked)
     }
@@ -507,6 +538,7 @@ impl Engine {
     pub fn clear_key(&self) -> Result<(), String> {
         keychain::clear().map_err(|e| e.to_string())?;
         debug_log::event("key.clear", serde_json::Value::Null);
+        self.shared.drop_client();
         self.shared.bump();
         Ok(())
     }
