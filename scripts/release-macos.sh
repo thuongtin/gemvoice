@@ -31,9 +31,16 @@ notary_conf() {
   [ -f "$NOTARY_ENV" ] || return 0
   sed -n "s/^$1=//p" "$NOTARY_ENV" | tail -n 1
 }
-NOTARY_KEY="${GEMVOICE_NOTARY_KEY:-$(notary_conf GEMVOICE_NOTARY_KEY)}"
+# The key path and its id come from the same place: an id from notary.env
+# never pairs with a key path from the environment.
+if [ -n "${GEMVOICE_NOTARY_KEY:-}" ]; then
+  NOTARY_KEY="$GEMVOICE_NOTARY_KEY"
+  NOTARY_KEY_ID="${GEMVOICE_NOTARY_KEY_ID:-}"
+else
+  NOTARY_KEY="$(notary_conf GEMVOICE_NOTARY_KEY)"
+  NOTARY_KEY_ID="$(notary_conf GEMVOICE_NOTARY_KEY_ID)"
+fi
 NOTARY_ISSUER="${GEMVOICE_NOTARY_ISSUER:-$(notary_conf GEMVOICE_NOTARY_ISSUER)}"
-NOTARY_KEY_ID="${GEMVOICE_NOTARY_KEY_ID:-$(notary_conf GEMVOICE_NOTARY_KEY_ID)}"
 if [ -n "$NOTARY_KEY" ] && [ -z "$NOTARY_KEY_ID" ]; then
   NOTARY_KEY_ID="$(basename "$NOTARY_KEY" .p8 | sed -n 's/^AuthKey_//p')"
 fi
@@ -126,16 +133,27 @@ spctl --assess --type execute --verbose=2 "$APP"
 if [ "$INSTALL" = 1 ]; then
   echo "== install"
   # GemVoice answers a quit request by hiding in the menu bar (AppleScript
-  # gets "User canceled"), so end the installed copy with SIGTERM instead.
+  # gets "User canceled"), so end the installed copy with SIGTERM instead;
+  # the app stops its engine on SIGTERM, so ducked volume comes back. Only
+  # the copy in /Applications: a dev build or a VM's copy keeps running.
+  INSTALLED_BIN=/Applications/GemVoice.app/Contents/MacOS/GemVoice
+  installed_pids() {
+    for pid in $(pgrep -x GemVoice || true); do
+      [ "$(ps -o comm= -p "$pid" || true)" = "$INSTALLED_BIN" ] && echo "$pid"
+    done
+    return 0
+  }
   WAS_RUNNING=0
-  if pgrep -x GemVoice >/dev/null; then
+  PIDS="$(installed_pids)"
+  if [ -n "$PIDS" ]; then
     WAS_RUNNING=1
-    pkill -x GemVoice || true
+    # Word splitting is wanted: one pid per word.
+    for pid in $PIDS; do kill "$pid" 2>/dev/null || true; done
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-      pgrep -x GemVoice >/dev/null || break
+      [ -n "$(installed_pids)" ] || break
       sleep 1
     done
-    if pgrep -x GemVoice >/dev/null; then
+    if [ -n "$(installed_pids)" ]; then
       echo "release: GemVoice is still running, quit it from the menu bar item" >&2
       exit 1
     fi
