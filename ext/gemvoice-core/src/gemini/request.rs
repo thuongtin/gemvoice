@@ -87,12 +87,8 @@ pub fn build_body(source: &AudioSource, options: &TranscribeOptions) -> Value {
             config.insert("wordTimestamp".into(), json!(true));
         }
     }
-    let languages: Vec<&str> = options
-        .language_codes
-        .iter()
-        .map(|c| c.trim())
-        .filter(|c| !c.is_empty() && c.len() <= 35)
-        .collect();
+    let languages: Vec<&str> =
+        options.language_codes.iter().map(|c| c.trim()).filter(|c| !c.is_empty() && c.len() <= 35).collect();
     if !languages.is_empty() {
         config.insert("languageCodes".into(), json!(languages));
     }
@@ -111,10 +107,7 @@ mod tests {
     fn vocabulary_body_shape() {
         let body = build_body(
             &AudioSource::Inline { mime: "audio/wav".into(), data: vec![1, 2, 3] },
-            &TranscribeOptions {
-                vocabulary: vec![" Kubernetes ".into(), "kubernetes".into()],
-                ..Default::default()
-            },
+            &TranscribeOptions { vocabulary: vec![" Kubernetes ".into(), "kubernetes".into()], ..Default::default() },
         );
         let config = &body["generationConfig"]["audioTranscriptionConfig"];
         assert_eq!(config["customVocabulary"], json!(["Kubernetes"]));
@@ -126,7 +119,12 @@ mod tests {
     fn diarization_body_shape() {
         let body = build_body(
             &AudioSource::Uploaded { mime: "audio/mp3".into(), uri: "https://x/files/a".into() },
-            &TranscribeOptions { mode: Mode::Diarization, smart: true, vocabulary: vec!["x".into()], ..Default::default() },
+            &TranscribeOptions {
+                mode: Mode::Diarization,
+                smart: true,
+                vocabulary: vec!["x".into()],
+                ..Default::default()
+            },
         );
         let config = &body["generationConfig"]["audioTranscriptionConfig"];
         assert_eq!(config["diarization"], true);

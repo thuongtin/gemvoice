@@ -65,29 +65,21 @@ pub fn downmix(interleaved: &[f32], channels: usize) -> Vec<f32> {
         average_energy += f64::from(mean) * f64::from(mean);
         average.push(mean);
     }
-    let (strongest, strongest_energy) = channel_energy
-        .iter()
-        .copied()
-        .enumerate()
-        .fold((0, 0.0), |best, (index, energy)| {
+    let (strongest, strongest_energy) = channel_energy.iter().copied().enumerate().fold(
+        (0, 0.0),
+        |best, (index, energy)| {
             if energy > best.1 { (index, energy) } else { best }
-        });
+        },
+    );
     if strongest_energy <= 0.0 || average_energy >= strongest_energy * 0.5 {
         return average;
     }
-    interleaved
-        .chunks_exact(channels)
-        .map(|frame| sanitize_sample(frame[strongest]))
-        .collect()
+    interleaved.chunks_exact(channels).map(|frame| sanitize_sample(frame[strongest])).collect()
 }
 
 /// Replaces NaN/inf with silence and clamps to [-1, 1].
 fn sanitize_sample(sample: f32) -> f32 {
-    if sample.is_finite() {
-        sample.clamp(-1.0, 1.0)
-    } else {
-        0.0
-    }
+    if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 }
 }
 
 /// Resamples mono audio with linear interpolation, averaging the covered
@@ -124,10 +116,7 @@ pub fn resample(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
 
 /// Converts float samples to 16-bit PCM with clamping and rounding.
 pub fn to_i16(samples: &[f32]) -> Vec<i16> {
-    samples
-        .iter()
-        .map(|s| (sanitize_sample(*s) * f32::from(i16::MAX)).round() as i16)
-        .collect()
+    samples.iter().map(|s| (sanitize_sample(*s) * f32::from(i16::MAX)).round() as i16).collect()
 }
 
 /// RMS level of `samples` in dBFS, floored at [`FLOOR_DBFS`].
@@ -147,10 +136,7 @@ pub fn rms_dbfs(samples: &[f32]) -> f32 {
 
 /// Peak level of `samples` in dBFS, floored at [`FLOOR_DBFS`].
 pub fn peak_dbfs(samples: &[f32]) -> f32 {
-    let peak = samples
-        .iter()
-        .map(|s| f64::from(sanitize_sample(*s).abs()))
-        .fold(0.0, f64::max);
+    let peak = samples.iter().map(|s| f64::from(sanitize_sample(*s).abs())).fold(0.0, f64::max);
     amplitude_to_dbfs(peak)
 }
 
@@ -196,10 +182,7 @@ impl SilenceGate {
             return Err(Rejection::TooShort);
         }
         let frame = (rate as usize / 50).max(1);
-        let voiced_frames = samples
-            .chunks(frame)
-            .filter(|chunk| rms_dbfs(chunk) > self.threshold_dbfs)
-            .count() as u32;
+        let voiced_frames = samples.chunks(frame).filter(|chunk| rms_dbfs(chunk) > self.threshold_dbfs).count() as u32;
         let voiced_ms = voiced_frames * 20;
         if voiced_ms < self.min_voiced_ms { Err(Rejection::Silent) } else { Ok(voiced_ms) }
     }
@@ -258,9 +241,7 @@ pub fn decode_wav(bytes: &[u8]) -> Result<(WavInfo, Vec<i16>), WavError> {
             let sample_rate = u32::from_le_bytes(read4(bytes, body_start + 4));
             let bits = u16::from_le_bytes([bytes[body_start + 14], bytes[body_start + 15]]);
             if format != 1 || bits != 16 || channels == 0 {
-                return Err(WavError::Unsupported(format!(
-                    "format {format}, {bits} bits, {channels} channels"
-                )));
+                return Err(WavError::Unsupported(format!("format {format}, {bits} bits, {channels} channels")));
             }
             info = Some(WavInfo { sample_rate, channels, bits_per_sample: bits });
         } else if id == b"data" {
@@ -269,12 +250,8 @@ pub fn decode_wav(bytes: &[u8]) -> Result<(WavInfo, Vec<i16>), WavError> {
             if end < body_end && len != u32::MAX as usize {
                 return Err(WavError::Truncated);
             }
-            let samples = bytes[body_start..end]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| i16::from_le_bytes(*pair))
-                .collect();
+            let samples =
+                bytes[body_start..end].as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect();
             return Ok((info, samples));
         }
         cursor = body_end + (len & 1);
@@ -298,9 +275,7 @@ mod tests {
 
     fn sine(freq: f32, rate: u32, ms: u32, amplitude: f32) -> Vec<f32> {
         let n = (rate as u64 * u64::from(ms) / 1000) as usize;
-        (0..n)
-            .map(|i| amplitude * (2.0 * std::f32::consts::PI * freq * i as f32 / rate as f32).sin())
-            .collect()
+        (0..n).map(|i| amplitude * (2.0 * std::f32::consts::PI * freq * i as f32 / rate as f32).sin()).collect()
     }
 
     #[test]

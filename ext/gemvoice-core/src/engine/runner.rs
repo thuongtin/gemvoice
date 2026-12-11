@@ -294,7 +294,8 @@ impl Runner {
         let tx = self.tx.clone();
         let text = outcome.text;
         std::thread::spawn(move || {
-            let outcome = paste::deliver(&text, settings.paste_method == PasteMethod::Paste, settings.restore_clipboard);
+            let outcome =
+                paste::deliver(&text, settings.paste_method == PasteMethod::Paste, settings.restore_clipboard);
             let _ = tx.send(Command::Pasted { session, outcome });
         });
     }
@@ -306,7 +307,9 @@ impl Runner {
         let paste_wanted = self.shared.settings().paste_method == PasteMethod::Paste;
         let message = match outcome {
             PasteOutcome::Pasted => "Pasted",
-            PasteOutcome::Copied if paste_wanted => "Copied to the clipboard; allow Accessibility to paste automatically",
+            PasteOutcome::Copied if paste_wanted => {
+                "Copied to the clipboard; allow Accessibility to paste automatically"
+            }
             PasteOutcome::Copied => "Copied to the clipboard",
             PasteOutcome::Failed => "Could not use the clipboard",
         };

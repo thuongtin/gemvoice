@@ -147,12 +147,7 @@ impl Client {
             read_body(response)
         })?;
         let value: Value = serde_json::from_str(&body).map_err(|e| GeminiError::Decode(e.to_string()))?;
-        Ok(value
-            .get("displayName")
-            .or_else(|| value.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or(MODEL)
-            .to_owned())
+        Ok(value.get("displayName").or_else(|| value.get("name")).and_then(Value::as_str).unwrap_or(MODEL).to_owned())
     }
 
     /// Transcribes in-memory audio sent inline.
@@ -240,17 +235,15 @@ impl Client {
                 .header("content-type", "application/json")
                 .send(meta.as_bytes())
                 .map_err(transport_error)?;
-            let url = response
-                .headers()
-                .get("x-goog-upload-url")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
+            let url = response.headers().get("x-goog-upload-url").and_then(|v| v.to_str().ok()).map(str::to_owned);
             let status = response.status().as_u16();
             let body = read_body(response);
             match (url, body) {
                 (Some(url), Ok(_)) => Ok(url),
                 (_, Err(e)) => Err(e),
-                (None, Ok(_)) => Err(GeminiError::Decode(format!("upload start returned HTTP {status} without an upload URL"))),
+                (None, Ok(_)) => {
+                    Err(GeminiError::Decode(format!("upload start returned HTTP {status} without an upload URL")))
+                }
             }
         })?;
         if cancel.load(Ordering::SeqCst) {
@@ -293,7 +286,9 @@ impl Client {
             let value: Value = serde_json::from_str(&body).map_err(|e| GeminiError::Decode(e.to_string()))?;
             match value.get("state").and_then(Value::as_str).unwrap_or("ACTIVE") {
                 "ACTIVE" => return Ok(()),
-                "FAILED" => return Err(GeminiError::InvalidRequest("Gemini could not process the uploaded file".into())),
+                "FAILED" => {
+                    return Err(GeminiError::InvalidRequest("Gemini could not process the uploaded file".into()));
+                }
                 _ if Instant::now() > deadline => return Err(GeminiError::Timeout),
                 _ => {
                     for _ in 0..40 {
@@ -323,12 +318,7 @@ impl Client {
 
 fn read_body(mut response: ureq::http::Response<ureq::Body>) -> Result<String, GeminiError> {
     let status = response.status().as_u16();
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(RESPONSE_LIMIT)
-        .read_to_string()
-        .map_err(transport_error)?;
+    let body = response.body_mut().with_config().limit(RESPONSE_LIMIT).read_to_string().map_err(transport_error)?;
     if (200..300).contains(&status) { Ok(body) } else { Err(from_http(status, &body)) }
 }
 

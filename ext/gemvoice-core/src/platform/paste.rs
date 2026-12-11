@@ -40,7 +40,9 @@ fn snapshot(pasteboard: &NSPasteboard) -> Snapshot {
     Snapshot(
         items
             .iter()
-            .map(|item| item.types().to_vec().into_iter().filter_map(|t| item.dataForType(&t).map(|d| (t, d))).collect())
+            .map(|item| {
+                item.types().to_vec().into_iter().filter_map(|t| item.dataForType(&t).map(|d| (t, d))).collect()
+            })
             .collect(),
     )
 }
@@ -82,10 +84,9 @@ fn post_command_v() -> bool {
     let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
         return false;
     };
-    let (Ok(down), Ok(up)) = (
-        CGEvent::new_keyboard_event(source.clone(), KEY_V, true),
-        CGEvent::new_keyboard_event(source, KEY_V, false),
-    ) else {
+    let (Ok(down), Ok(up)) =
+        (CGEvent::new_keyboard_event(source.clone(), KEY_V, true), CGEvent::new_keyboard_event(source, KEY_V, false))
+    else {
         return false;
     };
     down.set_flags(CGEventFlags::CGEventFlagCommand);

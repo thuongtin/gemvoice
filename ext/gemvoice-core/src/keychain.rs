@@ -98,7 +98,8 @@ mod store {
     }
 
     pub fn write(secret: &str) -> Result<(), KeyError> {
-        set_generic_password(SERVICE, ACCOUNT, secret.as_bytes()).map_err(|e| KeyError::Keychain(format!("status {}", e.code())))
+        set_generic_password(SERVICE, ACCOUNT, secret.as_bytes())
+            .map_err(|e| KeyError::Keychain(format!("status {}", e.code())))
     }
 
     pub fn delete() -> Result<(), KeyError> {

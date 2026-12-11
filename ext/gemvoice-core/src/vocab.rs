@@ -15,16 +15,9 @@ pub const MAX_TERM_CHARS: usize = 120;
 /// Normalizes one term: drops control characters, trims and collapses inner
 /// whitespace. `None` when nothing is left or it is too long.
 pub fn normalize_term(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
+    let cleaned: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if joined.is_empty() || joined.chars().count() > MAX_TERM_CHARS {
-        None
-    } else {
-        Some(joined)
-    }
+    if joined.is_empty() || joined.chars().count() > MAX_TERM_CHARS { None } else { Some(joined) }
 }
 
 /// Case-insensitive identity of a normalized term.
@@ -135,9 +128,7 @@ impl Vocabulary {
     }
 
     fn find_key(&self, key: &str, except: Option<&str>) -> Option<&VocabEntry> {
-        self.entries
-            .iter()
-            .find(|e| Some(e.id.as_str()) != except && term_key(&e.term) == key)
+        self.entries.iter().find(|e| Some(e.id.as_str()) != except && term_key(&e.term) == key)
     }
 
     /// Adds a term; returns its id.
@@ -205,10 +196,7 @@ impl Vocabulary {
     /// Entries whose term contains `query`, case-insensitively.
     pub fn search(&self, query: &str) -> Vec<&VocabEntry> {
         let needle = term_key(query.trim());
-        self.entries
-            .iter()
-            .filter(|e| needle.is_empty() || term_key(&e.term).contains(&needle))
-            .collect()
+        self.entries.iter().filter(|e| needle.is_empty() || term_key(&e.term).contains(&needle)).collect()
     }
 }
 

@@ -123,12 +123,8 @@ pub fn speaker_name(label: &str) -> String {
 pub fn parse(body: &str) -> Result<Transcript, GeminiError> {
     let wire: Wire = serde_json::from_str(body).map_err(|e| GeminiError::Decode(e.to_string()))?;
     let usage = wire.usage_metadata.map(|u| {
-        let audio = u
-            .prompt_tokens_details
-            .iter()
-            .filter(|m| m.modality == "AUDIO")
-            .map(|m| m.token_count)
-            .sum::<u64>();
+        let audio =
+            u.prompt_tokens_details.iter().filter(|m| m.modality == "AUDIO").map(|m| m.token_count).sum::<u64>();
         Usage {
             prompt_tokens: u.prompt_token_count,
             audio_tokens: if audio > 0 { audio } else { u.prompt_token_count },
@@ -136,10 +132,7 @@ pub fn parse(body: &str) -> Result<Transcript, GeminiError> {
         }
     });
     let Some(candidate) = wire.candidates.into_iter().next() else {
-        let reason = wire
-            .prompt_feedback
-            .and_then(|f| f.block_reason)
-            .unwrap_or_else(|| "no candidates".into());
+        let reason = wire.prompt_feedback.and_then(|f| f.block_reason).unwrap_or_else(|| "no candidates".into());
         return Err(GeminiError::Empty(reason));
     };
     let mut segments = Vec::new();
@@ -236,8 +229,12 @@ mod tests {
 
     #[test]
     fn empty_and_blocked_responses_are_errors() {
-        assert!(matches!(parse(r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#), Err(GeminiError::Empty(r)) if r == "SAFETY"));
-        assert!(matches!(parse(r#"{"candidates":[{"finishReason":"OTHER"}]}"#), Err(GeminiError::Empty(r)) if r == "OTHER"));
+        assert!(
+            matches!(parse(r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#), Err(GeminiError::Empty(r)) if r == "SAFETY")
+        );
+        assert!(
+            matches!(parse(r#"{"candidates":[{"finishReason":"OTHER"}]}"#), Err(GeminiError::Empty(r)) if r == "OTHER")
+        );
         assert!(matches!(parse("not json"), Err(GeminiError::Decode(_))));
     }
 

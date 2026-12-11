@@ -12,8 +12,8 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
 use clap::{Args, Parser, Subcommand};
-use gemvoice_core::gemini::{Client, ClientConfig, Mode, TranscribeOptions};
 use gemvoice_core::gemini::cost::format_usd;
+use gemvoice_core::gemini::{Client, ClientConfig, Mode, TranscribeOptions};
 use gemvoice_core::storage::{Store, now_ms};
 use gemvoice_core::vocab::{self, VocabSource};
 use gemvoice_core::{hex_import, keychain, transcribe};
@@ -114,7 +114,8 @@ fn run_transcribe(store: &Store, args: TranscribeArgs) -> Result<(), String> {
             eprintln!("{step}...");
         }
     };
-    let outcome = transcribe::transcribe_path(&client, &args.file, &options, &cancel, &progress).map_err(|e| e.to_string())?;
+    let outcome =
+        transcribe::transcribe_path(&client, &args.file, &options, &cancel, &progress).map_err(|e| e.to_string())?;
     if args.json {
         let mut value = serde_json::to_value(&outcome).map_err(|e| e.to_string())?;
         value["vocabulary_terms"] = options.vocabulary.len().into();

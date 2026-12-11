@@ -112,18 +112,92 @@ pub fn is_modifier_key(code: u16) -> bool {
 /// Name of a virtual key code.
 pub fn key_name(code: u16) -> String {
     const LETTERS: [(u16, &str); 50] = [
-        (0, "A"), (1, "S"), (2, "D"), (3, "F"), (4, "H"), (5, "G"), (6, "Z"), (7, "X"), (8, "C"), (9, "V"),
-        (11, "B"), (12, "Q"), (13, "W"), (14, "E"), (15, "R"), (16, "Y"), (17, "T"), (18, "1"), (19, "2"), (20, "3"),
-        (21, "4"), (22, "6"), (23, "5"), (24, "="), (25, "9"), (26, "7"), (27, "-"), (28, "8"), (29, "0"), (30, "]"),
-        (31, "O"), (32, "U"), (33, "["), (34, "I"), (35, "P"), (36, "Return"), (37, "L"), (38, "J"), (39, "'"), (40, "K"),
-        (41, ";"), (42, "\\"), (43, ","), (44, "/"), (45, "N"), (46, "M"), (47, "."), (48, "Tab"), (49, "Space"), (50, "`"),
+        (0, "A"),
+        (1, "S"),
+        (2, "D"),
+        (3, "F"),
+        (4, "H"),
+        (5, "G"),
+        (6, "Z"),
+        (7, "X"),
+        (8, "C"),
+        (9, "V"),
+        (11, "B"),
+        (12, "Q"),
+        (13, "W"),
+        (14, "E"),
+        (15, "R"),
+        (16, "Y"),
+        (17, "T"),
+        (18, "1"),
+        (19, "2"),
+        (20, "3"),
+        (21, "4"),
+        (22, "6"),
+        (23, "5"),
+        (24, "="),
+        (25, "9"),
+        (26, "7"),
+        (27, "-"),
+        (28, "8"),
+        (29, "0"),
+        (30, "]"),
+        (31, "O"),
+        (32, "U"),
+        (33, "["),
+        (34, "I"),
+        (35, "P"),
+        (36, "Return"),
+        (37, "L"),
+        (38, "J"),
+        (39, "'"),
+        (40, "K"),
+        (41, ";"),
+        (42, "\\"),
+        (43, ","),
+        (44, "/"),
+        (45, "N"),
+        (46, "M"),
+        (47, "."),
+        (48, "Tab"),
+        (49, "Space"),
+        (50, "`"),
     ];
     const SPECIAL: [(u16, &str); 34] = [
-        (51, "Delete"), (53, "Escape"), (64, "F17"), (79, "F18"), (80, "F19"), (90, "F20"), (96, "F5"), (97, "F6"),
-        (98, "F7"), (99, "F3"), (100, "F8"), (101, "F9"), (103, "F11"), (105, "F13"), (106, "F16"), (107, "F14"),
-        (109, "F10"), (111, "F12"), (113, "F15"), (114, "Help"), (115, "Home"), (116, "Page Up"), (117, "Forward Delete"),
-        (118, "F4"), (119, "End"), (120, "F2"), (121, "Page Down"), (122, "F1"), (123, "Left"), (124, "Right"),
-        (125, "Down"), (126, "Up"), (55, "Command"), (58, "Option"),
+        (51, "Delete"),
+        (53, "Escape"),
+        (64, "F17"),
+        (79, "F18"),
+        (80, "F19"),
+        (90, "F20"),
+        (96, "F5"),
+        (97, "F6"),
+        (98, "F7"),
+        (99, "F3"),
+        (100, "F8"),
+        (101, "F9"),
+        (103, "F11"),
+        (105, "F13"),
+        (106, "F16"),
+        (107, "F14"),
+        (109, "F10"),
+        (111, "F12"),
+        (113, "F15"),
+        (114, "Help"),
+        (115, "Home"),
+        (116, "Page Up"),
+        (117, "Forward Delete"),
+        (118, "F4"),
+        (119, "End"),
+        (120, "F2"),
+        (121, "Page Down"),
+        (122, "F1"),
+        (123, "Left"),
+        (124, "Right"),
+        (125, "Down"),
+        (126, "Up"),
+        (55, "Command"),
+        (58, "Option"),
     ];
     LETTERS
         .iter()
@@ -267,7 +341,10 @@ mod tests {
     fn f18_with_fn_flag_and_repeats() {
         let mut m = Matcher::new(Hotkey::f18());
         let fn_flags = Modifiers::from_cg_flags(0x0080_0000);
-        assert_eq!(m.feed(KeyInput::Down { code: KEY_F18, modifiers: fn_flags, repeat: false }), Some(HotkeyEvent::Pressed));
+        assert_eq!(
+            m.feed(KeyInput::Down { code: KEY_F18, modifiers: fn_flags, repeat: false }),
+            Some(HotkeyEvent::Pressed)
+        );
         assert_eq!(m.feed(KeyInput::Down { code: KEY_F18, modifiers: fn_flags, repeat: true }), None);
         assert_eq!(m.feed(KeyInput::Up { code: KEY_F18, modifiers: fn_flags }), Some(HotkeyEvent::Released));
     }
@@ -296,11 +373,17 @@ mod tests {
         assert_eq!(Hotkey { key_code: Some(49), modifiers: OPT }.label(), "Option+Space");
         let mut c = Capture::default();
         assert_eq!(c.feed(KeyInput::Down { code: KEY_ESCAPE, modifiers: OPT, repeat: false }), CaptureStep::Cancelled);
-        assert_eq!(c.feed(KeyInput::Down { code: KEY_F18, modifiers: Modifiers::NONE, repeat: false }), CaptureStep::Done(Hotkey::f18()));
+        assert_eq!(
+            c.feed(KeyInput::Down { code: KEY_F18, modifiers: Modifiers::NONE, repeat: false }),
+            CaptureStep::Done(Hotkey::f18())
+        );
         let both = Modifiers { command: true, ..OPT };
         assert_eq!(c.feed(KeyInput::Flags { modifiers: OPT }), CaptureStep::Pending);
         assert_eq!(c.feed(KeyInput::Flags { modifiers: both }), CaptureStep::Pending);
-        assert_eq!(c.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), CaptureStep::Done(Hotkey { key_code: None, modifiers: both }));
+        assert_eq!(
+            c.feed(KeyInput::Flags { modifiers: Modifiers::NONE }),
+            CaptureStep::Done(Hotkey { key_code: None, modifiers: both })
+        );
         assert!(!Hotkey { key_code: None, modifiers: Modifiers::NONE }.is_valid());
     }
 
@@ -312,7 +395,11 @@ mod tests {
     fn input() -> impl Strategy<Value = KeyInput> {
         let code = prop_oneof![Just(KEY_F18), Just(49u16), Just(48u16), 0u16..128];
         prop_oneof![
-            (code.clone(), modifiers(), any::<bool>()).prop_map(|(code, modifiers, repeat)| KeyInput::Down { code, modifiers, repeat }),
+            (code.clone(), modifiers(), any::<bool>()).prop_map(|(code, modifiers, repeat)| KeyInput::Down {
+                code,
+                modifiers,
+                repeat
+            }),
             (code, modifiers()).prop_map(|(code, modifiers)| KeyInput::Up { code, modifiers }),
             modifiers().prop_map(|modifiers| KeyInput::Flags { modifiers }),
         ]

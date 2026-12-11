@@ -44,10 +44,7 @@ impl GeminiError {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            GeminiError::RateLimited(_)
-                | GeminiError::Server { .. }
-                | GeminiError::Timeout
-                | GeminiError::Network(_)
+            GeminiError::RateLimited(_) | GeminiError::Server { .. } | GeminiError::Timeout | GeminiError::Network(_)
         )
     }
 
@@ -162,7 +159,9 @@ mod tests {
         let err = from_http(429, quota);
         assert!(matches!(err, GeminiError::RateLimited(_)) && err.is_retryable());
         assert!(matches!(from_http(503, "oops"), GeminiError::Server { status: 503, .. }));
-        assert!(matches!(from_http(400, r#"{"error":{"message":"bad","status":"INVALID_ARGUMENT"}}"#), GeminiError::InvalidRequest(m) if m == "bad"));
+        assert!(
+            matches!(from_http(400, r#"{"error":{"message":"bad","status":"INVALID_ARGUMENT"}}"#), GeminiError::InvalidRequest(m) if m == "bad")
+        );
         assert!(!from_http(400, "{}").is_retryable());
     }
 

@@ -78,10 +78,9 @@ pub const VIDEO_EXTENSIONS: [&str; 3] = ["mp4", "m4v", "mov"];
 
 /// MIME type of an audio path by extension.
 pub fn mime_for_path(path: &Path) -> Result<&'static str, GeminiError> {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .and_then(mime_for_extension)
-        .ok_or_else(|| GeminiError::InvalidRequest("unsupported file type; use wav, m4a, mp3, flac, ogg, mp4 or mov".into()))
+    path.extension().and_then(|e| e.to_str()).and_then(mime_for_extension).ok_or_else(|| {
+        GeminiError::InvalidRequest("unsupported file type; use wav, m4a, mp3, flac, ogg, mp4 or mov".into())
+    })
 }
 
 fn is_video(path: &Path) -> bool {

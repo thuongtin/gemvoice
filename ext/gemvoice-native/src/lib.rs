@@ -219,9 +219,8 @@ impl GemVoice {
     /// the saved path, or `null` when cancelled.
     pub async fn export_text(text: String, file_name: String) -> Result<Option<String>, String> {
         let extension = file_name.rsplit_once('.').map(|(_, e)| e.to_owned()).unwrap_or_else(|| "txt".into());
-        let dialog = SaveDialog::new()
-            .file_name(file_name)
-            .filter(FileFilter::new(extension.to_uppercase(), [extension]));
+        let dialog =
+            SaveDialog::new().file_name(file_name).filter(FileFilter::new(extension.to_uppercase(), [extension]));
         let Some(path) = pick_save_path(dialog).await? else {
             return Ok(None);
         };

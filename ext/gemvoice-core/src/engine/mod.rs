@@ -222,10 +222,7 @@ impl Engine {
         });
         let (tx, rx) = mpsc::channel();
         let runner = runner::Runner::new(shared.clone(), tx.clone(), recorder);
-        let thread = std::thread::Builder::new()
-            .name("gemvoice-dictation".into())
-            .spawn(move || runner.run(&rx))
-            .ok();
+        let thread = std::thread::Builder::new().name("gemvoice-dictation".into()).spawn(move || runner.run(&rx)).ok();
         let key_tx = Mutex::new(tx.clone());
         let tap = KeyTap::start(Arc::new(move |input| {
             let _ = lock(&key_tx).send(Command::Key(input));
@@ -371,9 +368,7 @@ impl Engine {
 
     /// Adds a term; returns its id.
     pub fn add_term(&self, term: &str) -> Result<String, String> {
-        self.shared
-            .change_vocabulary(|v| v.add(term, VocabSource::Manual, now_ms()))?
-            .map_err(|e| e.to_string())
+        self.shared.change_vocabulary(|v| v.add(term, VocabSource::Manual, now_ms()))?.map_err(|e| e.to_string())
     }
 
     /// Renames a term.
