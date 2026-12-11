@@ -71,7 +71,11 @@ pub fn focused() -> Focus {
     let element = element.as_CFTypeRef();
     let role = copy_attribute(element, "AXRole").and_then(|r| r.downcast::<CFString>()).map(|r| r.to_string());
     let text_role = role.as_deref().is_some_and(|r| TEXT_ROLES.contains(&r));
-    if text_role || settable(element, "AXValue") || settable(element, "AXSelectedTextRange") {
+    // A settable AXValue alone is not text: sliders and scroll areas have
+    // one too. It counts only when the value is a string.
+    let text_value = settable(element, "AXValue")
+        && copy_attribute(element, "AXValue").is_some_and(|v| v.downcast::<CFString>().is_some());
+    if text_role || text_value || settable(element, "AXSelectedTextRange") {
         Focus::Editable
     } else {
         Focus::NotEditable
