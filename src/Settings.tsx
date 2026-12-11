@@ -189,11 +189,18 @@ function GeneralCard() {
             .catch(fail)
         }
       />
-      <Toggle
-        label="Show the recording pill"
-        hint="A floating pill at the bottom of the screen while recording and transcribing."
-        checked={p()?.showHud ?? true}
-        onChange={(on) => updatePrefs({ showHud: on })}
+      <Text class="text-sm text-zinc-900 dark:text-zinc-100">Recording pill</Text>
+      <Text class="text-xs text-zinc-500 dark:text-zinc-400">
+        Floats on the display under the pointer while recording and transcribing.
+      </Text>
+      <Segmented
+        options={[
+          { value: "top", label: "Top" },
+          { value: "bottom", label: "Bottom" },
+          { value: "hidden", label: "Off" },
+        ]}
+        value={p()?.hudPosition}
+        onChange={(position) => updatePrefs({ hudPosition: position })}
       />
       <Text class="text-sm text-zinc-900 dark:text-zinc-100">Languages hint</Text>
       <View class="flex-row items-center gap-2">

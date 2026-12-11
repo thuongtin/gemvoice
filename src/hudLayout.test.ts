@@ -36,6 +36,8 @@ describe("hud layout", () => {
     expect(hudOrigin(LAPTOP, { width: 360, height: 72 }, 12)).toEqual({ x: 576, y: 829 });
     expect(hudOrigin(EXTERNAL, { width: 360, height: 72 }, 12)).toEqual({ x: 2612, y: 1156 });
     expect(hudOrigin(undefined, { width: 360, height: 72 }, 12)).toEqual({ x: 0, y: 0 });
+    expect(hudOrigin(LAPTOP, { width: 360, height: 72 }, 12, "top")).toEqual({ x: 576, y: 45 });
+    expect(hudOrigin(EXTERNAL, { width: 360, height: 72 }, 12, "top")).toEqual({ x: 2612, y: -163 });
   });
 
   test("the waveform rolls left and keeps its length", () => {

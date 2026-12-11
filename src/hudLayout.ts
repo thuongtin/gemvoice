@@ -40,14 +40,22 @@ export function screenAt(screens: Screen[], point: Point | null): Screen | undef
   return hit ?? screens.find((s) => s.primary) ?? screens[0];
 }
 
-/** Where a window of `size` sits: centered, `gap` above the bottom of the display's visible area. */
-export function hudOrigin(screen: Screen | undefined, size: { width: number; height: number }, gap: number): Point {
+/** The display edge the HUD sits on. */
+export type HudEdge = "top" | "bottom";
+
+/** Where a window of `size` sits: centered, `gap` inside the top (below the menu bar) or the bottom
+ * (above the Dock) of the display's visible area. */
+export function hudOrigin(
+  screen: Screen | undefined,
+  size: { width: number; height: number },
+  gap: number,
+  edge: HudEdge = "bottom",
+): Point {
   if (!screen) return { x: 0, y: 0 };
   const area = screen.visibleBounds;
-  return {
-    x: Math.round(area.origin.x + (area.size.width - size.width) / 2),
-    y: Math.round(area.origin.y + area.size.height - size.height - gap),
-  };
+  const x = Math.round(area.origin.x + (area.size.width - size.width) / 2);
+  if (edge === "top") return { x, y: Math.round(area.origin.y + gap) };
+  return { x, y: Math.round(area.origin.y + area.size.height - size.height - gap) };
 }
 
 /** A silent waveform. */

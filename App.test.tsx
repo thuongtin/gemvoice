@@ -27,7 +27,7 @@ const PREFS = {
   smartFormatting: true,
   languageCodes: ["vi", "en"],
   silenceThresholdDbfs: -50,
-  showHud: true,
+  hudPosition: "bottom",
   historyLimit: 500,
   debugLogging: true,
 };
@@ -143,6 +143,16 @@ describe("GemVoice", () => {
     await app.press("role:button[Copy only]");
     await app.waitUntil(() => (calls.savePrefs ?? []).length === 1);
     expect(calls.savePrefs[0]).toEqual([{ ...PREFS, pasteMethod: "copy_only" }]);
+  });
+
+  test("settings moves the recording pill like Hex", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-settings");
+    await app.waitFor("text:Recording pill");
+    await app.press("role:button[Top]");
+    await app.waitUntil(() => (calls.savePrefs ?? []).length === 1);
+    expect(calls.savePrefs[0]).toEqual([{ ...PREFS, hudPosition: "top" }]);
   });
 
   test("settings shows the diagnostics folder and opens it", async () => {
