@@ -136,11 +136,11 @@ impl Shared {
         Ok(next)
     }
 
+    /// Applies `f` to the latest vocabulary on disk (the CLI may have
+    /// changed it since the app loaded it) and keeps the result.
     fn change_vocabulary<T>(&self, f: impl FnOnce(&mut Vocabulary) -> T) -> Result<T, String> {
         let mut data = lock(&self.data);
-        let mut next = data.vocabulary.clone();
-        let out = f(&mut next);
-        self.store.save_vocabulary(&next).map_err(|e| format!("Could not save the vocabulary: {e}"))?;
+        let (next, out) = self.store.update_vocabulary(f).map_err(|e| format!("Could not save the vocabulary: {e}"))?;
         data.vocabulary = next;
         drop(data);
         self.bump();

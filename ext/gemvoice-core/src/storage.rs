@@ -1,7 +1,8 @@
 //! Persistence as JSON files written atomically (temporary file, fsync,
 //! rename) in the app's data directory: `settings.json`, `history.json` and
 //! `vocabulary.json`. A corrupt file is moved aside and replaced by defaults
-//! instead of failing the app.
+//! instead of failing the app. The app and the CLI both edit the vocabulary,
+//! so its edits are transactions under a lock file (`update_vocabulary`).
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -112,6 +113,20 @@ impl Store {
     pub fn save_vocabulary(&self, vocabulary: &Vocabulary) -> std::io::Result<()> {
         write_json(&self.path("vocabulary.json"), vocabulary)
     }
+
+    /// Edits the vocabulary on disk as one transaction: under an exclusive
+    /// lock shared with every other process (the app and the CLI), it reads
+    /// the latest file, applies `f` and saves. Returns the saved list, so a
+    /// copy held in memory never overwrites another process's edit.
+    pub fn update_vocabulary<T>(&self, f: impl FnOnce(&mut Vocabulary) -> T) -> std::io::Result<(Vocabulary, T)> {
+        fs::create_dir_all(&self.dir)?;
+        let lock = File::options().create(true).truncate(false).write(true).open(self.path("vocabulary.lock"))?;
+        lock.lock()?;
+        let mut vocabulary = self.load_vocabulary();
+        let out = f(&mut vocabulary);
+        self.save_vocabulary(&vocabulary)?;
+        Ok((vocabulary, out))
+    }
 }
 
 /// Milliseconds since the Unix epoch.
@@ -133,6 +148,15 @@ mod tests {
         vocab.add("GemVoice", VocabSource::Manual, 1).unwrap();
         store.save_vocabulary(&vocab).unwrap();
         assert_eq!(store.load_vocabulary(), vocab);
+
+        // A second store (the CLI) edits the file; the first one's update
+        // starts from that edit instead of its own older copy.
+        let other = Store::new(dir.path().join("nested"));
+        other.update_vocabulary(|v| v.add("Orca", VocabSource::Hex, 2)).unwrap().1.unwrap();
+        let (saved, _) = store.update_vocabulary(|v| v.add("Kubernetes", VocabSource::Manual, 3)).unwrap();
+        let terms: Vec<&str> = saved.entries.iter().map(|e| e.term.as_str()).collect();
+        assert_eq!(terms, ["GemVoice", "Orca", "Kubernetes"]);
+        assert_eq!(store.load_vocabulary(), saved);
 
         fs::write(store.dir().join("history.json"), b"{not json").unwrap();
         assert!(store.load_history().entries.is_empty());

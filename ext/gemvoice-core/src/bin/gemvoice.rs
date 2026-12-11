@@ -150,9 +150,8 @@ fn run_transcribe(store: &Store, args: TranscribeArgs) -> Result<(), String> {
 fn import_hex(store: &Store) -> Result<(), String> {
     let path = hex_import::default_path().ok_or("HOME is not set")?;
     let terms = hex_import::read(&path).map_err(|e| e.to_string())?.terms;
-    let mut vocabulary = store.load_vocabulary();
-    let summary = vocabulary.import(terms, VocabSource::Hex, now_ms());
-    store.save_vocabulary(&vocabulary).map_err(|e| e.to_string())?;
+    let (_, summary) =
+        store.update_vocabulary(|v| v.import(terms, VocabSource::Hex, now_ms())).map_err(|e| e.to_string())?;
     println!(
         "Imported {} terms ({} duplicates, {} invalid, {} over the limit, {} spellings added to existing terms)",
         summary.added, summary.duplicates, summary.invalid, summary.over_limit, summary.spellings_added
