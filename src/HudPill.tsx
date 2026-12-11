@@ -20,10 +20,10 @@ export interface HudPillProps {
 export function HudPill(props: HudPillProps) {
   return (
     <View
-      class={`h-12 flex-row items-center gap-3 rounded-full border bg-hud px-[18px] ${
+      class={`h-9 flex-row items-center gap-2 rounded-full border bg-hud px-3 ${
         props.phase === "error" ? "border-amber-line" : "border-pick"
       }`}
-      style={{ boxShadow: [{ x: 0, y: 6, blur: 14, color: "#00000073" }] }}
+      style={{ boxShadow: [{ x: 0, y: 4, blur: 10, color: "#00000066" }] }}
     >
       {props.phase === "error" ? <Failure text={props.error ?? ""} /> : <Live {...props} />}
     </View>
@@ -37,19 +37,19 @@ function Live(props: HudPillProps) {
     <>
       {props.phase === "pasting" ? (
         <>
-          <View class="h-[22px] w-[22px] items-center justify-center rounded-full bg-gem">
-            <Icon src={ICONS.check} />
+          <View class="h-4 w-4 items-center justify-center rounded-full bg-gem">
+            <Icon src={ICONS.check} size={10} />
           </View>
-          <Text class="text-sm font-medium text-ink">Pasting</Text>
+          <Text class="text-xs font-medium text-ink">Pasting</Text>
         </>
       ) : (
         <>
           {recording() ? <RecordingDot /> : <Spinner />}
           {recording() ? <Waveform levels={props.wave} /> : <Shimmer />}
           {recording() ? (
-            <Text class="w-10 text-right font-mono text-sm text-ink">{clock(props.elapsedMs)}</Text>
+            <Text class="w-8 text-right font-mono text-xs text-ink">{clock(props.elapsedMs)}</Text>
           ) : (
-            <Text class="text-sm font-medium text-ink">Transcribing</Text>
+            <Text class="text-xs font-medium text-ink">Transcribing</Text>
           )}
         </>
       )}
@@ -60,9 +60,9 @@ function Live(props: HudPillProps) {
 /** A red dot in a soft ring, with a ring spreading out of it. */
 function RecordingDot() {
   return (
-    <View class="h-[18px] w-[18px] items-center justify-center rounded-full bg-rec/20">
-      <View class="absolute h-2.5 w-2.5 rounded-full bg-rec/60 animate-ping" />
-      <View class="h-2.5 w-2.5 rounded-full bg-rec" />
+    <View class="h-3.5 w-3.5 items-center justify-center rounded-full bg-rec/20">
+      <View class="absolute h-2 w-2 rounded-full bg-rec/60 animate-ping" />
+      <View class="h-2 w-2 rounded-full bg-rec" />
     </View>
   );
 }
@@ -71,7 +71,7 @@ function RecordingDot() {
 function Spinner() {
   return (
     <View
-      class="h-[18px] w-[18px] rounded-full border-[3px] border-pick"
+      class="h-3.5 w-3.5 rounded-full border-2 border-pick"
       style={{
         borderTopColor: "#3CC8B4",
         animationName: "spin",
@@ -86,10 +86,10 @@ function Spinner() {
 /** The live waveform: the newest level on the right. */
 function Waveform(props: { levels: number[] }) {
   return (
-    <View class="h-7 flex-row items-center gap-0.5">
+    <View class="h-[18px] flex-row items-center gap-0.5">
       {props.levels.map((level, index) => (
         <View
-          class="w-[3px] rounded-full bg-gem"
+          class="w-0.5 rounded-full bg-gem"
           style={{
             height: barHeight(level, index),
             opacity: barOpacity(index),
@@ -106,10 +106,10 @@ function Waveform(props: { levels: number[] }) {
 /** The bars at rest, with a glow running through them while waiting. */
 function Shimmer() {
   return (
-    <View class="h-7 flex-row items-center gap-0.5">
+    <View class="h-[18px] flex-row items-center gap-0.5">
       {Array.from({ length: WAVE_BARS }, (_, index) => (
         <View
-          class="w-[3px] rounded-full bg-gem/70"
+          class="w-0.5 rounded-full bg-gem/70"
           style={{
             height: processingHeight(index),
             animationName: "pulse",
@@ -127,8 +127,8 @@ function Shimmer() {
 function Failure(props: { text: string }) {
   return (
     <>
-      <Icon src={ICONS.warn} />
-      <Text class="max-w-[290px] line-clamp-1 text-sm font-medium text-amber-ink">
+      <Icon src={ICONS.warn} size={14} />
+      <Text class="max-w-[220px] line-clamp-1 text-xs font-medium text-amber-ink">
         {props.text}
       </Text>
     </>

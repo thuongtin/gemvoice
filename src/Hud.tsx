@@ -9,10 +9,10 @@ import { flipPointer, hudOrigin, type Point, pointerOrigin, pushLevel, type Scre
 import { status } from "./state";
 
 /** The window is larger than the pill so its shadow has room. */
-const SIZE = { width: 360, height: 72 };
-/** Window gap inside the visible area's edge; with the pill centered in the window, the pill sits
- * 24 points above the Dock or below the menu bar, like Hex's HUD. */
-const GAP = 12;
+const SIZE = { width: 320, height: 56 };
+/** Window gap inside the visible area's edge; with the 36 point pill centered in the window, the pill
+ * sits 24 points above the Dock or below the menu bar, like Hex's HUD. */
+const GAP = 14;
 /** How often the pill catches up with the pointer, in milliseconds (about 30 frames a second). */
 const FOLLOW_MS = 33;
 

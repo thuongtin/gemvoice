@@ -19,11 +19,11 @@ export interface Point {
   y: number;
 }
 
-/** Bars in the waveform; at the 50 ms status pump they hold about 1.3 s of sound. */
-export const WAVE_BARS = 26;
+/** Bars in the waveform; at the 50 ms status pump they hold about 1 s of sound. */
+export const WAVE_BARS = 20;
 /** Shortest and tallest bar, in points. */
-export const BAR_MIN = 3;
-export const BAR_MAX = 26;
+export const BAR_MIN = 2;
+export const BAR_MAX = 18;
 
 /** Converts Cocoa's pointer (from the primary display's bottom left, y up) to top-left screen coordinates. */
 export function flipPointer(pointer: Point, screens: Screen[]): Point | null {
@@ -58,8 +58,8 @@ export function hudOrigin(
   return { x, y: Math.round(area.origin.y + area.size.height - size.height - gap) };
 }
 
-/** How far below the pointer's tip the window starts, clearing the arrow; with the pill 12 points
- * inside the window, the pill's top sits 24 points under the tip. */
+/** How far below the pointer's tip the window starts, clearing the arrow; with the pill 10 points
+ * inside the window, the pill's top sits 22 points under the tip. */
 export const POINTER_BELOW = 12;
 /** How far above the pointer's tip the window ends when it flips up near the bottom. */
 export const POINTER_ABOVE = 4;
