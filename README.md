@@ -19,8 +19,9 @@ custom vocabulary or with timestamps and speaker labels.
   rolling waveform with a timer while recording, then a spinner while
   transcribing and pasting.
 - **Smart paste**: pastes with Cmd+V into the focused field (checked through
-  Accessibility), restores the previous clipboard afterwards, falls back to
-  copy only, and offers "Paste last" from the app, menu bar and history.
+  Accessibility), restores the previous clipboard afterwards only when a text
+  field had focus (otherwise the transcript stays on the clipboard), falls
+  back to copy only, and offers "Paste last" from the app, menu bar and history.
 - **Audio**: downmix that never cancels speech on multi-channel arrays
   (reSpeaker XVF3800) or opposite-polarity stereo mics (Yeti X), dBFS level
   meter, 16 kHz mono WAV, a silence gate so empty recordings are never sent,

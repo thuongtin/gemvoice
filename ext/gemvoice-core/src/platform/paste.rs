@@ -2,7 +2,9 @@
 //! general pasteboard and a synthetic Cmd+V is posted. Posting keys needs
 //! Accessibility; without it the text is only copied (fail-closed: the
 //! result says so instead of claiming it pasted). The previous clipboard can
-//! be restored afterwards when nothing else changed it meanwhile.
+//! be restored afterwards when nothing else changed it meanwhile and the
+//! focused element is known to take text: otherwise the Cmd+V may have gone
+//! nowhere, so the transcript stays on the clipboard to paste by hand.
 
 use std::time::Duration;
 
@@ -15,6 +17,7 @@ use objc2_foundation::{NSArray, NSData, NSString};
 use serde::Serialize;
 use serde_json::json;
 
+use super::focus::{self, Focus};
 use super::permissions::accessibility_trusted;
 use crate::debug_log;
 use crate::hotkey::KEY_V;
@@ -101,11 +104,17 @@ fn post_command_v() -> bool {
 /// Pastes `text` into the frontmost app, or only copies it when `paste` is
 /// false or Accessibility is not granted. With `restore_clipboard`, the
 /// previous clipboard comes back after a short delay unless something else
-/// replaced ours first. Blocks for that delay; call off the main thread.
+/// replaced ours first or no text field has focus. Blocks for that delay;
+/// call off the main thread.
 pub fn deliver(text: &str, paste: bool, restore_clipboard: bool) -> PasteOutcome {
     let trusted = accessibility_trusted();
+    let can_paste = paste && trusted;
+    let focus = can_paste.then(focus::focused);
+    // Only a known text field may get the old clipboard back: after a Cmd+V
+    // into nothing, the transcript must stay pasteable by hand.
+    let restore = restore_clipboard && focus == Some(Focus::Editable);
     let mut restored = None;
-    let outcome = deliver_inner(text, paste && trusted, restore_clipboard, &mut restored);
+    let outcome = deliver_inner(text, can_paste, restore, &mut restored);
     debug_log::event(
         "paste.deliver",
         json!({
@@ -113,6 +122,7 @@ pub fn deliver(text: &str, paste: bool, restore_clipboard: bool) -> PasteOutcome
             "paste_wanted": paste,
             "accessibility": trusted,
             "restore_clipboard": restore_clipboard,
+            "focus": focus,
             "restored": restored,
             "chars": text.chars().count(),
             "frontmost": frontmost_bundle_id(),
