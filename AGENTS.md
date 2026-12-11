@@ -61,6 +61,10 @@
 - A Developer ID signature keeps the TCC grants (Microphone, Accessibility, Input Monitoring) across updates, unlike ad hoc builds.
 - Hex also defaults to F18: quit Hex (or change one hotkey) before dictating with GemVoice.
 
+## Pull request review
+- Two bots review PRs here. The Codex connector (`chatgpt-codex-connector[bot]`) reviews every push by itself within about 5 to 10 minutes and opens P1/P2 inline threads. Devin (`devin-ai-integration[bot]`) reviews only after a top-level `/devin review` comment and signals clean with a thumbs-up on that comment.
+- A PR is clean only when both bots have answered the current head and no review thread is unresolved. A Devin thumbs-up on an older trigger says nothing about Codex threads opened by a later push.
+
 ## Commands
 ```sh
 scripts/verify.sh                                   # full local verification
