@@ -33,6 +33,46 @@ export function ago(timestampMs: number, now: number): string {
   return new Date(timestampMs).toISOString().slice(0, 10);
 }
 
+/** The local time of day as `HH:MM`. */
+export function timeOfDay(timestampMs: number): string {
+  const date = new Date(timestampMs);
+  const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** The local calendar day of a timestamp, as a number that sorts and compares (`20261211`). */
+export function dayKey(timestampMs: number): number {
+  const date = new Date(timestampMs);
+  return date.getFullYear() * 10_000 + (date.getMonth() + 1) * 100 + date.getDate();
+}
+
+/** A heading for the local day of `timestampMs`: `Today`, `Yesterday`, then `Monday, Dec 8`. */
+export function dayLabel(timestampMs: number, now: number): string {
+  const day = dayKey(timestampMs);
+  if (day === dayKey(now)) return "Today";
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (day === dayKey(yesterday.getTime())) return "Yesterday";
+  const date = new Date(timestampMs);
+  const label = `${WEEKDAYS[date.getDay()]}, ${MONTHS[date.getMonth()]} ${date.getDate()}`;
+  return date.getFullYear() === new Date(now).getFullYear() ? label : `${label}, ${date.getFullYear()}`;
+}
+
+/** Items split into runs that share a key, in their original order (history grouped by day). */
+export function groupBy<T, K>(items: readonly T[], key: (item: T) => K): { key: K; items: T[] }[] {
+  const groups: { key: K; items: T[] }[] = [];
+  for (const item of items) {
+    const k = key(item);
+    const last = groups[groups.length - 1];
+    if (last && last.key === k) last.items.push(item);
+    else groups.push({ key: k, items: [item] });
+  }
+  return groups;
+}
+
 /** The level meter's fill in percent (0 to 100) for a level between 0 and 1. */
 export function meterPercent(level: number): number {
   if (!Number.isFinite(level)) return 0;

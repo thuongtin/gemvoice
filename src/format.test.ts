@@ -4,12 +4,16 @@ import {
   ago,
   baseName,
   clock,
+  dayKey,
+  dayLabel,
   decibels,
   duration,
   errorText,
+  groupBy,
   meterPercent,
   parseLanguages,
   parseSpellings,
+  timeOfDay,
   usd,
   withExtension,
 } from "./format";
@@ -73,5 +77,24 @@ describe("format", () => {
     expect(errorText(new Error("boom"))).toBe("boom");
     expect(errorText("plain")).toBe("plain");
     expect(errorText(42)).toBe("Something went wrong");
+  });
+
+  test("days and times in local time", () => {
+    const now = new Date(2026, 11, 11, 15, 30).getTime();
+    expect(timeOfDay(new Date(2026, 11, 11, 9, 5).getTime())).toBe("09:05");
+    expect(dayKey(now)).toBe(20261211);
+    expect(dayLabel(new Date(2026, 11, 11, 0, 1).getTime(), now)).toBe("Today");
+    expect(dayLabel(new Date(2026, 11, 10, 23, 59).getTime(), now)).toBe("Yesterday");
+    expect(dayLabel(new Date(2026, 11, 8, 12, 0).getTime(), now)).toBe("Tuesday, Dec 8");
+    expect(dayLabel(new Date(2025, 0, 2, 12, 0).getTime(), now)).toBe("Thursday, Jan 2, 2025");
+    const newYear = new Date(2027, 0, 1, 8, 0).getTime();
+    expect(dayLabel(new Date(2026, 11, 31, 22, 0).getTime(), newYear)).toBe("Yesterday");
+  });
+
+  test("groupBy keeps runs in order", () => {
+    const groups = groupBy([1, 1, 2, 3, 3, 1], (n) => n);
+    expect(groups.map((g) => g.key)).toEqual([1, 2, 3, 1]);
+    expect(groups[0].items).toEqual([1, 1]);
+    expect(groupBy([], (n: number) => n)).toEqual([]);
   });
 });
