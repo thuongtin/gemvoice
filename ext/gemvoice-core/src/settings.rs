@@ -45,6 +45,8 @@ pub struct Settings {
     pub silence_threshold_dbfs: f32,
     pub show_hud: bool,
     pub history_limit: usize,
+    /// Write diagnostics (no keys or transcripts) to the logs folder.
+    pub debug_logging: bool,
 }
 
 impl Default for Settings {
@@ -63,6 +65,7 @@ impl Default for Settings {
             silence_threshold_dbfs: -50.0,
             show_hud: true,
             history_limit: 500,
+            debug_logging: true,
         }
     }
 }
