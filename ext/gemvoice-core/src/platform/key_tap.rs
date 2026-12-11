@@ -17,6 +17,9 @@ use core_graphics::event::{
     EventField,
 };
 
+use serde_json::json;
+
+use crate::debug_log;
 use crate::hotkey::{KeyInput, Modifiers};
 
 /// Receives every keyboard event.
@@ -78,6 +81,7 @@ fn to_input(kind: CGEventType, event: &CGEvent) -> Option<KeyInput> {
 }
 
 fn run(sink: &KeySink, stop: &AtomicBool, active: &AtomicBool) {
+    let mut failures: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
         let disabled = Arc::new(AtomicBool::new(false));
         let callback_disabled = disabled.clone();
@@ -102,11 +106,17 @@ fn run(sink: &KeySink, stop: &AtomicBool, active: &AtomicBool) {
             },
         );
         let Ok(tap) = tap else {
+            // Logged on the first failure and then every ~10 minutes.
+            if failures.is_multiple_of(300) {
+                debug_log::event("keytap.unavailable", json!({ "failures": failures }));
+            }
+            failures += 1;
             active.store(false, Ordering::Relaxed);
             std::thread::sleep(Duration::from_secs(2));
             continue;
         };
         let Ok(source) = tap.mach_port().create_runloop_source(0) else {
+            debug_log::event("keytap.runloop_source_failed", serde_json::Value::Null);
             std::thread::sleep(Duration::from_secs(2));
             continue;
         };
@@ -115,10 +125,13 @@ fn run(sink: &KeySink, stop: &AtomicBool, active: &AtomicBool) {
         run_loop.add_source(&source, unsafe { kCFRunLoopCommonModes });
         tap.enable();
         active.store(true, Ordering::Relaxed);
+        debug_log::event("keytap.active", json!({ "after_failures": failures }));
+        failures = 0;
         while !stop.load(Ordering::Relaxed) {
             // SAFETY: reading an immutable CoreFoundation constant.
             CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, Duration::from_millis(250), false);
             if disabled.swap(false, Ordering::Relaxed) {
+                debug_log::event("keytap.reenabled", serde_json::Value::Null);
                 tap.enable();
             }
         }

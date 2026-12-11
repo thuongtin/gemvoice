@@ -8,12 +8,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::error::{GeminiError, from_http, redact_secrets};
 use super::request::{AudioSource, TranscribeOptions, build_body};
 use super::response::{Transcript, parse};
 use super::{API_BASE, INLINE_MAX_BYTES, MODEL};
+use crate::debug_log;
 
 /// Largest response body read (word timings of long files are large).
 const RESPONSE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -78,6 +79,10 @@ pub fn with_retry<T>(
             Ok(value) => return Ok(value),
             Err(error) if error.is_retryable() && attempt + 1 < attempts => {
                 let delay = backoff.saturating_mul(1 << attempt.min(8));
+                debug_log::event(
+                    "gemini.retry",
+                    json!({ "attempt": attempt, "error": error.code(), "delay_ms": delay.as_millis() as u64 }),
+                );
                 let until = Instant::now() + delay;
                 while Instant::now() < until {
                     if cancel.load(Ordering::SeqCst) {
@@ -134,17 +139,16 @@ impl Client {
     pub fn test_connection(&self) -> Result<String, GeminiError> {
         let url = format!("{}/v1beta/models/{MODEL}", self.config.base_url);
         let never = AtomicBool::new(false);
-        let body = with_retry(self.config.max_attempts, self.config.backoff, &never, |_| {
-            let response = self
-                .agent
-                .get(&url)
-                .config()
-                .timeout_global(Some(Duration::from_secs(20)))
-                .build()
-                .header("x-goog-api-key", &self.key)
-                .call()
-                .map_err(transport_error)?;
-            read_body(response)
+        let body = with_retry(self.config.max_attempts, self.config.backoff, &never, |attempt| {
+            exchange("model", attempt, 0, || {
+                self.agent
+                    .get(&url)
+                    .config()
+                    .timeout_global(Some(Duration::from_secs(20)))
+                    .build()
+                    .header("x-goog-api-key", &self.key)
+                    .call()
+            })
         })?;
         let value: Value = serde_json::from_str(&body).map_err(|e| GeminiError::Decode(e.to_string()))?;
         Ok(value.get("displayName").or_else(|| value.get("name")).and_then(Value::as_str).unwrap_or(MODEL).to_owned())
@@ -197,23 +201,24 @@ impl Client {
     fn generate(&self, body: &Value, timeout: Duration, cancel: &AtomicBool) -> Result<Transcript, GeminiError> {
         let url = format!("{}/v1beta/models/{MODEL}:generateContent", self.config.base_url);
         let payload = body.to_string();
-        let text = with_retry(self.config.max_attempts, self.config.backoff, cancel, |_| {
-            let response = self
-                .agent
-                .post(&url)
-                .config()
-                .timeout_global(Some(timeout))
-                .build()
-                .header("x-goog-api-key", &self.key)
-                .header("content-type", "application/json")
-                .send(payload.as_bytes())
-                .map_err(transport_error)?;
-            read_body(response)
+        let text = with_retry(self.config.max_attempts, self.config.backoff, cancel, |attempt| {
+            exchange("generateContent", attempt, payload.len(), || {
+                self.agent
+                    .post(&url)
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .header("x-goog-api-key", &self.key)
+                    .header("content-type", "application/json")
+                    .send(payload.as_bytes())
+            })
         })?;
         if cancel.load(Ordering::SeqCst) {
             return Err(GeminiError::Cancelled);
         }
-        parse(&text)
+        let parsed = parse(&text);
+        log_parsed(&parsed);
+        parsed
     }
 
     fn upload(&self, path: &Path, mime: &str, size: u64, cancel: &AtomicBool) -> Result<RemoteFile, GeminiError> {
@@ -238,6 +243,10 @@ impl Client {
             let url = response.headers().get("x-goog-upload-url").and_then(|v| v.to_str().ok()).map(str::to_owned);
             let status = response.status().as_u16();
             let body = read_body(response);
+            debug_log::event(
+                "gemini.http",
+                json!({ "endpoint": "upload.start", "status": status, "has_url": url.is_some(), "file_bytes": size }),
+            );
             match (url, body) {
                 (Some(url), Ok(_)) => Ok(url),
                 (_, Err(e)) => Err(e),
@@ -250,19 +259,18 @@ impl Client {
             return Err(GeminiError::Cancelled);
         }
         let mut reader = File::open(path).map_err(|e| GeminiError::Io(e.to_string()))?;
-        let response = self
-            .agent
-            .post(&upload_url)
-            .config()
-            .timeout_global(Some(self.config.long_timeout))
-            .build()
-            .header("x-goog-api-key", &self.key)
-            .header("content-length", size.to_string())
-            .header("X-Goog-Upload-Offset", "0")
-            .header("X-Goog-Upload-Command", "upload, finalize")
-            .send(ureq::SendBody::from_reader(&mut reader))
-            .map_err(transport_error)?;
-        let body = read_body(response)?;
+        let body = exchange("upload.data", 0, size as usize, || {
+            self.agent
+                .post(&upload_url)
+                .config()
+                .timeout_global(Some(self.config.long_timeout))
+                .build()
+                .header("x-goog-api-key", &self.key)
+                .header("content-length", size.to_string())
+                .header("X-Goog-Upload-Offset", "0")
+                .header("X-Goog-Upload-Command", "upload, finalize")
+                .send(ureq::SendBody::from_reader(&mut reader))
+        })?;
         let value: Value = serde_json::from_str(&body).map_err(|e| GeminiError::Decode(e.to_string()))?;
         RemoteFile::from_json(value.get("file").unwrap_or(&value))
     }
@@ -271,20 +279,21 @@ impl Client {
         let url = format!("{}/v1beta/{name}", self.config.base_url);
         let deadline = Instant::now() + self.config.long_timeout;
         loop {
-            let body = with_retry(self.config.max_attempts, self.config.backoff, cancel, |_| {
-                let response = self
-                    .agent
-                    .get(&url)
-                    .config()
-                    .timeout_global(Some(Duration::from_secs(30)))
-                    .build()
-                    .header("x-goog-api-key", &self.key)
-                    .call()
-                    .map_err(transport_error)?;
-                read_body(response)
+            let body = with_retry(self.config.max_attempts, self.config.backoff, cancel, |attempt| {
+                exchange("files.get", attempt, 0, || {
+                    self.agent
+                        .get(&url)
+                        .config()
+                        .timeout_global(Some(Duration::from_secs(30)))
+                        .build()
+                        .header("x-goog-api-key", &self.key)
+                        .call()
+                })
             })?;
             let value: Value = serde_json::from_str(&body).map_err(|e| GeminiError::Decode(e.to_string()))?;
-            match value.get("state").and_then(Value::as_str).unwrap_or("ACTIVE") {
+            let state = value.get("state").and_then(Value::as_str).unwrap_or("ACTIVE");
+            debug_log::event("gemini.file_state", json!({ "state": state }));
+            match state {
                 "ACTIVE" => return Ok(()),
                 "FAILED" => {
                     return Err(GeminiError::InvalidRequest("Gemini could not process the uploaded file".into()));
@@ -305,15 +314,64 @@ impl Client {
     /// Best effort: uploaded audio is removed as soon as it is transcribed.
     fn delete_file(&self, name: &str) {
         let url = format!("{}/v1beta/{name}", self.config.base_url);
-        let _ = self
-            .agent
-            .delete(&url)
-            .config()
-            .timeout_global(Some(Duration::from_secs(15)))
-            .build()
-            .header("x-goog-api-key", &self.key)
-            .call();
+        let _ = exchange("files.delete", 0, 0, || {
+            self.agent
+                .delete(&url)
+                .config()
+                .timeout_global(Some(Duration::from_secs(15)))
+                .build()
+                .header("x-goog-api-key", &self.key)
+                .call()
+        });
     }
+}
+
+/// Sends one request with `send`, reads the body and logs the exchange
+/// (endpoint, status, sizes, time; never headers or bodies).
+fn exchange(
+    endpoint: &str,
+    attempt: u32,
+    request_bytes: usize,
+    send: impl FnOnce() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<String, GeminiError> {
+    let started = Instant::now();
+    let response = send().map_err(transport_error);
+    let status = response.as_ref().ok().map(|r| r.status().as_u16());
+    let body = response.and_then(read_body);
+    debug_log::event(
+        "gemini.http",
+        json!({
+            "endpoint": endpoint,
+            "attempt": attempt,
+            "status": status,
+            "ms": started.elapsed().as_millis() as u64,
+            "request_bytes": request_bytes,
+            "response_bytes": body.as_ref().ok().map(String::len),
+            "error": body.as_ref().err().map(GeminiError::code),
+            "message": body.as_ref().err().map(ToString::to_string),
+        }),
+    );
+    body
+}
+
+/// Logs what came back: sizes, tokens and finish reason, never the text.
+fn log_parsed(parsed: &Result<Transcript, GeminiError>) {
+    let fields = match parsed {
+        Ok(t) => json!({
+            "ok": true,
+            "chars": t.text.chars().count(),
+            "words": debug_log::word_count(&t.text),
+            "segments": t.segments.len(),
+            "language": t.language_code,
+            "finish_reason": t.finish_reason,
+            "model_version": t.model_version,
+            "prompt_tokens": t.usage.prompt_tokens,
+            "audio_tokens": t.usage.audio_tokens,
+            "output_tokens": t.usage.output_tokens,
+        }),
+        Err(e) => json!({ "ok": false, "error": e.code(), "message": e.to_string() }),
+    };
+    debug_log::event("gemini.parsed", fields);
 }
 
 fn read_body(mut response: ureq::http::Response<ureq::Body>) -> Result<String, GeminiError> {

@@ -6,6 +6,7 @@
 //! call only reads or edits shared data. Each change bumps [`Engine::version`]
 //! so the UI knows when to take a new [`Snapshot`].
 
+mod diag;
 mod files;
 mod runner;
 
@@ -16,9 +17,11 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use serde::Serialize;
+use serde_json::json;
 
 pub use files::{FileResult, FileView};
 
+use crate::debug_log;
 use crate::gemini::{Client, ClientConfig, GeminiError};
 use crate::hex_import;
 use crate::history::{History, HistoryEntry};
@@ -212,6 +215,7 @@ impl Engine {
             history: store.load_history(),
             vocabulary: store.load_vocabulary(),
         };
+        diag::startup(store.dir(), &data);
         let shared = Arc::new(Shared {
             store,
             data: Mutex::new(data),
@@ -301,6 +305,8 @@ impl Engine {
     /// Saves `settings` (normalized); returns what was stored.
     pub fn update_settings(&self, settings: Settings) -> Result<Settings, String> {
         let saved = self.shared.change_settings(|s| *s = settings)?;
+        debug_log::set_enabled(saved.debug_logging);
+        debug_log::event("settings.changed", diag::settings_summary(&saved));
         self.send(Command::SettingsChanged);
         Ok(saved)
     }
@@ -346,6 +352,7 @@ impl Engine {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             let outcome = paste::deliver(&text, true, settings.restore_clipboard);
+            debug_log::event("paste.last", json!({ "outcome": outcome, "chars": text.chars().count() }));
             let message = match outcome {
                 PasteOutcome::Pasted => "Pasted the last transcript",
                 PasteOutcome::Copied => "Copied the last transcript; allow Accessibility to paste",
@@ -390,7 +397,17 @@ impl Engine {
     pub fn import_hex(&self) -> Result<ImportSummary, String> {
         let path = hex_import::default_path().ok_or_else(|| "No home directory".to_owned())?;
         let hex = hex_import::read(&path).map_err(|e| e.to_string())?;
-        self.shared.change_vocabulary(|v| v.import(hex.terms, VocabSource::Hex, now_ms()))
+        let summary = self.shared.change_vocabulary(|v| v.import(hex.terms, VocabSource::Hex, now_ms()))?;
+        debug_log::event(
+            "vocabulary.import_hex",
+            json!({
+                "added": summary.added,
+                "duplicates": summary.duplicates,
+                "invalid": summary.invalid,
+                "over_limit": summary.over_limit,
+            }),
+        );
+        Ok(summary)
     }
 
     /// Transcribes a file in the background; progress and result land in
@@ -408,7 +425,12 @@ impl Engine {
     pub fn test_connection(&self) -> Result<String, String> {
         let key = keychain::resolve().ok_or_else(|| GeminiError::MissingKey.to_string())?;
         let client = Client::new(key.secret, ClientConfig::default()).map_err(|e| e.to_string())?;
-        client.test_connection().map(|name| format!("Connected: {name}")).map_err(|e| e.to_string())
+        let result = client.test_connection();
+        debug_log::event(
+            "gemini.test_connection",
+            json!({ "ok": result.is_ok(), "error": result.as_ref().err().map(GeminiError::code) }),
+        );
+        result.map(|name| format!("Connected: {name}")).map_err(|e| e.to_string())
     }
 
     /// Where the key comes from (never the key itself).
@@ -427,7 +449,9 @@ impl Engine {
 
     /// Validates and stores the key in the Keychain; returns it masked.
     pub fn save_key(&self, raw: &str) -> Result<String, String> {
-        let masked = keychain::save(raw).map_err(|e| e.to_string())?;
+        let saved = keychain::save(raw).map_err(|e| e.to_string());
+        debug_log::event("key.save", json!({ "ok": saved.is_ok() }));
+        let masked = saved?;
         self.shared.bump();
         Ok(masked)
     }
@@ -435,6 +459,7 @@ impl Engine {
     /// Removes the key from the Keychain.
     pub fn clear_key(&self) -> Result<(), String> {
         keychain::clear().map_err(|e| e.to_string())?;
+        debug_log::event("key.clear", serde_json::Value::Null);
         self.shared.bump();
         Ok(())
     }
@@ -448,6 +473,7 @@ impl Engine {
     /// `input_monitoring`), first asking macOS where a prompt exists.
     pub fn open_permission(&self, pane: &str) -> Result<(), String> {
         let pane = permissions::Pane::parse(pane).ok_or_else(|| format!("Unknown pane {pane}"))?;
+        debug_log::event("permissions.open", json!({ "pane": format!("{pane:?}"), "before": permissions::check() }));
         match pane {
             permissions::Pane::Microphone => permissions::request_microphone(),
             permissions::Pane::InputMonitoring => {
@@ -463,6 +489,16 @@ impl Engine {
         list_inputs()
     }
 
+    /// The diagnostics folder.
+    pub fn log_dir(&self) -> std::path::PathBuf {
+        debug_log::dir().unwrap_or_else(|| self.shared.store.dir().join("logs"))
+    }
+
+    /// Records a diagnostic event from the UI layer.
+    pub fn log_event(&self, name: &str, fields: serde_json::Value) {
+        debug_log::event(name, fields);
+    }
+
     /// Whether the app starts at login.
     pub fn launch_at_login(&self) -> bool {
         login::enabled()
@@ -470,13 +506,16 @@ impl Engine {
 
     /// Registers or unregisters the login item and saves the choice.
     pub fn set_launch_at_login(&self, enable: bool) -> Result<(), String> {
-        login::set_enabled(enable)?;
+        let result = login::set_enabled(enable);
+        debug_log::event("login_item.set", json!({ "enable": enable, "error": result.as_ref().err() }));
+        result?;
         self.shared.change_settings(|s| s.launch_at_login = enable).map(|_| ())
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        debug_log::event("app.stop", serde_json::Value::Null);
         self.cancel_file();
         self.send(Command::Shutdown);
         if let Some(thread) = self.thread.take() {

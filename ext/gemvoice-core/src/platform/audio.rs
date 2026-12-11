@@ -17,6 +17,9 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use serde::Serialize;
+use serde_json::json;
+
+use crate::debug_log;
 
 use crate::wav::{FLOOR_DBFS, downmix, peak_dbfs, rms_dbfs};
 
@@ -218,13 +221,29 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 drop(active.take());
                 levels.reset();
                 let result = open_stream(device.as_deref(), collect, levels);
+                match &result {
+                    Ok(a) => debug_log::event(
+                        "audio.open",
+                        json!({
+                            "device": a.device,
+                            "requested": device,
+                            "collect": collect,
+                            "sample_rate": a.sample_rate,
+                            "channels": a.channels,
+                        }),
+                    ),
+                    Err(e) => debug_log::event("audio.open_failed", json!({ "requested": device, "error": e })),
+                }
                 let _ = reply.send(result.as_ref().map(|a| a.device.clone()).map_err(Clone::clone));
                 active = result.ok();
-                if let Some(a) = active.as_ref() {
-                    let _ = a.stream.play();
+                if let Some(a) = active.as_ref()
+                    && let Err(e) = a.stream.play()
+                {
+                    debug_log::event("audio.play_failed", json!({ "error": e.to_string() }));
                 }
             }
             Some(Command::Stop { reply }) => {
+                let failed = levels.failed();
                 let recording = active.take().map(|mut a| {
                     let _ = a.stream.pause();
                     a.drain();
@@ -238,6 +257,10 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                         dropped_chunks: levels.dropped.load(Ordering::Relaxed),
                     })
                 });
+                debug_log::event(
+                    "audio.close",
+                    json!({ "collected": recording.as_ref().is_some_and(Option::is_some), "stream_error": failed }),
+                );
                 levels.reset();
                 let _ = reply.send(recording.flatten());
             }
@@ -251,6 +274,9 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
 
 fn find_device(host: &cpal::Host, id: Option<&str>) -> Option<cpal::Device> {
     let wanted = id.and_then(|id| id.parse::<cpal::DeviceId>().ok()).and_then(|id| host.device_by_id(&id));
+    if id.is_some() && wanted.is_none() {
+        debug_log::event("audio.device_missing", json!({ "requested": id }));
+    }
     wanted.or_else(|| host.default_input_device())
 }
 
@@ -261,6 +287,16 @@ fn open_stream(id: Option<&str>, collect: bool, levels: &Arc<Levels>) -> Result<
     let config = device.default_input_config().map_err(|e| format!("cannot read the microphone format: {e}"))?;
     let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
     let format = config.sample_format();
+    debug_log::event(
+        "audio.format",
+        json!({
+            "device": name,
+            "sample_format": format.to_string(),
+            "sample_rate": config.sample_rate(),
+            "channels": config.channels(),
+            "buffer": format!("{:?}", config.buffer_size()),
+        }),
+    );
     let stream_config: cpal::StreamConfig = config.into();
     let stream = match format {
         SampleFormat::F32 => build::<f32>(&device, &stream_config, tx, levels),
@@ -304,7 +340,12 @@ where
                 data_levels.dropped.fetch_add(1, Ordering::Relaxed);
             }
         },
-        move |_err| error_levels.failed.store(true, Ordering::Relaxed),
+        move |err| {
+            // The error callback is not the realtime one; log only the first.
+            if !error_levels.failed.swap(true, Ordering::Relaxed) {
+                debug_log::event("audio.stream_error", json!({ "error": err.to_string() }));
+            }
+        },
         None,
     )
 }

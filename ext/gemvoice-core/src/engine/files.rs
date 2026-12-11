@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
+use serde_json::json;
 
 use super::{Shared, lock};
+use crate::debug_log;
 use crate::gemini::{Client, ClientConfig, GeminiError, Mode, TranscribeOptions};
 use crate::history::EntryKind;
 use crate::keychain;
@@ -99,10 +101,21 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
         language_codes: settings.language_codes,
         smart: settings.smart_formatting && !diarize,
     };
+    debug_log::event(
+        "file.start",
+        json!({
+            "extension": ext,
+            "bytes": std::fs::metadata(&path).map_or(0, |m| m.len()),
+            "diarize": diarize,
+            "vocabulary_terms": options.vocabulary.len(),
+            "languages": options.language_codes,
+        }),
+    );
     let shared = shared.clone();
     std::thread::spawn(move || {
         let progress_shared = shared.clone();
         let progress = move |step: &str| {
+            debug_log::event("file.progress", json!({ "step": step }));
             let step = step.to_owned();
             progress_shared.update_view(|v| v.file.progress = Some(step));
         };
@@ -112,6 +125,20 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
             .and_then(|client| transcribe_path(&client, &path, &options, &cancel, &progress));
         match result {
             Ok(outcome) => {
+                debug_log::event(
+                    "file.result",
+                    json!({
+                        "ok": true,
+                        "mode": outcome.mode.as_str(),
+                        "audio_ms": outcome.duration_ms,
+                        "latency_ms": outcome.latency_ms,
+                        "chars": outcome.text.chars().count(),
+                        "segments": outcome.segments.len(),
+                        "audio_tokens": outcome.audio_tokens,
+                        "output_tokens": outcome.output_tokens,
+                        "cost_usd": outcome.cost_usd,
+                    }),
+                );
                 shared.record(outcome.history_entry(EntryKind::File, now_ms(), Some(name.clone())));
                 let result = FileResult::new(name, &outcome);
                 shared.update_view(|v| {
@@ -121,6 +148,10 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
                 });
             }
             Err(e) => {
+                debug_log::event(
+                    "file.result",
+                    json!({ "ok": false, "error": e.code(), "message": e.to_string(), "cancelled": cancel.load(Ordering::SeqCst) }),
+                );
                 let message = if cancel.load(Ordering::SeqCst) { "Cancelled".to_owned() } else { e.to_string() };
                 shared.update_view(|v| {
                     v.file.running = false;

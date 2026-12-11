@@ -10,11 +10,13 @@ use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSWorkspace};
 use objc2_foundation::{NSArray, NSData, NSString};
 use serde::Serialize;
+use serde_json::json;
 
 use super::permissions::accessibility_trusted;
+use crate::debug_log;
 use crate::hotkey::KEY_V;
 
 /// What happened to the text.
@@ -101,8 +103,33 @@ fn post_command_v() -> bool {
 /// previous clipboard comes back after a short delay unless something else
 /// replaced ours first. Blocks for that delay; call off the main thread.
 pub fn deliver(text: &str, paste: bool, restore_clipboard: bool) -> PasteOutcome {
+    let trusted = accessibility_trusted();
+    let mut restored = None;
+    let outcome = deliver_inner(text, paste && trusted, restore_clipboard, &mut restored);
+    debug_log::event(
+        "paste.deliver",
+        json!({
+            "outcome": outcome,
+            "paste_wanted": paste,
+            "accessibility": trusted,
+            "restore_clipboard": restore_clipboard,
+            "restored": restored,
+            "chars": text.chars().count(),
+            "frontmost": frontmost_bundle_id(),
+        }),
+    );
+    outcome
+}
+
+/// Bundle id of the app that receives the paste (for "pasted into X but
+/// nothing appeared" reports).
+fn frontmost_bundle_id() -> Option<String> {
+    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    app.bundleIdentifier().map(|id| id.to_string())
+}
+
+fn deliver_inner(text: &str, can_paste: bool, restore_clipboard: bool, restored: &mut Option<bool>) -> PasteOutcome {
     let pasteboard = NSPasteboard::generalPasteboard();
-    let can_paste = paste && accessibility_trusted();
     let saved = (can_paste && restore_clipboard).then(|| snapshot(&pasteboard));
     let Some(count) = write_text(&pasteboard, text) else {
         return PasteOutcome::Failed;
@@ -115,9 +142,11 @@ pub fn deliver(text: &str, paste: bool, restore_clipboard: bool) -> PasteOutcome
     }
     if let Some(saved) = saved {
         std::thread::sleep(RESTORE_DELAY);
-        if pasteboard.changeCount() == count {
+        let unchanged = pasteboard.changeCount() == count;
+        if unchanged {
             restore(&pasteboard, &saved);
         }
+        *restored = Some(unchanged);
     }
     PasteOutcome::Pasted
 }

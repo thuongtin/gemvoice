@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use serde_json::json;
+
 use super::{Command, Shared};
+use crate::debug_log;
 use crate::dictation::{Action, action_for, escape_cancels};
 use crate::gemini::{Client, ClientConfig, GeminiError, Mode, TranscribeOptions};
 use crate::history::EntryKind;
@@ -22,7 +25,7 @@ use crate::settings::PasteMethod;
 use crate::state_machine::{Event, Machine, Phase};
 use crate::storage::now_ms;
 use crate::transcribe::Outcome;
-use crate::wav::{Rejection, SilenceGate, dictation_wav, duration_ms};
+use crate::wav::{Rejection, SilenceGate, dictation_wav, duration_ms, peak_dbfs, rms_dbfs};
 
 /// How long an error stays on screen before returning to idle.
 const ERROR_HOLD: Duration = Duration::from_secs(5);
@@ -96,6 +99,7 @@ impl Runner {
                 self.publish();
             }
             Command::Monitor(on) => {
+                debug_log::event("monitor", json!({ "on": on }));
                 self.monitor = on;
                 if self.machine.phase() != Phase::Recording {
                     self.apply_monitor();
@@ -110,8 +114,10 @@ impl Runner {
         let phase = self.machine.phase();
         if phase == Phase::Recording {
             if self.recorder.levels().failed() {
+                debug_log::event("audio.failed_while_recording", json!({ "session": self.machine.session() }));
                 self.fault("The microphone stopped working (disconnected?)".into());
             } else if self.started.is_some_and(|t| t.elapsed() >= Duration::from_secs(MAX_RECORDING_SECS)) {
+                debug_log::event("dictation.max_length", json!({ "secs": MAX_RECORDING_SECS }));
                 self.stop();
             }
         }
@@ -127,8 +133,9 @@ impl Runner {
         if let Some(capture) = self.capture.as_mut() {
             match capture.feed(input) {
                 CaptureStep::Pending => return,
-                CaptureStep::Cancelled => {}
+                CaptureStep::Cancelled => debug_log::event("hotkey.capture_cancelled", serde_json::Value::Null),
                 CaptureStep::Done(hotkey) => {
+                    debug_log::event("hotkey.captured", json!({ "label": hotkey.label(), "valid": hotkey.is_valid() }));
                     if hotkey.is_valid() {
                         let _ = self.shared.change_settings(|s| s.hotkey = hotkey);
                         self.matcher.set_hotkey(hotkey);
@@ -141,13 +148,26 @@ impl Runner {
         }
         let phase = self.machine.phase();
         if matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. }) && escape_cancels(phase) {
+            debug_log::event("hotkey.escape", json!({ "phase": phase.as_str() }));
             self.cancel();
             return;
         }
         let Some(event) = self.matcher.feed(input) else {
             return;
         };
-        match action_for(self.shared.settings().hotkey_mode, phase, event) {
+        let mode = self.shared.settings().hotkey_mode;
+        let action = action_for(mode, phase, event);
+        debug_log::event(
+            "hotkey.event",
+            json!({
+                "event": format!("{event:?}"),
+                "phase": phase.as_str(),
+                "mode": format!("{mode:?}"),
+                "action": action.map(|a| format!("{a:?}")),
+                "hotkey": self.matcher.hotkey().label(),
+            }),
+        );
+        match action {
             Some(Action::Start) => self.start(),
             Some(Action::Stop) => self.stop(),
             Some(Action::Cancel) => self.cancel(),
@@ -195,7 +215,9 @@ impl Runner {
             v.error = None;
             v.message = None;
         });
+        let session = self.machine.session();
         if keychain::resolve().is_none() {
+            debug_log::event("dictation.no_key", json!({ "session": session }));
             self.fault("Add your Gemini API key in Settings first".into());
             return;
         }
@@ -203,6 +225,15 @@ impl Runner {
         self.cancel = Arc::new(AtomicBool::new(false));
         match self.recorder.start(settings.microphone.clone()) {
             Ok(device) => {
+                debug_log::event(
+                    "dictation.start",
+                    json!({
+                        "session": session,
+                        "device": device,
+                        "microphone_setting": settings.microphone,
+                        "ducking": settings.ducking,
+                    }),
+                );
                 self.started = Some(Instant::now());
                 if settings.ducking {
                     self.duck = Some(Duck::begin(settings.duck_percent));
@@ -210,7 +241,10 @@ impl Runner {
                 self.shared.update_view(|v| v.device = Some(device));
                 self.publish();
             }
-            Err(e) => self.fault(e),
+            Err(e) => {
+                debug_log::event("dictation.start_failed", json!({ "session": session, "error": e }));
+                self.fault(e);
+            }
         }
     }
 
@@ -220,13 +254,34 @@ impl Runner {
         }
         let recording = self.recorder.stop();
         self.duck = None;
+        let held_ms = self.started.map(|t| t.elapsed().as_millis() as u64);
         let Some(recording) = recording else {
+            debug_log::event("dictation.no_audio", json!({ "session": self.machine.session(), "held_ms": held_ms }));
             self.fault("The microphone returned no audio".into());
             return;
         };
         let settings = self.shared.settings();
         let gate = SilenceGate { threshold_dbfs: settings.silence_threshold_dbfs, ..SilenceGate::default() };
-        if let Err(rejection) = gate.check(&recording.mono, recording.sample_rate) {
+        let verdict = gate.check(&recording.mono, recording.sample_rate);
+        debug_log::event(
+            "dictation.stop",
+            json!({
+                "session": self.machine.session(),
+                "held_ms": held_ms,
+                "device": recording.device,
+                "sample_rate": recording.sample_rate,
+                "channels": recording.channels,
+                "samples": recording.mono.len(),
+                "audio_ms": duration_ms(recording.mono.len(), recording.sample_rate),
+                "dropped_chunks": recording.dropped_chunks,
+                "rms_dbfs": rms_dbfs(&recording.mono),
+                "peak_dbfs": peak_dbfs(&recording.mono),
+                "threshold_dbfs": gate.threshold_dbfs,
+                "voiced_ms": verdict.as_ref().ok(),
+                "rejected": verdict.as_ref().err().map(|r| format!("{r:?}")),
+            }),
+        );
+        if let Err(rejection) = verdict {
             let _ = self.machine.apply(Event::Rejected);
             let text = match rejection {
                 Rejection::TooShort => "Too short, nothing was sent",
@@ -259,6 +314,17 @@ impl Runner {
                 language_codes: settings.language_codes.clone(),
                 smart: settings.smart_formatting,
             };
+            debug_log::event(
+                "dictation.request",
+                json!({
+                    "session": session,
+                    "wav_bytes": wav.len(),
+                    "audio_ms": duration,
+                    "vocabulary_terms": options.vocabulary.len(),
+                    "languages": options.language_codes,
+                    "smart": options.smart,
+                }),
+            );
             let result = keychain::resolve()
                 .ok_or(GeminiError::MissingKey)
                 .and_then(|key| Client::new(key.secret, ClientConfig::default()))
@@ -268,12 +334,19 @@ impl Runner {
                     let latency = started.elapsed().as_millis() as u64;
                     Ok(Outcome::new(transcript, Mode::Vocabulary, Some(duration), latency))
                 });
+            log_result(session, &result);
             let _ = tx.send(Command::Transcribed { session, result: Box::new(result) });
         });
     }
 
     fn transcribed(&mut self, session: u64, result: Result<Outcome, GeminiError>) {
         let current = self.machine.phase() == Phase::Transcribing && self.machine.session() == session;
+        if !current {
+            debug_log::event(
+                "dictation.stale_result",
+                json!({ "session": session, "current_session": self.machine.session(), "phase": self.machine.phase().as_str() }),
+            );
+        }
         let outcome = match result {
             Err(GeminiError::Cancelled) => return,
             Err(e) => {
@@ -305,6 +378,10 @@ impl Runner {
             return;
         }
         let paste_wanted = self.shared.settings().paste_method == PasteMethod::Paste;
+        debug_log::event(
+            "dictation.done",
+            json!({ "session": session, "outcome": outcome, "paste_wanted": paste_wanted }),
+        );
         let message = match outcome {
             PasteOutcome::Pasted => "Pasted",
             PasteOutcome::Copied if paste_wanted => {
@@ -318,6 +395,10 @@ impl Runner {
     }
 
     fn cancel(&mut self) {
+        debug_log::event(
+            "dictation.cancel",
+            json!({ "session": self.machine.session(), "phase": self.machine.phase().as_str() }),
+        );
         match self.machine.phase() {
             Phase::Recording | Phase::Transcribing => {
                 if self.machine.phase() == Phase::Recording {
@@ -344,6 +425,10 @@ impl Runner {
     /// Closes everything and shows `message`; outside an active dictation
     /// only the message is shown.
     fn fault(&mut self, message: String) {
+        debug_log::event(
+            "dictation.fault",
+            json!({ "session": self.machine.session(), "phase": self.machine.phase().as_str(), "message": message }),
+        );
         if self.machine.phase() == Phase::Recording {
             let _ = self.recorder.stop();
         }
@@ -356,4 +441,23 @@ impl Runner {
         self.shared.update_view(|v| v.error = Some(message));
         self.publish();
     }
+}
+
+/// Logs a dictation's result: sizes, timings and tokens, never the text.
+fn log_result(session: u64, result: &Result<Outcome, GeminiError>) {
+    let fields = match result {
+        Ok(o) => json!({
+            "session": session,
+            "ok": true,
+            "latency_ms": o.latency_ms,
+            "chars": o.text.chars().count(),
+            "words": debug_log::word_count(&o.text),
+            "language": o.language_code,
+            "audio_tokens": o.audio_tokens,
+            "output_tokens": o.output_tokens,
+            "cost_usd": o.cost_usd,
+        }),
+        Err(e) => json!({ "session": session, "ok": false, "error": e.code(), "message": e.to_string() }),
+    };
+    debug_log::event("dictation.result", fields);
 }
