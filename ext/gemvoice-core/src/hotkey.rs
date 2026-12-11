@@ -47,6 +47,14 @@ impl Modifiers {
             && (!other.shift || self.shift)
     }
 
+    /// Whether any modifier of `other` is down in `self`.
+    pub fn intersects(self, other: Modifiers) -> bool {
+        (other.command && self.command)
+            || (other.option && self.option)
+            || (other.control && self.control)
+            || (other.shift && self.shift)
+    }
+
     fn labels(self) -> Vec<&'static str> {
         let mut out = Vec::new();
         if self.control {
@@ -295,7 +303,11 @@ impl Matcher {
     fn feed_modifiers_only(&mut self, required: Modifiers, input: KeyInput) -> Option<HotkeyEvent> {
         match input {
             KeyInput::Flags { modifiers } if !modifiers.contains(required) => {
-                self.spoiled = false;
+                // A spoiled chord stays spoiled until none of its modifiers
+                // is down, so lifting and re-pressing one is not a fresh tap.
+                if !modifiers.intersects(required) {
+                    self.spoiled = false;
+                }
                 self.release()
             }
             KeyInput::Flags { modifiers } if modifiers == required && !self.spoiled => self.press(),
@@ -416,6 +428,24 @@ mod tests {
         assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers { shift: true, ..Modifiers::NONE } }), None);
         assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd_shift }), None);
         assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd }), None);
+    }
+
+    #[test]
+    fn spoiled_multi_modifier_shortcut_needs_a_full_release() {
+        let cmd = Modifiers { command: true, ..Modifiers::NONE };
+        let cmd_opt = Modifiers { option: true, ..cmd };
+        let mut m = Matcher::new(Hotkey { key_code: None, modifiers: cmd_opt });
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd }), None);
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd_opt }), Some(HotkeyEvent::Pressed));
+        assert_eq!(m.feed(KeyInput::Down { code: 48, modifiers: cmd_opt, repeat: false }), Some(HotkeyEvent::Aborted));
+        // Lift Option and press it again with Command still down: no tap.
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd }), None);
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd_opt }), None);
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd }), None);
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), None);
+        // Once both are up the shortcut works again.
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd_opt }), Some(HotkeyEvent::Pressed));
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd }), Some(HotkeyEvent::Released));
     }
 
     #[test]
