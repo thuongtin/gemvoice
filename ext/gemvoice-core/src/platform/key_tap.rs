@@ -3,15 +3,20 @@
 //! nsh's GlobalShortcut only reports presses, so Hold mode and bare F18
 //! (Stream Deck Neo) need key-up events from a tap. The tap is listen-only:
 //! it never drops or changes events. It needs Input Monitoring; until that
-//! is granted, creation is retried every two seconds. A tap disabled by a
-//! timeout is re-enabled. GemVoice's own Cmd+V (marked with
+//! is granted, creation is retried with a growing delay (2 s up to 10 s).
+//! The thread sleeps in the run loop and wakes only for a key event, a
+//! disable notification, or a slow watchdog (`CGEventTapIsEnabled`, which
+//! also catches a tap that sleep/wake left disabled without a callback). A
+//! disabled tap is re-enabled at once, and recreated when that does not stick. GemVoice's own Cmd+V (marked with
 //! `SYNTHETIC_EVENT_MARK`) is skipped, so a paste cannot spoil the shortcut.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use core_foundation::base::TCFType;
+use core_foundation::mach_port::CFMachPortRef;
 use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes, kCFRunLoopDefaultMode};
 use core_graphics::event::{
     CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType, CallbackResult,
@@ -27,10 +32,50 @@ use crate::hotkey::{KeyInput, Modifiers};
 /// Receives every keyboard event.
 pub type KeySink = Arc<dyn Fn(KeyInput) + Send + Sync>;
 
+/// Called whenever the tap becomes active or inactive.
+pub type ChangeSink = Arc<dyn Fn() + Send + Sync>;
+
+/// How long the run loop may sleep before the tap is checked anyway.
+const WATCHDOG: Duration = Duration::from_secs(5);
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
+}
+
+/// Delay before the next attempt to create a tap that could not be created.
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((2u64 << failures.min(3)).min(10))
+}
+
+/// What the tap thread shares with its owner.
+struct Control {
+    stop: AtomicBool,
+    active: AtomicBool,
+    /// The tap thread's run loop, so `Drop` can wake it at once.
+    run_loop: Mutex<Option<CFRunLoop>>,
+}
+
+impl Control {
+    fn set_active(&self, active: bool, changed: &ChangeSink) {
+        if self.active.swap(active, Ordering::Relaxed) != active {
+            changed();
+        }
+    }
+
+    /// Sleeps `delay` unless stopped (`Drop` unparks the thread).
+    fn pause(&self, delay: Duration) {
+        let deadline = Instant::now() + delay;
+        while !self.stop.load(Ordering::Relaxed) {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+            std::thread::park_timeout(left);
+        }
+    }
+}
+
 /// A running tap thread; dropping it stops the thread.
 pub struct KeyTap {
-    stop: Arc<AtomicBool>,
-    active: Arc<AtomicBool>,
+    control: Arc<Control>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -42,27 +87,36 @@ impl std::fmt::Debug for KeyTap {
 
 impl KeyTap {
     /// Starts listening; `sink` runs on the tap thread and must be quick.
-    pub fn start(sink: KeySink) -> KeyTap {
-        let stop = Arc::new(AtomicBool::new(false));
-        let active = Arc::new(AtomicBool::new(false));
-        let (thread_stop, thread_active) = (stop.clone(), active.clone());
+    /// `changed` runs when the tap becomes (in)active.
+    pub fn start(sink: KeySink, changed: ChangeSink) -> KeyTap {
+        let control = Arc::new(Control {
+            stop: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            run_loop: Mutex::new(None),
+        });
+        let thread_control = control.clone();
         let thread = std::thread::Builder::new()
             .name("gemvoice-keytap".into())
-            .spawn(move || run(&sink, &thread_stop, &thread_active))
+            .spawn(move || run(&sink, &changed, &thread_control))
             .ok();
-        KeyTap { stop, active, thread }
+        KeyTap { control, thread }
     }
 
     /// Whether the tap is installed (Input Monitoring is granted).
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Relaxed)
+        self.control.active.load(Ordering::Relaxed)
     }
 }
 
 impl Drop for KeyTap {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.control.stop.store(true, Ordering::Relaxed);
+        if let Some(run_loop) = self.control.run_loop.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
+        {
+            run_loop.stop();
+        }
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             let _ = thread.join();
         }
     }
@@ -85,9 +139,9 @@ fn to_input(kind: CGEventType, event: &CGEvent) -> Option<KeyInput> {
     }
 }
 
-fn run(sink: &KeySink, stop: &AtomicBool, active: &AtomicBool) {
+fn run(sink: &KeySink, changed: &ChangeSink, control: &Control) {
     let mut failures: u32 = 0;
-    while !stop.load(Ordering::Relaxed) {
+    while !control.stop.load(Ordering::Relaxed) {
         let disabled = Arc::new(AtomicBool::new(false));
         let callback_disabled = disabled.clone();
         let callback_sink = sink.clone();
@@ -100,6 +154,8 @@ fn run(sink: &KeySink, stop: &AtomicBool, active: &AtomicBool) {
                 match kind {
                     CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
                         callback_disabled.store(true, Ordering::Relaxed);
+                        // Wake the run loop now instead of at the next watchdog.
+                        CFRunLoop::get_current().stop();
                     }
                     _ => {
                         if let Some(input) = to_input(kind, event) {
@@ -112,36 +168,88 @@ fn run(sink: &KeySink, stop: &AtomicBool, active: &AtomicBool) {
         );
         let Ok(tap) = tap else {
             // Logged on the first failure and then every ~10 minutes.
-            if failures.is_multiple_of(300) {
+            if failures == 0 || failures.is_multiple_of(60) {
                 debug_log::event("keytap.unavailable", json!({ "failures": failures }));
             }
-            failures += 1;
-            active.store(false, Ordering::Relaxed);
-            std::thread::sleep(Duration::from_secs(2));
+            control.set_active(false, changed);
+            control.pause(retry_delay(failures));
+            failures = failures.saturating_add(1);
             continue;
         };
         let Ok(source) = tap.mach_port().create_runloop_source(0) else {
             debug_log::event("keytap.runloop_source_failed", serde_json::Value::Null);
-            std::thread::sleep(Duration::from_secs(2));
+            control.pause(retry_delay(failures));
+            failures = failures.saturating_add(1);
             continue;
         };
         let run_loop = CFRunLoop::get_current();
         // SAFETY: reading an immutable CoreFoundation constant.
         run_loop.add_source(&source, unsafe { kCFRunLoopCommonModes });
+        *control.run_loop.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run_loop.clone());
         tap.enable();
-        active.store(true, Ordering::Relaxed);
+        control.set_active(true, changed);
         debug_log::event("keytap.active", json!({ "after_failures": failures }));
         failures = 0;
-        while !stop.load(Ordering::Relaxed) {
+        let enabled = || {
+            // SAFETY: the mach port is live for as long as `tap` is.
+            unsafe { CGEventTapIsEnabled(tap.mach_port().as_concrete_TypeRef()) }
+        };
+        while !control.stop.load(Ordering::Relaxed) {
             // SAFETY: reading an immutable CoreFoundation constant.
-            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, Duration::from_millis(250), false);
-            if disabled.swap(false, Ordering::Relaxed) {
-                debug_log::event("keytap.reenabled", serde_json::Value::Null);
-                tap.enable();
+            CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, WATCHDOG, false);
+            let notified = disabled.swap(false, Ordering::Relaxed);
+            if control.stop.load(Ordering::Relaxed) || (!notified && enabled()) {
+                continue;
+            }
+            tap.enable();
+            if enabled() {
+                debug_log::event("keytap.reenabled", json!({ "notified": notified }));
+            } else {
+                // Re-enabling did not stick: build a fresh tap.
+                debug_log::event("keytap.recreate", serde_json::Value::Null);
+                break;
             }
         }
+        *control.run_loop.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // SAFETY: as above.
         run_loop.remove_source(&source, unsafe { kCFRunLoopCommonModes });
-        active.store(false, Ordering::Relaxed);
+        control.set_active(false, changed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_back_off_to_a_cap() {
+        let delays: Vec<u64> = (0..8).map(|n| retry_delay(n).as_secs()).collect();
+        assert_eq!(delays, [2, 4, 8, 10, 10, 10, 10, 10]);
+        assert_eq!(retry_delay(u32::MAX), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_change_is_reported_only_when_the_state_flips() {
+        let control =
+            Control { stop: AtomicBool::new(false), active: AtomicBool::new(false), run_loop: Mutex::new(None) };
+        let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = count.clone();
+        let changed: ChangeSink = Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        control.set_active(false, &changed);
+        control.set_active(true, &changed);
+        control.set_active(true, &changed);
+        control.set_active(false, &changed);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_stopped_pause_returns_immediately() {
+        let control =
+            Control { stop: AtomicBool::new(true), active: AtomicBool::new(false), run_loop: Mutex::new(None) };
+        let started = Instant::now();
+        control.pause(Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

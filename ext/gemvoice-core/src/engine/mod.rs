@@ -114,6 +114,14 @@ impl Shared {
         self.version.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Publishes a change that is not a view edit (the key tap came up or went away).
+    fn notify(&self) {
+        self.bump();
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
+    }
+
     fn update_view(&self, f: impl FnOnce(&mut View)) {
         {
             let mut view = lock(&self.view);
@@ -272,9 +280,13 @@ impl Engine {
         let runner = runner::Runner::new(shared.clone(), tx.clone(), recorder);
         let thread = std::thread::Builder::new().name("gemvoice-dictation".into()).spawn(move || runner.run(&rx)).ok();
         let key_tx = tx.clone();
-        let tap = KeyTap::start(Arc::new(move |input| {
-            let _ = key_tx.send(Command::Key(input, Instant::now()));
-        }));
+        let tap_shared = shared.clone();
+        let tap = KeyTap::start(
+            Arc::new(move |input| {
+                let _ = key_tx.send(Command::Key(input, Instant::now()));
+            }),
+            Arc::new(move || tap_shared.notify()),
+        );
         Engine { shared, commands: tx, tap, thread: Mutex::new(thread) }
     }
 
