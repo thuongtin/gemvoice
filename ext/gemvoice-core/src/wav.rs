@@ -270,8 +270,10 @@ pub fn decode_wav(bytes: &[u8]) -> Result<(WavInfo, Vec<i16>), WavError> {
                 return Err(WavError::Truncated);
             }
             let samples = bytes[body_start..end]
-                .chunks_exact(2)
-                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
                 .collect();
             return Ok((info, samples));
         }
@@ -388,7 +390,7 @@ mod tests {
         fn downmix_keeps_half_of_strongest_energy(samples in proptest::collection::vec(-1.0f32..1.0, 2..512)) {
             let mono = downmix(&samples, 2);
             let mono_energy: f64 = mono.iter().map(|s| f64::from(*s) * f64::from(*s)).sum();
-            let strongest = (0..2).map(|c| samples.chunks_exact(2).map(|f| f64::from(f[c]) * f64::from(f[c])).sum::<f64>())
+            let strongest = (0..2).map(|c| samples.as_chunks::<2>().0.iter().map(|f| f64::from(f[c]) * f64::from(f[c])).sum::<f64>())
                 .fold(0.0, f64::max);
             prop_assert!(mono_energy + 1e-9 >= strongest * 0.5 - 1e-6);
         }

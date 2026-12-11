@@ -6,6 +6,8 @@ pub mod hex_import;
 pub mod history;
 pub mod hotkey;
 pub mod keychain;
+#[cfg(target_os = "macos")]
+pub mod platform;
 pub mod settings;
 pub mod state_machine;
 pub mod storage;

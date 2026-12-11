@@ -1,0 +1,122 @@
+//! Putting a transcript into the frontmost app: the text goes on the
+//! general pasteboard and a synthetic Cmd+V is posted. Posting keys needs
+//! Accessibility; without it the text is only copied (fail-closed: the
+//! result says so instead of claiming it pasted). The previous clipboard can
+//! be restored afterwards when nothing else changed it meanwhile.
+
+use std::time::Duration;
+
+use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
+use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting};
+use objc2_foundation::{NSArray, NSData, NSString};
+use serde::Serialize;
+
+use super::permissions::accessibility_trusted;
+use crate::hotkey::KEY_V;
+
+/// What happened to the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasteOutcome {
+    /// Cmd+V was posted.
+    Pasted,
+    /// Copied only (by choice or because Accessibility is missing).
+    Copied,
+    /// The pasteboard refused the text.
+    Failed,
+}
+
+/// Delay before restoring the clipboard, so the target app reads ours first.
+const RESTORE_DELAY: Duration = Duration::from_millis(450);
+
+/// A saved copy of every pasteboard item and type.
+struct Snapshot(Vec<Vec<(Retained<NSString>, Retained<NSData>)>>);
+
+fn snapshot(pasteboard: &NSPasteboard) -> Snapshot {
+    let items = pasteboard.pasteboardItems().map(|items| items.to_vec()).unwrap_or_default();
+    Snapshot(
+        items
+            .iter()
+            .map(|item| item.types().to_vec().into_iter().filter_map(|t| item.dataForType(&t).map(|d| (t, d))).collect())
+            .collect(),
+    )
+}
+
+fn restore(pasteboard: &NSPasteboard, saved: &Snapshot) {
+    pasteboard.clearContents();
+    if saved.0.is_empty() {
+        return;
+    }
+    let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = saved
+        .0
+        .iter()
+        .map(|entries| {
+            let item = NSPasteboardItem::new();
+            for (kind, data) in entries {
+                item.setData_forType(data, kind);
+            }
+            ProtocolObject::from_retained(item)
+        })
+        .collect();
+    pasteboard.writeObjects(&NSArray::from_retained_slice(&items));
+}
+
+/// Puts `text` on the general pasteboard; returns the new change count.
+fn write_text(pasteboard: &NSPasteboard, text: &str) -> Option<isize> {
+    pasteboard.clearContents();
+    // SAFETY: NSPasteboardTypeString is an immutable framework constant.
+    let ok = pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    ok.then(|| pasteboard.changeCount())
+}
+
+/// Copies `text` to the clipboard.
+pub fn copy(text: &str) -> bool {
+    write_text(&NSPasteboard::generalPasteboard(), text).is_some()
+}
+
+/// Posts Cmd+V to the frontmost app.
+fn post_command_v() -> bool {
+    let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
+        return false;
+    };
+    let (Ok(down), Ok(up)) = (
+        CGEvent::new_keyboard_event(source.clone(), KEY_V, true),
+        CGEvent::new_keyboard_event(source, KEY_V, false),
+    ) else {
+        return false;
+    };
+    down.set_flags(CGEventFlags::CGEventFlagCommand);
+    up.set_flags(CGEventFlags::CGEventFlagCommand);
+    down.post(CGEventTapLocation::HID);
+    up.post(CGEventTapLocation::HID);
+    true
+}
+
+/// Pastes `text` into the frontmost app, or only copies it when `paste` is
+/// false or Accessibility is not granted. With `restore_clipboard`, the
+/// previous clipboard comes back after a short delay unless something else
+/// replaced ours first. Blocks for that delay; call off the main thread.
+pub fn deliver(text: &str, paste: bool, restore_clipboard: bool) -> PasteOutcome {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    let can_paste = paste && accessibility_trusted();
+    let saved = (can_paste && restore_clipboard).then(|| snapshot(&pasteboard));
+    let Some(count) = write_text(&pasteboard, text) else {
+        return PasteOutcome::Failed;
+    };
+    if !can_paste {
+        return PasteOutcome::Copied;
+    }
+    if !post_command_v() {
+        return PasteOutcome::Copied;
+    }
+    if let Some(saved) = saved {
+        std::thread::sleep(RESTORE_DELAY);
+        if pasteboard.changeCount() == count {
+            restore(&pasteboard, &saved);
+        }
+    }
+    PasteOutcome::Pasted
+}
