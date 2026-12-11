@@ -11,6 +11,8 @@ pub const MAX_TERMS: usize = 1000;
 pub const RECOMMENDED_MAX: usize = 150;
 /// Longest term accepted, in characters.
 pub const MAX_TERM_CHARS: usize = 120;
+/// Most "sounds like" spellings kept per term.
+pub const MAX_SOUNDS_LIKE: usize = 16;
 
 /// Normalizes one term: drops control characters, trims and collapses inner
 /// whitespace. `None` when nothing is left or it is too long.
@@ -80,6 +82,45 @@ pub struct VocabEntry {
     pub source: VocabSource,
     #[serde(default)]
     pub created_ms: i64,
+    /// Misheard spellings replaced by `term` after a transcription.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sounds_like: Vec<String>,
+}
+
+/// A term to import, with its misheard spellings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewTerm {
+    pub term: String,
+    pub sounds_like: Vec<String>,
+}
+
+impl From<&str> for NewTerm {
+    fn from(term: &str) -> Self {
+        NewTerm { term: term.to_owned(), sounds_like: Vec::new() }
+    }
+}
+
+impl From<String> for NewTerm {
+    fn from(term: String) -> Self {
+        NewTerm { term, sounds_like: Vec::new() }
+    }
+}
+
+impl From<&String> for NewTerm {
+    fn from(term: &String) -> Self {
+        term.as_str().into()
+    }
+}
+
+/// Normalizes spellings for `term`: drops invalid, unusable and duplicate
+/// ones and the term itself, keeping at most [`MAX_SOUNDS_LIKE`].
+pub fn clean_sounds_like<S: AsRef<str>>(term: &str, raw: &[S]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::from([term_key(term)]);
+    raw.iter()
+        .filter_map(|s| normalize_term(s.as_ref()))
+        .filter(|s| crate::sounds_like::spelling_is_usable(s) && seen.insert(term_key(s)))
+        .take(MAX_SOUNDS_LIKE)
+        .collect()
 }
 
 fn enabled_default() -> bool {
@@ -106,6 +147,8 @@ pub struct ImportSummary {
     pub duplicates: usize,
     pub invalid: usize,
     pub over_limit: usize,
+    /// Spellings added to terms that already existed.
+    pub spellings_added: usize,
 }
 
 /// The persisted vocabulary list.
@@ -141,7 +184,14 @@ impl Vocabulary {
             return Err(VocabError::Full);
         }
         let id = self.fresh_id();
-        self.entries.push(VocabEntry { id: id.clone(), term, enabled: true, source, created_ms: now_ms });
+        self.entries.push(VocabEntry {
+            id: id.clone(),
+            term,
+            enabled: true,
+            source,
+            created_ms: now_ms,
+            sounds_like: Vec::new(),
+        });
         Ok(id)
     }
 
@@ -152,8 +202,27 @@ impl Vocabulary {
         if let Some(existing) = self.find_key(&term_key(&term), Some(id)) {
             return Err(VocabError::Duplicate(existing.term.clone()));
         }
-        self.entries[index].term = term;
+        let entry = &mut self.entries[index];
+        entry.sounds_like = clean_sounds_like(&term, &entry.sounds_like);
+        entry.term = term;
         Ok(())
+    }
+
+    /// Replaces an entry's "sounds like" spellings; returns the kept ones.
+    pub fn set_sounds_like<S: AsRef<str>>(&mut self, id: &str, raw: &[S]) -> Result<Vec<String>, VocabError> {
+        let index = self.position(id)?;
+        let entry = &mut self.entries[index];
+        entry.sounds_like = clean_sounds_like(&entry.term, raw);
+        Ok(entry.sounds_like.clone())
+    }
+
+    /// Adds `raw` spellings missing from the entry at `index`; returns how many.
+    fn merge_sounds_like(&mut self, index: usize, raw: &[String]) -> usize {
+        let entry = &mut self.entries[index];
+        let before = entry.sounds_like.len();
+        let joined: Vec<&str> = entry.sounds_like.iter().chain(raw).map(String::as_str).collect();
+        entry.sounds_like = clean_sounds_like(&entry.term, &joined);
+        entry.sounds_like.len() - before
     }
 
     /// Turns an entry on or off.
@@ -170,22 +239,42 @@ impl Vocabulary {
         Ok(())
     }
 
-    /// Adds every new term from `terms`, skipping duplicates and invalid ones.
-    pub fn import<I, S>(&mut self, terms: I, source: VocabSource, now_ms: i64) -> ImportSummary
+    /// Adds every new term from `terms`, skipping invalid ones. A term that
+    /// already exists is counted as a duplicate and gains the spellings it
+    /// was missing.
+    pub fn import<I, T>(&mut self, terms: I, source: VocabSource, now_ms: i64) -> ImportSummary
     where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
+        I: IntoIterator<Item = T>,
+        T: Into<NewTerm>,
     {
         let mut summary = ImportSummary::default();
-        for raw in terms {
-            match self.add(raw.as_ref(), source, now_ms) {
-                Ok(_) => summary.added += 1,
-                Err(VocabError::Duplicate(_)) => summary.duplicates += 1,
+        for new in terms.into_iter().map(Into::into) {
+            match self.add(&new.term, source, now_ms) {
+                Ok(id) => {
+                    summary.added += 1;
+                    if let Ok(index) = self.position(&id) {
+                        self.merge_sounds_like(index, &new.sounds_like);
+                    }
+                }
+                Err(VocabError::Duplicate(_)) => {
+                    summary.duplicates += 1;
+                    let key = normalize_term(&new.term).map(|t| term_key(&t)).unwrap_or_default();
+                    if let Some(index) = self.entries.iter().position(|e| term_key(&e.term) == key) {
+                        summary.spellings_added += self.merge_sounds_like(index, &new.sounds_like);
+                    }
+                }
                 Err(VocabError::Full) => summary.over_limit += 1,
                 Err(VocabError::Invalid | VocabError::NotFound) => summary.invalid += 1,
             }
         }
         summary
+    }
+
+    /// The "sounds like" corrections of the enabled entries.
+    pub fn corrections(&self) -> crate::sounds_like::Corrections {
+        crate::sounds_like::Corrections::new(
+            self.entries.iter().filter(|e| e.enabled).map(|e| (e.term.as_str(), e.sounds_like.as_slice())),
+        )
     }
 
     /// Terms sent to Gemini: the enabled ones, sanitized.
@@ -226,6 +315,42 @@ mod tests {
         assert_eq!(vocab.search("voice").len(), 1);
         vocab.remove(&id).unwrap();
         assert_eq!(vocab.remove(&id), Err(VocabError::NotFound));
+    }
+
+    #[test]
+    fn import_merges_sounds_like_into_existing_terms() {
+        let mut vocab = Vocabulary::default();
+        vocab.add("orca", VocabSource::Manual, 1).unwrap();
+        let summary = vocab.import(
+            [
+                NewTerm { term: "Orca".into(), sounds_like: vec!["ốc cà".into(), "o ca".into(), "ORCA".into()] },
+                NewTerm {
+                    term: "config".into(),
+                    sounds_like: vec!["con phích".into(), "Con Phích".into(), "x".into()],
+                },
+            ],
+            VocabSource::Hex,
+            2,
+        );
+        assert_eq!((summary.added, summary.duplicates, summary.spellings_added), (1, 1, 2));
+        assert_eq!(vocab.entries[0].sounds_like, vec!["ốc cà", "o ca"]);
+        assert_eq!(vocab.entries[1].sounds_like, vec!["con phích"]);
+        let again =
+            vocab.import([NewTerm { term: "orca".into(), sounds_like: vec!["o ca".into()] }], VocabSource::Hex, 3);
+        assert_eq!(again.spellings_added, 0);
+        assert_eq!(vocab.corrections().apply("mở ốc cà và con phích").text, "mở orca và config");
+        let id = vocab.entries[1].id.clone();
+        assert_eq!(vocab.set_sounds_like(&id, &["  cần   phích ", "config"]).unwrap(), vec!["cần phích"]);
+        vocab.set_enabled(&id, false).unwrap();
+        assert_eq!(vocab.corrections().apply("cần phích").text, "cần phích");
+    }
+
+    #[test]
+    fn old_files_without_sounds_like_still_load() {
+        let old = r#"{"entries":[{"id":"v1","term":"Orca","enabled":true,"source":"hex","created_ms":5}],"next_id":1}"#;
+        let vocab: Vocabulary = serde_json::from_str(old).unwrap();
+        assert!(vocab.entries[0].sounds_like.is_empty());
+        assert!(!serde_json::to_string(&vocab).unwrap().contains("sounds_like"));
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod keychain;
 #[cfg(target_os = "macos")]
 pub mod platform;
 pub mod settings;
+pub mod sounds_like;
 pub mod state_machine;
 pub mod storage;
 pub mod transcribe;

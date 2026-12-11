@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::hotkey::{Hotkey, Modifiers};
+use crate::vocab::NewTerm;
 
 /// Where Hex keeps its settings.
 pub fn default_path() -> Option<PathBuf> {
@@ -49,7 +50,8 @@ struct RawSettings {
 /// What GemVoice can take from Hex.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HexSettings {
-    pub terms: Vec<String>,
+    /// Terms with their `sounds_like` spellings.
+    pub terms: Vec<NewTerm>,
     /// Entries that were neither a string nor an object with `term`.
     pub skipped: usize,
     /// Modifiers-only hotkey, when Hex uses one.
@@ -69,13 +71,22 @@ impl RawModifier {
     }
 }
 
+/// The string spellings of an entry's `sounds_like` list.
+fn sounds_like(entry: &serde_json::Value) -> Vec<String> {
+    entry
+        .get("sounds_like")
+        .and_then(serde_json::Value::as_array)
+        .map(|list| list.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
 /// Parses Hex settings JSON.
 pub fn parse(json: &str) -> Result<HexSettings, HexError> {
     let raw: RawSettings = serde_json::from_str(json).map_err(|e| HexError::Parse(e.to_string()))?;
     let mut out = HexSettings::default();
     for entry in &raw.vocabulary {
         match entry.as_str().or_else(|| entry.get("term").and_then(serde_json::Value::as_str)) {
-            Some(term) => out.terms.push(term.to_owned()),
+            Some(term) => out.terms.push(NewTerm { term: term.to_owned(), sounds_like: sounds_like(entry) }),
             None => out.skipped += 1,
         }
     }
@@ -109,7 +120,8 @@ mod tests {
         let json = r#"{"vocabulary":["GemVoice",{"term":"Orca","sounds_like":["orka"]},42],
             "dictation_hotkey":{"keys":[{"modifier":"option","side":"any"}]},"shortcut_mode":"hold","other":1}"#;
         let s = parse(json).unwrap();
-        assert_eq!(s.terms, vec!["GemVoice", "Orca"]);
+        let terms: Vec<_> = s.terms.iter().map(|t| (t.term.as_str(), t.sounds_like.clone())).collect();
+        assert_eq!(terms, vec![("GemVoice", vec![]), ("Orca", vec!["orka".to_owned()])]);
         assert_eq!(s.skipped, 1);
         assert_eq!(s.hotkey.unwrap().label(), "Option");
         assert_eq!(s.hold_mode, Some(true));
@@ -122,7 +134,7 @@ mod tests {
         let body = r#"{"vocabulary":["a"]}"#;
         std::fs::write(&path, body).unwrap();
         let before = std::fs::metadata(&path).unwrap().modified().unwrap();
-        assert_eq!(read(&path).unwrap().terms, vec!["a"]);
+        assert_eq!(read(&path).unwrap().terms, vec![NewTerm::from("a")]);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before);
         assert!(matches!(read(&dir.path().join("missing.json")), Err(HexError::NotFound)));
