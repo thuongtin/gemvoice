@@ -25,7 +25,11 @@ custom vocabulary or with timestamps and speaker labels.
   optional output ducking while recording, a 7 minute recording cap.
 - **Vocabulary**: up to 1000 terms sent as `customVocabulary`, with enable,
   rename, search, and a read-only import from Hex
-  (`~/Library/Application Support/hex/settings.json`).
+  (`~/Library/Application Support/hex/settings.json`). Each term can list
+  "sounds like" spellings (`ốc cà, o ca` for Orca) that are replaced by the
+  term in every transcript, on word boundaries and case-insensitively. Hex's
+  `sounds_like` lists are imported too; re-importing merges new spellings
+  into existing terms.
 - **Transcribe File**: wav, m4a, mp3, flac, ogg, mp4, mov. Two modes,
   because the model ignores vocabulary when diarization is requested:
   *Vocabulary* and *Timestamps & Diarization*. Large files go through the
@@ -53,7 +57,7 @@ ext/gemvoice-core       Rust library + `gemvoice` CLI (no UI dependency)
   gemini/               request, response, client (inline + Files API), cost, errors
   platform/             mic capture, key tap, paste, permissions, ducking, login item
   engine/               dictation engine (state machine runner, file jobs)
-  wav, vocab, hotkey, state_machine, storage, settings, history, keychain, hex_import
+  wav, vocab, sounds_like, hotkey, state_machine, storage, settings, history, keychain, hex_import
 ext/gemvoice-native     nshm module exposing the engine to TSX as `GemVoice`
 ```
 
