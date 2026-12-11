@@ -229,11 +229,14 @@ pub enum HotkeyEvent {
 pub struct Matcher {
     hotkey: Hotkey,
     held: bool,
+    /// A modifiers-only hotkey became part of a chord (Cmd+Tab,
+    /// Cmd+Shift): nothing counts until its modifiers are all released.
+    spoiled: bool,
 }
 
 impl Matcher {
     pub fn new(hotkey: Hotkey) -> Matcher {
-        Matcher { hotkey, held: false }
+        Matcher { hotkey, held: false, spoiled: false }
     }
 
     pub fn hotkey(&self) -> Hotkey {
@@ -247,6 +250,7 @@ impl Matcher {
     /// Changes the hotkey; a held one is released first.
     pub fn set_hotkey(&mut self, hotkey: Hotkey) -> Option<HotkeyEvent> {
         self.hotkey = hotkey;
+        self.spoiled = false;
         self.release()
     }
 
@@ -279,15 +283,41 @@ impl Matcher {
             (Some(key), KeyInput::Up { code, .. }) if code == key => self.release(),
             (Some(_), KeyInput::Flags { modifiers }) if !modifiers.contains(required) => self.release(),
             (Some(_), _) => None,
-            (None, KeyInput::Flags { modifiers }) if modifiers == required => self.press(),
-            (None, KeyInput::Flags { .. }) => self.release(),
-            (None, KeyInput::Down { .. }) if self.held => {
-                self.held = false;
-                Some(HotkeyEvent::Aborted)
-            }
-            (None, _) => None,
+            (None, input) => self.feed_modifiers_only(required, input),
         }
     }
+
+    /// A modifiers-only hotkey: pressed when exactly its modifiers are held,
+    /// released when one of them goes up. Another key or an extra modifier
+    /// while it is held makes it part of a chord: `Aborted`, and nothing more
+    /// until its modifiers are all released, so Cmd+Shift+Tab with Command
+    /// neither presses nor releases it.
+    fn feed_modifiers_only(&mut self, required: Modifiers, input: KeyInput) -> Option<HotkeyEvent> {
+        match input {
+            KeyInput::Flags { modifiers } if !modifiers.contains(required) => {
+                self.spoiled = false;
+                self.release()
+            }
+            KeyInput::Flags { modifiers } if modifiers == required && !self.spoiled => self.press(),
+            KeyInput::Flags { modifiers } if modifiers != required => self.abort(),
+            KeyInput::Down { .. } if modifiers_held(&input, required) => self.abort(),
+            _ => None,
+        }
+    }
+
+    fn abort(&mut self) -> Option<HotkeyEvent> {
+        self.spoiled = true;
+        if !self.held {
+            return None;
+        }
+        self.held = false;
+        Some(HotkeyEvent::Aborted)
+    }
+}
+
+/// Whether a key down came while all of `required` were held.
+fn modifiers_held(input: &KeyInput, required: Modifiers) -> bool {
+    matches!(input, KeyInput::Down { modifiers, .. } if modifiers.contains(required))
 }
 
 /// Result of one event while recording a new hotkey.
@@ -365,6 +395,27 @@ mod tests {
         assert_eq!(m.feed(KeyInput::Flags { modifiers: OPT }), Some(HotkeyEvent::Pressed));
         assert_eq!(m.feed(KeyInput::Down { code: 48, modifiers: OPT, repeat: false }), Some(HotkeyEvent::Aborted));
         assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), None);
+    }
+
+    #[test]
+    fn modifier_only_ignores_chords_with_extra_modifiers() {
+        let cmd = Modifiers { command: true, ..Modifiers::NONE };
+        let cmd_shift = Modifiers { shift: true, ..cmd };
+        let mut m = Matcher::new(Hotkey { key_code: None, modifiers: cmd });
+        // Cmd+Shift+Tab: Shift going down aborts instead of releasing.
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd }), Some(HotkeyEvent::Pressed));
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd_shift }), Some(HotkeyEvent::Aborted));
+        assert_eq!(m.feed(KeyInput::Down { code: 48, modifiers: cmd_shift, repeat: false }), None);
+        // Shift up with Command still held is not a fresh press.
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd }), None);
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), None);
+        // After a full release, Command alone works again.
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd }), Some(HotkeyEvent::Pressed));
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), Some(HotkeyEvent::Released));
+        // Shift first, then Command: a chord from the start, never pressed.
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers { shift: true, ..Modifiers::NONE } }), None);
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd_shift }), None);
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd }), None);
     }
 
     #[test]
