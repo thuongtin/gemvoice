@@ -16,7 +16,7 @@ use gemvoice_core::transcribe::FILE_EXTENSIONS;
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
-pub use types::{Entry, FileJob, FileOutput, ImportReport, KeyInfo, Mic, Perms, Prefs, Status, Term};
+pub use types::{Entry, FileJob, FileOutput, ImportReport, KeyInfo, Mic, Perms, Prefs, ScreenPoint, Status, Term};
 
 /// How often the status signal follows the engine.
 const PUMP_PERIOD: Duration = Duration::from_millis(50);
@@ -273,6 +273,13 @@ impl GemVoice {
     /// Starts GemVoice at login, or stops doing so.
     pub async fn set_launch_at_login(enable: bool) -> Result<(), String> {
         off_main(move || engine().set_launch_at_login(enable)).await?
+    }
+
+    /// The mouse pointer in Cocoa screen coordinates (from the primary
+    /// display's bottom left corner, y up), to place the HUD.
+    pub fn pointer_location() -> ScreenPoint {
+        let (x, y) = gemvoice_core::platform::pointer::location();
+        ScreenPoint { x, y }
     }
 
     /// The folder holding the diagnostics logs.

@@ -215,6 +215,13 @@ impl Default for Status {
     }
 }
 
+/// A point on the screen, in points.
+#[derive(Debug, Clone, Copy, Default, PartialEq, JsObject)]
+pub struct ScreenPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
 /// Maps dBFS to a 0..1 meter position over the bottom 60 dB.
 pub fn meter_level(dbfs: f32) -> f32 {
     if !dbfs.is_finite() {
