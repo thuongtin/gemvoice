@@ -29,6 +29,7 @@ const PREFS = {
   silenceThresholdDbfs: -50,
   showHud: true,
   historyLimit: 500,
+  debugLogging: true,
 };
 
 /** Calls the app made to the faked native module, by method. */
@@ -66,6 +67,8 @@ function fakes(calls: Calls) {
       }),
       "GemVoice.keyInfo": async () => ({ source: "environment", masked: "AIza...wxyz" }),
       "GemVoice.launchAtLogin": async () => false,
+      "GemVoice.logFolder": "/Users/test/Library/Application Support/com.thuongtin.gemvoice/logs",
+      "GemVoice.openLogFolder": record("openLogFolder"),
     },
   };
 }
@@ -124,6 +127,16 @@ describe("GemVoice", () => {
     await app.press("role:button[Copy only]");
     await app.waitUntil(() => (calls.savePrefs ?? []).length === 1);
     expect(calls.savePrefs[0]).toEqual([{ ...PREFS, pasteMethod: "copy_only" }]);
+  });
+
+  test("settings shows the diagnostics folder and opens it", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-settings");
+    await app.waitFor("text:Write debug logs");
+    expect(app.texts()).toContain("/Users/test/Library/Application Support/com.thuongtin.gemvoice/logs");
+    await app.press("role:button[Open Log Folder]");
+    await app.waitUntil(() => (calls.openLogFolder ?? []).length === 1);
   });
 
   test("transcribe file offers both modes", async () => {

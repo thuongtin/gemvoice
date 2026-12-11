@@ -1,4 +1,4 @@
-// Settings: API key, microphone, hotkey, paste, ducking, HUD, languages and launch at login.
+// Settings: API key, microphone, hotkey, paste, ducking, HUD, languages, launch at login and diagnostics.
 
 import { resource, Scroll, signal, Text, View } from "nsh";
 import { GemVoice } from "gemvoice-native";
@@ -21,6 +21,7 @@ export function Settings() {
           <HotkeyCard />
           <PasteCard />
           <GeneralCard />
+          <DiagnosticsCard />
         </View>
       </View>
     </Scroll>
@@ -209,6 +210,25 @@ function GeneralCard() {
         value={p()?.historyLimit}
         onChange={(limit) => updatePrefs({ historyLimit: limit })}
       />
+    </Card>
+  );
+}
+
+function DiagnosticsCard() {
+  const p = () => prefs();
+  const folder = resource(() => Promise.resolve(GemVoice.logFolder()), { initialValue: "" });
+  return (
+    <Card title="Diagnostics">
+      <Toggle
+        label="Write debug logs"
+        hint="Timings, audio levels, error codes and paste results. Never your API key, transcripts or typed text."
+        checked={p()?.debugLogging ?? true}
+        onChange={(on) => updatePrefs({ debugLogging: on })}
+      />
+      <Text class="font-mono text-xs text-zinc-500 dark:text-zinc-400">{folder()}</Text>
+      <View class="flex-row">
+        <Btn label="Open Log Folder" onPress={() => GemVoice.openLogFolder().catch(fail)} />
+      </View>
     </Card>
   );
 }

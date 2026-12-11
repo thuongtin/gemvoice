@@ -336,6 +336,8 @@ pub struct Prefs {
     pub show_hud: bool,
     /// Number of history entries kept.
     pub history_limit: u32,
+    /// Write diagnostics (no keys or transcripts) to the logs folder.
+    pub debug_logging: bool,
 }
 
 impl From<&Settings> for Prefs {
@@ -361,6 +363,7 @@ impl From<&Settings> for Prefs {
             silence_threshold_dbfs: s.silence_threshold_dbfs,
             show_hud: s.show_hud,
             history_limit: count(s.history_limit),
+            debug_logging: s.debug_logging,
         }
     }
 }
@@ -389,6 +392,7 @@ impl Prefs {
         out.silence_threshold_dbfs = self.silence_threshold_dbfs;
         out.show_hud = self.show_hud;
         out.history_limit = self.history_limit as usize;
+        out.debug_logging = self.debug_logging;
         Ok(out.normalized())
     }
 }

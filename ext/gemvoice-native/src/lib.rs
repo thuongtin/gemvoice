@@ -275,6 +275,25 @@ impl GemVoice {
         off_main(move || engine().set_launch_at_login(enable)).await?
     }
 
+    /// The folder holding the diagnostics logs.
+    pub fn log_folder() -> String {
+        engine().log_dir().to_string_lossy().into_owned()
+    }
+
+    /// Shows the diagnostics folder in Finder (created when missing).
+    pub async fn open_log_folder() -> Result<(), String> {
+        off_main(|| {
+            let dir = engine().log_dir();
+            fs::create_dir_all(&dir).map_err(|e| format!("Could not create the log folder: {e}"))?;
+            std::process::Command::new("/usr/bin/open")
+                .arg(&dir)
+                .status()
+                .map_err(|e| format!("Could not open the log folder: {e}"))
+                .map(|_| ())
+        })
+        .await?
+    }
+
     /// The file types Transcribe File accepts.
     pub fn file_extensions() -> Vec<String> {
         FILE_EXTENSIONS.iter().map(|e| (*e).to_owned()).collect()
