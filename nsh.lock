@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "gemvoice-native",
+      "version": "0.1.0",
+      "path": "ext/gemvoice-native",
+      "module": "gemvoice-native"
+    }
+  ]
+}

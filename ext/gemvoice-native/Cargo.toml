@@ -1,0 +1,19 @@
+[package]
+name = "gemvoice-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "GemVoice nshm: exposes the dictation engine of gemvoice-core to the TSX UI."
+keywords = ["nshm"]
+
+[workspace]
+
+[dependencies]
+gemvoice-core = { path = "../gemvoice-core" }
+nsh-core = "0.9.0"
+
+[package.metadata.nsh.macos.infoPlist]
+NSMicrophoneUsageDescription = "GemVoice records your voice while you hold the dictation hotkey and sends the audio to Gemini for transcription."
+
+[package.metadata.nsh.macos.entitlements]
+"com.apple.security.device.audio-input" = true

@@ -69,9 +69,13 @@ impl Store {
         Store { dir: dir.into() }
     }
 
-    /// The default directory outside the app (CLI):
-    /// `~/Library/Application Support/com.thuongtin.gemvoice`.
+    /// The shared directory of the app and the CLI:
+    /// `~/Library/Application Support/com.thuongtin.gemvoice`, or
+    /// `GEMVOICE_DATA_DIR` when set (tests, side-by-side profiles).
     pub fn default_dir() -> PathBuf {
+        if let Some(dir) = std::env::var_os("GEMVOICE_DATA_DIR").filter(|d| !d.is_empty()) {
+            return PathBuf::from(dir);
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         home.join("Library/Application Support/com.thuongtin.gemvoice")
     }

@@ -1,0 +1,292 @@
+//! GemVoice's nshm: the TSX UI reaches the dictation engine of
+//! `gemvoice-core` only through the `GemVoice` module below.
+
+mod types;
+
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use gemvoice_core::engine::Engine;
+use gemvoice_core::hotkey::Hotkey;
+use gemvoice_core::storage::Store;
+use gemvoice_core::transcribe::FILE_EXTENSIONS;
+use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::prelude::*;
+
+pub use types::{Entry, FileJob, FileOutput, ImportReport, KeyInfo, Mic, Perms, Prefs, Status, Term};
+
+/// How often the status signal follows the engine.
+const PUMP_PERIOD: Duration = Duration::from_millis(50);
+
+static ENGINE: OnceLock<Engine> = OnceLock::new();
+
+thread_local! {
+    /// The pump's task: dropping it would cancel it, so it is kept here
+    /// for the life of the app.
+    static PUMP: RefCell<Option<Spawned<()>>> = const { RefCell::new(None) };
+}
+
+/// The engine shared by every window, started on first use with the data
+/// directory the CLI uses too.
+fn engine() -> &'static Engine {
+    ENGINE.get_or_init(|| Engine::start(Store::new(Store::default_dir())))
+}
+
+/// Runs `f` on a worker thread so the UI never waits on I/O.
+async fn off_main<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> Result<R, String> {
+    blocking(f).await.map_err(|e| format!("Background task failed: {e}"))
+}
+
+/// Keeps the `Status` global in step with the engine: on every change, and
+/// continuously while the meter or the recording clock moves.
+fn start_pump(state: Signal<Status>) {
+    if PUMP.with(|p| p.borrow().is_some()) {
+        return;
+    }
+    let seen = Cell::new(u64::MAX);
+    // Detached: the pump lives as long as the app, not the first caller.
+    let task = Owner::detached().run(|| {
+        set_interval(PUMP_PERIOD, move || {
+            let engine = engine();
+            let version = engine.version();
+            let live = state.with(|s| s.phase == "recording" || s.monitoring);
+            if version == seen.get() && !live {
+                return;
+            }
+            seen.set(version);
+            let snapshot = engine.snapshot();
+            state.set(Status::from(&snapshot));
+        })
+    });
+    PUMP.with(|p| *p.borrow_mut() = Some(task));
+}
+
+/// GemVoice's dictation engine: recording, transcription, history,
+/// vocabulary and settings.
+#[module]
+pub struct GemVoice;
+
+#[module]
+impl GemVoice {
+    /// The engine's live status; updates by itself.
+    pub async fn status() -> Signal<Status> {
+        let state = global::<Status>();
+        state.set(Status::from(&engine().snapshot()));
+        start_pump(state);
+        state
+    }
+
+    /// Starts recording, as pressing the hotkey would.
+    pub fn start_dictation() {
+        engine().start_dictation();
+    }
+
+    /// Stops recording and transcribes.
+    pub fn stop_dictation() {
+        engine().stop_dictation();
+    }
+
+    /// Starts or stops recording.
+    pub fn toggle_dictation() {
+        engine().toggle_dictation();
+    }
+
+    /// Cancels the recording or the transcription in flight.
+    pub fn cancel_dictation() {
+        engine().cancel_dictation();
+    }
+
+    /// Clears the error or notice.
+    pub fn dismiss_message() {
+        engine().dismiss_message();
+    }
+
+    /// The editable settings.
+    pub fn prefs() -> Prefs {
+        Prefs::from(&engine().settings())
+    }
+
+    /// Saves the settings; returns them as stored.
+    pub fn save_prefs(prefs: Prefs) -> Result<Prefs, String> {
+        let engine = engine();
+        let next = prefs.apply(&engine.settings())?;
+        engine.update_settings(next).map(|s| Prefs::from(&s))
+    }
+
+    /// While on, the next key combination becomes the hotkey (Esc cancels).
+    pub fn capture_hotkey(on: bool) {
+        engine().capture_hotkey(on);
+    }
+
+    /// Puts the hotkey back to F18.
+    pub fn reset_hotkey() -> Result<(), String> {
+        let engine = engine();
+        let mut settings = engine.settings();
+        settings.hotkey = Hotkey::f18();
+        engine.update_settings(settings).map(|_| ())
+    }
+
+    /// Listens to the microphone for the level meter outside a recording.
+    pub fn set_monitor(on: bool) {
+        engine().set_monitor(on);
+    }
+
+    /// History entries whose text or file name contains `query`, newest first.
+    pub fn history(query: String) -> Vec<Entry> {
+        engine().history(&query).iter().map(Entry::from).collect()
+    }
+
+    /// Deletes one history entry.
+    pub fn delete_entry(id: String) -> Result<bool, String> {
+        engine().delete_history(&id)
+    }
+
+    /// Deletes the whole history.
+    pub fn clear_history() -> Result<(), String> {
+        engine().clear_history()
+    }
+
+    /// Puts `text` on the clipboard; whether it worked.
+    pub fn copy(text: String) -> bool {
+        engine().copy_text(&text)
+    }
+
+    /// Pastes the newest transcript into the focused app.
+    pub fn paste_last() -> Result<(), String> {
+        engine().paste_last()
+    }
+
+    /// Vocabulary terms containing `query`.
+    pub fn vocabulary(query: String) -> Vec<Term> {
+        engine().vocabulary(&query).iter().map(Term::from).collect()
+    }
+
+    /// The most terms the vocabulary holds.
+    pub fn vocabulary_limit() -> u32 {
+        u32::try_from(engine().vocabulary_limit()).unwrap_or(u32::MAX)
+    }
+
+    /// Adds a term; returns its id.
+    pub fn add_term(term: String) -> Result<String, String> {
+        engine().add_term(&term)
+    }
+
+    /// Changes a term's text.
+    pub fn rename_term(id: String, term: String) -> Result<(), String> {
+        engine().rename_term(&id, &term)
+    }
+
+    /// Turns a term on or off.
+    pub fn set_term_enabled(id: String, enabled: bool) -> Result<(), String> {
+        engine().set_term_enabled(&id, enabled)
+    }
+
+    /// Removes a term.
+    pub fn remove_term(id: String) -> Result<(), String> {
+        engine().remove_term(&id)
+    }
+
+    /// Imports the vocabulary of Hex (read only).
+    pub async fn import_hex() -> Result<ImportReport, String> {
+        off_main(|| engine().import_hex()).await?.map(ImportReport::from)
+    }
+
+    /// Lets the user choose an audio or video file; its path, or `null`.
+    pub async fn pick_audio_file() -> Result<Option<String>, String> {
+        let dialog = OpenDialog::files()
+            .filter(FileFilter::new("Audio or video", FILE_EXTENSIONS))
+            .title("Choose a file to transcribe")
+            .button_label("Transcribe");
+        let picked = pick_paths(dialog).await?;
+        Ok(picked.and_then(|paths| paths.into_iter().next()).map(|p| p.to_string_lossy().into_owned()))
+    }
+
+    /// Starts transcribing `path`; `diarize` picks timestamps and speakers
+    /// over the vocabulary.
+    pub fn transcribe_file(path: String, diarize: bool) -> Result<(), String> {
+        engine().transcribe_file(&path, diarize)
+    }
+
+    /// Stops the file transcription.
+    pub fn cancel_file() {
+        engine().cancel_file();
+    }
+
+    /// Asks where to save `text` (suggesting `file_name`) and writes it;
+    /// the saved path, or `null` when cancelled.
+    pub async fn export_text(text: String, file_name: String) -> Result<Option<String>, String> {
+        let extension = file_name.rsplit_once('.').map(|(_, e)| e.to_owned()).unwrap_or_else(|| "txt".into());
+        let dialog = SaveDialog::new()
+            .file_name(file_name)
+            .filter(FileFilter::new(extension.to_uppercase(), [extension]));
+        let Some(path) = pick_save_path(dialog).await? else {
+            return Ok(None);
+        };
+        let shown = path.to_string_lossy().into_owned();
+        off_main(move || write_text(path, &text)).await??;
+        Ok(Some(shown))
+    }
+
+    /// Checks the API key against Gemini.
+    pub async fn test_connection() -> Result<String, String> {
+        off_main(|| engine().test_connection()).await?
+    }
+
+    /// Where the API key comes from, masked.
+    pub async fn key_info() -> Result<KeyInfo, String> {
+        off_main(|| KeyInfo::from(engine().key_status())).await
+    }
+
+    /// Stores the API key in the Keychain; returns it masked.
+    pub async fn save_key(key: String) -> Result<String, String> {
+        off_main(move || engine().save_key(&key)).await?
+    }
+
+    /// Removes the API key from the Keychain.
+    pub async fn clear_key() -> Result<(), String> {
+        off_main(|| engine().clear_key()).await?
+    }
+
+    /// Microphone, Accessibility and Input Monitoring states.
+    pub async fn permissions() -> Result<Perms, String> {
+        off_main(|| Perms::from(engine().permissions())).await
+    }
+
+    /// Asks for a permission and opens its System Settings pane
+    /// (`microphone`, `accessibility` or `input_monitoring`).
+    pub async fn open_permission(pane: String) -> Result<(), String> {
+        off_main(move || engine().open_permission(&pane)).await?
+    }
+
+    /// Audio input devices, default first.
+    pub async fn microphones() -> Result<Vec<Mic>, String> {
+        off_main(|| engine().microphones().iter().map(Mic::from).collect()).await
+    }
+
+    /// Whether GemVoice starts at login.
+    pub async fn launch_at_login() -> Result<bool, String> {
+        off_main(|| engine().launch_at_login()).await
+    }
+
+    /// Starts GemVoice at login, or stops doing so.
+    pub async fn set_launch_at_login(enable: bool) -> Result<(), String> {
+        off_main(move || engine().set_launch_at_login(enable)).await?
+    }
+
+    /// The file types Transcribe File accepts.
+    pub fn file_extensions() -> Vec<String> {
+        FILE_EXTENSIONS.iter().map(|e| (*e).to_owned()).collect()
+    }
+}
+
+fn write_text(path: PathBuf, text: &str) -> Result<(), String> {
+    fs::write(&path, text).map_err(|e| format!("Could not save the file: {e}"))
+}
+
+#[native_module("gemvoice-native")]
+fn native(registry: &mut Registry) {
+    registry.module::<GemVoice>();
+}

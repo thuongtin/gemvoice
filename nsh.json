@@ -1,0 +1,15 @@
+{
+  "name": "GemVoice",
+  "id": "com.thuongtin.gemvoice",
+  "version": "0.1.0",
+  "build": 1,
+  "dependencies": {
+    "gemvoice-native": {
+      "path": "ext/gemvoice-native"
+    }
+  },
+  "capabilities": {
+    "application": true,
+    "windows": { "kinds": ["normal", "overlay"], "levels": ["normal", "floating"], "max": 2, "overlay": true }
+  }
+}
