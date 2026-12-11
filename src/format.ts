@@ -55,6 +55,14 @@ export function parseLanguages(text: string): string[] {
   return [...seen];
 }
 
+/** "Sounds like" spellings typed as `ốc cà, o ca`: trimmed, without blanks. */
+export function parseSpellings(text: string): string[] {
+  return text
+    .split(/[,;\n]+/)
+    .map((part) => part.trim().replace(/\s+/g, " "))
+    .filter((part) => part.length > 0);
+}
+
 /** The base name of a path, for titles and default export names. */
 export function baseName(path: string): string {
   const parts = path.split("/");

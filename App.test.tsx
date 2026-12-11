@@ -50,15 +50,16 @@ function fakes(calls: Calls) {
       "GemVoice.savePrefs": record("savePrefs", PREFS),
       "GemVoice.history": [ENTRY],
       "GemVoice.vocabulary": [
-        { id: "t1", term: "Kubernetes", enabled: true, source: "manual", createdMs: 1 },
-        { id: "t2", term: "GemVoice", enabled: false, source: "hex", createdMs: 2 },
+        { id: "t1", term: "Kubernetes", enabled: true, source: "manual", createdMs: 1, soundsLike: [] },
+        { id: "t2", term: "GemVoice", enabled: false, source: "hex", createdMs: 2, soundsLike: ["gem boi", "dem voice"] },
       ],
       "GemVoice.vocabularyLimit": 1000,
       "GemVoice.fileExtensions": ["wav", "m4a", "mp3", "flac", "ogg", "mp4", "mov"],
       "GemVoice.addTerm": record("addTerm", "t3"),
       "GemVoice.toggleDictation": record("toggleDictation"),
       "GemVoice.copy": record("copy", true),
-      "GemVoice.importHex": record("importHex", { added: 3, duplicates: 1, invalid: 0, overLimit: 0 }),
+      "GemVoice.importHex": record("importHex", { added: 3, duplicates: 1, invalid: 0, overLimit: 0, spellingsAdded: 2 }),
+      "GemVoice.setTermSoundsLike": record("setTermSoundsLike", ["gem voi"]),
       "GemVoice.microphones": async () => [{ id: "mic-1", name: "Blue Yeti X", isDefault: true }],
       "GemVoice.permissions": async () => ({
         microphone: "granted",
@@ -115,7 +116,21 @@ describe("GemVoice", () => {
     await app.waitUntil(() => (calls.addTerm ?? []).length === 1);
     expect(calls.addTerm[0]).toEqual(["Gemini Live"]);
     await app.press("role:button[Import from Hex]");
-    await app.waitFor("text:Imported 3 terms from Hex (1 already here)");
+    await app.waitFor("text:Imported 3 terms from Hex (1 already here, 2 new sounds-like spellings)");
+    expect(app.texts()).toContain("Sounds like: gem boi, dem voice");
+  });
+
+  test("vocabulary edits sounds-like spellings", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-vocabulary");
+    await app.waitFor("text:Sounds like: gem boi, dem voice");
+    await app.press("id:vocab-edit-t2");
+    await app.waitFor("id:vocab-sounds-like");
+    await app.type("id:vocab-sounds-like", ",  , gem   voi");
+    await app.press("role:button[Save]");
+    await app.waitUntil(() => (calls.setTermSoundsLike ?? []).length === 1);
+    expect(calls.setTermSoundsLike[0]).toEqual(["t2", ["gem boi", "dem voice", "gem voi"]]);
   });
 
   test("settings shows the masked key and saves prefs", async () => {

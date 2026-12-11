@@ -9,6 +9,7 @@ import {
   errorText,
   meterPercent,
   parseLanguages,
+  parseSpellings,
   usd,
   withExtension,
 } from "./format";
@@ -51,6 +52,11 @@ describe("format", () => {
   test("languages parse into a clean list", () => {
     expect(parseLanguages(" vi, en;en  fr ")).toEqual(["vi", "en", "fr"]);
     expect(parseLanguages("")).toEqual([]);
+  });
+
+  test("spellings", () => {
+    expect(parseSpellings(" ốc cà,  o   ca ;\n,")).toEqual(["ốc cà", "o ca"]);
+    expect(parseSpellings("")).toEqual([]);
   });
 
   test("file names", () => {

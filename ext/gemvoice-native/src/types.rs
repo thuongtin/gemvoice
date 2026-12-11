@@ -274,6 +274,8 @@ pub struct Term {
     pub source: String,
     /// When it was added, in milliseconds since 1970.
     pub created_ms: f64,
+    /// Misheard spellings replaced by the term after a transcription.
+    pub sounds_like: Vec<String>,
 }
 
 impl From<&VocabEntry> for Term {
@@ -288,6 +290,7 @@ impl From<&VocabEntry> for Term {
             }
             .into(),
             created_ms: e.created_ms as f64,
+            sounds_like: e.sounds_like.clone(),
         }
     }
 }
@@ -303,6 +306,8 @@ pub struct ImportReport {
     pub invalid: u32,
     /// Terms beyond the 1000 term limit.
     pub over_limit: u32,
+    /// "Sounds like" spellings added to terms that were already here.
+    pub spellings_added: u32,
 }
 
 impl From<ImportSummary> for ImportReport {
@@ -312,6 +317,7 @@ impl From<ImportSummary> for ImportReport {
             duplicates: count(s.duplicates),
             invalid: count(s.invalid),
             over_limit: count(s.over_limit),
+            spellings_added: count(s.spellings_added),
         }
     }
 }

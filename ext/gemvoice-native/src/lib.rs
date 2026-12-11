@@ -184,6 +184,11 @@ impl GemVoice {
         engine().set_term_enabled(&id, enabled)
     }
 
+    /// Replaces a term's "sounds like" spellings; returns the kept ones.
+    pub fn set_term_sounds_like(id: String, spellings: Vec<String>) -> Result<Vec<String>, String> {
+        engine().set_term_sounds_like(&id, &spellings)
+    }
+
     /// Removes a term.
     pub fn remove_term(id: String) -> Result<(), String> {
         engine().remove_term(&id)
