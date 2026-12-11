@@ -107,6 +107,20 @@ export function setLaunchAtLogin(on: boolean): void {
       updatePrefs({ launchAtLogin: on });
       refreshLaunchAtLogin();
     })
+    .catch((error) => {
+      refreshLaunchAtLogin();
+      fail(error);
+    });
+}
+
+/**
+ * Flips launch at login from what the system reports now, not from the
+ * shared signal: the menu bar item opens without refreshing it, and the
+ * user may have approved or removed the item in System Settings meanwhile.
+ */
+export function toggleLaunchAtLogin(): void {
+  GemVoice.launchAtLogin()
+    .then((on) => setLaunchAtLogin(!on))
     .catch(fail);
 }
 
