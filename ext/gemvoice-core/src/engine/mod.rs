@@ -31,7 +31,7 @@ use crate::platform::audio::{Levels, MicInfo, Recorder, list_inputs};
 use crate::platform::key_tap::KeyTap;
 use crate::platform::paste::{self, PasteOutcome};
 use crate::platform::{login, permissions};
-use crate::settings::Settings;
+use crate::settings::{HudPosition, Settings};
 use crate::sounds_like::Corrections;
 use crate::state_machine::Phase;
 use crate::storage::{Store, now_ms};
@@ -181,7 +181,7 @@ pub struct Snapshot {
     pub message: Option<String>,
     pub hotkey_label: String,
     pub key_tap_active: bool,
-    pub show_hud: bool,
+    pub hud_position: HudPosition,
     pub latest: Option<HistoryEntry>,
     pub history_count: usize,
     pub total_cost_usd: f64,
@@ -267,7 +267,7 @@ impl Engine {
             message: view.message,
             hotkey_label: data.settings.hotkey.label(),
             key_tap_active: self.tap.is_active(),
-            show_hud: data.settings.show_hud,
+            hud_position: data.settings.hud_position,
             latest: data.history.entries.first().cloned(),
             history_count: data.history.entries.len(),
             total_cost_usd: data.history.total_cost(),

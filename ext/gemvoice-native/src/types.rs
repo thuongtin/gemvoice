@@ -5,7 +5,7 @@ use gemvoice_core::engine::{FileResult, FileView, KeyStatus, Snapshot};
 use gemvoice_core::history::{EntryKind, HistoryEntry};
 use gemvoice_core::platform::audio::MicInfo;
 use gemvoice_core::platform::permissions::{Access, Permissions};
-use gemvoice_core::settings::{HotkeyMode, PasteMethod, Settings};
+use gemvoice_core::settings::{HotkeyMode, HudPosition, PasteMethod, Settings};
 use gemvoice_core::vocab::{ImportSummary, VocabEntry, VocabSource};
 use gemvoice_core::wav::FLOOR_DBFS;
 use nsh_core::prelude::*;
@@ -172,8 +172,8 @@ pub struct Status {
     pub hotkey_label: String,
     /// The global key listener runs (needs Input Monitoring).
     pub key_tap_active: bool,
-    /// Show the floating recording pill.
-    pub show_hud: bool,
+    /// Where the floating pill appears: `top`, `bottom` or `hidden`.
+    pub hud_position: String,
     /// The newest transcript.
     pub latest: Option<Entry>,
     /// Number of history entries.
@@ -204,7 +204,7 @@ impl Default for Status {
             message: None,
             hotkey_label: String::new(),
             key_tap_active: false,
-            show_hud: true,
+            hud_position: HudPosition::Bottom.as_str().into(),
             latest: None,
             history_count: 0,
             total_cost_usd: 0.0,
@@ -250,7 +250,7 @@ impl From<&Snapshot> for Status {
             message: s.message.clone(),
             hotkey_label: s.hotkey_label.clone(),
             key_tap_active: s.key_tap_active,
-            show_hud: s.show_hud,
+            hud_position: s.hud_position.as_str().into(),
             latest: s.latest.as_ref().map(Entry::from),
             history_count: count(s.history_count),
             total_cost_usd: s.total_cost_usd,
@@ -345,8 +345,8 @@ pub struct Prefs {
     pub language_codes: Vec<String>,
     /// Recordings quieter than this (dBFS) are not sent.
     pub silence_threshold_dbfs: f32,
-    /// Show the floating recording pill.
-    pub show_hud: bool,
+    /// Where the floating pill appears: `top`, `bottom` or `hidden`.
+    pub hud_position: String,
     /// Number of history entries kept.
     pub history_limit: u32,
     /// Write diagnostics (no keys or transcripts) to the logs folder.
@@ -374,7 +374,7 @@ impl From<&Settings> for Prefs {
             smart_formatting: s.smart_formatting,
             language_codes: s.language_codes.clone(),
             silence_threshold_dbfs: s.silence_threshold_dbfs,
-            show_hud: s.show_hud,
+            hud_position: s.hud_position.as_str().into(),
             history_limit: count(s.history_limit),
             debug_logging: s.debug_logging,
         }
@@ -403,7 +403,8 @@ impl Prefs {
         out.smart_formatting = self.smart_formatting;
         out.language_codes = self.language_codes.clone();
         out.silence_threshold_dbfs = self.silence_threshold_dbfs;
-        out.show_hud = self.show_hud;
+        out.hud_position = HudPosition::parse(&self.hud_position)
+            .ok_or_else(|| format!("Unknown HUD position {}", self.hud_position))?;
         out.history_limit = self.history_limit as usize;
         out.debug_logging = self.debug_logging;
         Ok(out.normalized())
@@ -491,7 +492,9 @@ mod tests {
         prefs.hotkey_mode = "toggle".into();
         prefs.paste_method = "copy_only".into();
         prefs.duck_percent = 250;
+        prefs.hud_position = "top".into();
         let out = prefs.apply(&base).unwrap();
+        assert_eq!(out.hud_position, HudPosition::Top);
         assert_eq!(out.hotkey, base.hotkey);
         assert_eq!(out.hotkey_mode, HotkeyMode::Toggle);
         assert_eq!(out.paste_method, PasteMethod::CopyOnly);
@@ -503,6 +506,9 @@ mod tests {
         let base = Settings::default();
         let mut prefs = Prefs::from(&base);
         prefs.hotkey_mode = "sometimes".into();
+        assert!(prefs.apply(&base).is_err());
+        let mut prefs = Prefs::from(&base);
+        prefs.hud_position = "left".into();
         assert!(prefs.apply(&base).is_err());
     }
 }

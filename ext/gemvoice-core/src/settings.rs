@@ -26,6 +26,34 @@ pub enum PasteMethod {
     CopyOnly,
 }
 
+/// Where the floating HUD appears, as in Hex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HudPosition {
+    /// Just below the menu bar.
+    Top,
+    /// Above the Dock or the bottom edge.
+    #[default]
+    Bottom,
+    /// No HUD.
+    Hidden,
+}
+
+impl HudPosition {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HudPosition::Top => "top",
+            HudPosition::Bottom => "bottom",
+            HudPosition::Hidden => "hidden",
+        }
+    }
+
+    /// Parses [`HudPosition::as_str`].
+    pub fn parse(text: &str) -> Option<HudPosition> {
+        [HudPosition::Top, HudPosition::Bottom, HudPosition::Hidden].into_iter().find(|p| p.as_str() == text)
+    }
+}
+
 /// Persisted settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -43,7 +71,10 @@ pub struct Settings {
     pub smart_formatting: bool,
     pub language_codes: Vec<String>,
     pub silence_threshold_dbfs: f32,
-    pub show_hud: bool,
+    pub hud_position: HudPosition,
+    /// The `show_hud` switch of older files, folded into `hud_position` on load.
+    #[serde(rename = "show_hud", skip_serializing)]
+    pub legacy_show_hud: Option<bool>,
     pub history_limit: usize,
     /// Write diagnostics (no keys or transcripts) to the logs folder.
     pub debug_logging: bool,
@@ -63,7 +94,8 @@ impl Default for Settings {
             smart_formatting: false,
             language_codes: Vec::new(),
             silence_threshold_dbfs: -50.0,
-            show_hud: true,
+            hud_position: HudPosition::Bottom,
+            legacy_show_hud: None,
             history_limit: 500,
             debug_logging: true,
         }
@@ -81,6 +113,9 @@ impl Settings {
         self.history_limit = self.history_limit.clamp(10, 5000);
         self.microphone = self.microphone.filter(|m| !m.trim().is_empty());
         self.language_codes.retain(|c| !c.trim().is_empty());
+        if self.legacy_show_hud.take() == Some(false) {
+            self.hud_position = HudPosition::Hidden;
+        }
         self
     }
 }
@@ -96,5 +131,20 @@ mod tests {
         assert_eq!(settings.hotkey_mode, HotkeyMode::Toggle);
         assert_eq!(settings.duck_percent, 100);
         assert_eq!(settings.hotkey, Hotkey::f18());
+        assert_eq!(settings.hud_position, HudPosition::Bottom);
+    }
+
+    #[test]
+    fn hud_position_migrates_from_show_hud() {
+        let off: Settings = serde_json::from_str(r#"{"show_hud":false}"#).unwrap();
+        let off = off.normalized();
+        assert_eq!(off.hud_position, HudPosition::Hidden);
+        assert!(!serde_json::to_string(&off).unwrap().contains("show_hud"));
+        let on: Settings = serde_json::from_str(r#"{"show_hud":true,"hud_position":"top"}"#).unwrap();
+        assert_eq!(on.normalized().hud_position, HudPosition::Top);
+        for p in [HudPosition::Top, HudPosition::Bottom, HudPosition::Hidden] {
+            assert_eq!(HudPosition::parse(p.as_str()), Some(p));
+        }
+        assert_eq!(HudPosition::parse("left"), None);
     }
 }
