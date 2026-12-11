@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::gemini::client::mime_for_extension;
 use crate::gemini::cost::{AUDIO_TOKENS_PER_SECOND, PRICING};
 use crate::gemini::response::format_timestamp;
-use crate::gemini::{Client, GeminiError, MODEL, Mode, Progress, Segment, TranscribeOptions, Transcript};
+use crate::gemini::{Client, GeminiError, MODEL, Mode, Progress, Segment, TranscribeOptions, Transcript, Word};
 use crate::history::{EntryKind, HistoryEntry};
 use crate::sounds_like::Corrections;
 
@@ -61,14 +61,27 @@ impl Outcome {
         }
     }
 
-    /// Applies "sounds like" corrections to the text and every segment;
-    /// returns how many spellings were replaced in the text.
+    /// Applies "sounds like" corrections to the text and every segment,
+    /// its timed words included (a spelling spanning several words merges
+    /// them, keeping the first start and the last end); returns how many
+    /// spellings were replaced in the text.
     pub fn correct(&mut self, corrections: &Corrections) -> usize {
         if corrections.is_empty() {
             return 0;
         }
         for segment in &mut self.segments {
             segment.text = corrections.apply(&segment.text).text;
+            let tokens: Vec<&str> = segment.words.iter().map(|w| w.word.as_str()).collect();
+            let words = corrections
+                .apply_tokens(&tokens)
+                .into_iter()
+                .map(|(range, word)| Word {
+                    word,
+                    start_ms: segment.words[range.start].start_ms,
+                    end_ms: segment.words[range.end - 1].end_ms,
+                })
+                .collect();
+            segment.words = words;
         }
         let corrected = corrections.apply(&self.text);
         self.text = corrected.text;
@@ -265,7 +278,7 @@ pub fn to_text(outcome: &Outcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gemini::{Usage, Word};
+    use crate::gemini::Usage;
 
     fn outcome_with(segments: Vec<Segment>, finish_reason: Option<&str>) -> Outcome {
         let transcript = Transcript {
@@ -290,6 +303,28 @@ mod tests {
         assert!(!outcome(vec![]).truncated);
         let json = serde_json::to_value(outcome_with(vec![], Some("MAX_TOKENS"))).unwrap();
         assert_eq!(json["truncated"], true);
+    }
+
+    #[test]
+    fn corrections_reach_the_timed_words() {
+        let words = vec![
+            Word { word: "Cooper".into(), start_ms: 0, end_ms: 300 },
+            Word { word: "Netties".into(), start_ms: 310, end_ms: 700 },
+            Word { word: "Orka.".into(), start_ms: 800, end_ms: 1_100 },
+        ];
+        let mut o = outcome(vec![Segment { speaker: None, text: "Cooper Netties Orka.".into(), words }]);
+        let spellings = (vec!["Cooper Netties".to_owned()], vec!["Orka".to_owned()]);
+        let corrections = Corrections::new([("Kubernetes", spellings.0.as_slice()), ("Orca", spellings.1.as_slice())]);
+        o.correct(&corrections);
+        let segment = &o.segments[0];
+        assert_eq!(segment.text, "Kubernetes Orca.");
+        assert_eq!(
+            segment.words,
+            vec![
+                Word { word: "Kubernetes".into(), start_ms: 0, end_ms: 700 },
+                Word { word: "Orca.".into(), start_ms: 800, end_ms: 1_100 },
+            ]
+        );
     }
 
     #[test]

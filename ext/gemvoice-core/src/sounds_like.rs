@@ -108,31 +108,29 @@ impl Corrections {
         best
     }
 
-    /// Replaces every listed spelling in `text` with its term.
-    pub fn apply(&self, text: &str) -> Corrected {
-        if self.rules.is_empty() {
-            return Corrected { text: text.to_owned(), replaced: 0 };
-        }
-        let chars: Vec<char> = text.chars().collect();
+    /// Every replacement in `chars`: `(start, len, output)` in character
+    /// offsets, in order and without overlaps.
+    fn edits(&self, chars: &[char]) -> Vec<(usize, usize, String)> {
         let lowered: Vec<char> = chars.iter().copied().map(fold).collect();
-        let mut out = String::with_capacity(text.len());
-        let mut replaced = 0;
+        let mut edits = Vec::new();
+        // Sentence starts are judged on the output so far, as `apply` writes it.
+        let mut out = String::new();
         let mut i = 0;
         while i < chars.len() {
-            match self.longest_at(&chars, &lowered, i) {
+            match self.longest_at(chars, &lowered, i) {
                 Some((index, len)) => {
                     match &self.rules[index].output {
                         Some(term) => {
                             let capitalize = chars[i].is_uppercase() && at_sentence_start(&out);
                             let mut term_chars = term.chars();
-                            match term_chars.next() {
+                            let output: String = match term_chars.next() {
                                 Some(first) if capitalize && first.is_lowercase() => {
-                                    out.extend(first.to_uppercase());
-                                    out.extend(term_chars);
+                                    first.to_uppercase().chain(term_chars).collect()
                                 }
-                                _ => out.push_str(term),
-                            }
-                            replaced += 1;
+                                _ => term.clone(),
+                            };
+                            out.push_str(&output);
+                            edits.push((i, len, output));
                         }
                         None => out.extend(&chars[i..i + len]),
                     }
@@ -144,8 +142,69 @@ impl Corrections {
                 }
             }
         }
-        Corrected { text: out, replaced }
+        edits
     }
+
+    /// Replaces every listed spelling in `text` with its term.
+    pub fn apply(&self, text: &str) -> Corrected {
+        if self.rules.is_empty() {
+            return Corrected { text: text.to_owned(), replaced: 0 };
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let edits = self.edits(&chars);
+        Corrected { text: splice(&chars, 0, chars.len(), &edits), replaced: edits.len() }
+    }
+
+    /// Corrects a run of tokens (timed words) as the text they spell joined
+    /// by spaces. Returns the output tokens, each with the range of input
+    /// tokens it covers: a correction spanning several tokens ("Cooper
+    /// Netties" to "Kubernetes") merges them, so timings stay aligned.
+    pub fn apply_tokens(&self, tokens: &[&str]) -> Vec<(std::ops::Range<usize>, String)> {
+        let mut starts = Vec::with_capacity(tokens.len());
+        let mut chars: Vec<char> = Vec::new();
+        for (index, token) in tokens.iter().enumerate() {
+            if index > 0 {
+                chars.push(' ');
+            }
+            starts.push(chars.len());
+            chars.extend(token.chars());
+        }
+        let end_of = |t: usize| starts[t] + tokens[t].chars().count();
+        // The token holding character `c` (a separator belongs to the next).
+        let token_at = |c: usize| starts.partition_point(|&s| s <= c).saturating_sub(1);
+        let edits = if self.rules.is_empty() { Vec::new() } else { self.edits(&chars) };
+        let mut out = Vec::with_capacity(tokens.len());
+        let mut next_edit = 0;
+        let mut t = 0;
+        while t < tokens.len() {
+            let mut last = t;
+            let first_edit = next_edit;
+            while let Some((start, len, _)) = edits.get(next_edit) {
+                if token_at(*start) > last {
+                    break;
+                }
+                last = last.max(token_at(start + len - 1));
+                next_edit += 1;
+            }
+            let text = splice(&chars, starts[t], end_of(last), &edits[first_edit..next_edit]);
+            out.push((t..last + 1, text));
+            t = last + 1;
+        }
+        out
+    }
+}
+
+/// `chars[from..to]` with `edits` (inside that range) applied.
+fn splice(chars: &[char], from: usize, to: usize, edits: &[(usize, usize, String)]) -> String {
+    let mut out = String::with_capacity(to - from);
+    let mut at = from;
+    for (start, len, output) in edits {
+        out.extend(&chars[at..*start]);
+        out.push_str(output);
+        at = start + len;
+    }
+    out.extend(&chars[at..to]);
+    out
 }
 
 #[cfg(test)]
@@ -157,6 +216,27 @@ mod tests {
         let owned: Vec<(String, Vec<String>)> =
             pairs.iter().map(|(t, s)| ((*t).to_owned(), s.iter().map(|x| (*x).to_owned()).collect())).collect();
         Corrections::new(owned.iter().map(|(t, s)| (t.as_str(), s.as_slice())))
+    }
+
+    #[test]
+    fn tokens_merge_when_a_spelling_spans_them() {
+        let c = set(&[("Kubernetes", &["Cooper Netties"]), ("Orca", &["Orka"])]);
+        let out = c.apply_tokens(&["Deploy", "Cooper", "Netties", "with", "Orka,", "please"]);
+        assert_eq!(
+            out,
+            vec![
+                (0..1, "Deploy".to_owned()),
+                (1..3, "Kubernetes".to_owned()),
+                (3..4, "with".to_owned()),
+                (4..5, "Orca,".to_owned()),
+                (5..6, "please".to_owned()),
+            ]
+        );
+        assert!(c.apply_tokens(&[]).is_empty());
+        assert_eq!(
+            Corrections::default().apply_tokens(&["a", "b"]),
+            vec![(0..1, "a".to_owned()), (1..2, "b".to_owned())]
+        );
     }
 
     #[test]
@@ -203,6 +283,22 @@ mod tests {
             let c = set(&[("Orca", &["qqzzq"])]);
             prop_assume!(!text.to_lowercase().contains("qqzzq"));
             prop_assert_eq!(c.apply(&text).text, text);
+        }
+
+        #[test]
+        fn tokens_cover_the_input_and_spell_the_corrected_text(tokens in proptest::collection::vec("[a-zA-Z.,]{1,6}", 0..12)) {
+            let c = set(&[("Kubernetes", &["ab cd"]), ("Orca", &["or"]), ("x.y", &["xy"])]);
+            let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+            let out = c.apply_tokens(&refs);
+            let mut next = 0;
+            for (range, _) in &out {
+                prop_assert_eq!(range.start, next);
+                prop_assert!(range.end > range.start);
+                next = range.end;
+            }
+            prop_assert_eq!(next, tokens.len());
+            let joined: Vec<&str> = out.iter().map(|(_, text)| text.as_str()).collect();
+            prop_assert_eq!(joined.join(" "), c.apply(&tokens.join(" ")).text);
         }
 
         #[test]
