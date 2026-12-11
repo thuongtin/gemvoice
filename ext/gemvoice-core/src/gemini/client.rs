@@ -369,7 +369,7 @@ fn log_parsed(parsed: &Result<Transcript, GeminiError>) {
             "audio_tokens": t.usage.audio_tokens,
             "output_tokens": t.usage.output_tokens,
         }),
-        Err(e) => json!({ "ok": false, "error": e.code(), "message": e.to_string() }),
+        Err(e) => json!({ "ok": false, "error": e.code() }),
     };
     debug_log::event("gemini.parsed", fields);
 }

@@ -131,7 +131,7 @@ impl Runner {
         if phase == Phase::Recording {
             if self.recorder.levels().failed() {
                 debug_log::event("audio.failed_while_recording", json!({ "session": self.machine.session() }));
-                self.fault("The microphone stopped working (disconnected?)".into());
+                self.fault("mic_lost", "The microphone stopped working (disconnected?)".into());
             } else if self.started.is_some_and(|t| t.elapsed() >= Duration::from_secs(MAX_RECORDING_SECS)) {
                 debug_log::event("dictation.max_length", json!({ "secs": MAX_RECORDING_SECS }));
                 self.stop();
@@ -235,7 +235,7 @@ impl Runner {
         let session = self.machine.session();
         if keychain::resolve().is_none() {
             debug_log::event("dictation.no_key", json!({ "session": session }));
-            self.fault("Add your Gemini API key in Settings first".into());
+            self.fault("no_key", "Add your Gemini API key in Settings first".into());
             return;
         }
         let settings = self.shared.settings();
@@ -260,7 +260,7 @@ impl Runner {
             }
             Err(e) => {
                 debug_log::event("dictation.start_failed", json!({ "session": session, "error": e }));
-                self.fault(e);
+                self.fault("start_failed", e);
             }
         }
     }
@@ -274,7 +274,7 @@ impl Runner {
         let held_ms = self.started.map(|t| t.elapsed().as_millis() as u64);
         let Some(recording) = recording else {
             debug_log::event("dictation.no_audio", json!({ "session": self.machine.session(), "held_ms": held_ms }));
-            self.fault("The microphone returned no audio".into());
+            self.fault("no_audio", "The microphone returned no audio".into());
             return;
         };
         let settings = self.shared.settings();
@@ -374,7 +374,7 @@ impl Runner {
             Err(GeminiError::Cancelled) => return,
             Err(e) => {
                 if current {
-                    self.fault(e.to_string());
+                    self.fault(e.code(), e.to_string());
                 }
                 return;
             }
@@ -446,11 +446,12 @@ impl Runner {
     }
 
     /// Closes everything and shows `message`; outside an active dictation
-    /// only the message is shown.
-    fn fault(&mut self, message: String) {
+    /// only the message is shown. Only `code` is logged: a message can carry
+    /// text from a Gemini response.
+    fn fault(&mut self, code: &str, message: String) {
         debug_log::event(
             "dictation.fault",
-            json!({ "session": self.machine.session(), "phase": self.machine.phase().as_str(), "message": message }),
+            json!({ "session": self.machine.session(), "phase": self.machine.phase().as_str(), "code": code }),
         );
         if self.machine.phase() == Phase::Recording {
             let _ = self.recorder.stop();
@@ -481,7 +482,7 @@ fn log_result(session: u64, result: &Result<Outcome, GeminiError>) {
             "cost_usd": o.cost_usd,
             "truncated": o.truncated,
         }),
-        Err(e) => json!({ "session": session, "ok": false, "error": e.code(), "message": e.to_string() }),
+        Err(e) => json!({ "session": session, "ok": false, "error": e.code() }),
     };
     debug_log::event("dictation.result", fields);
 }
