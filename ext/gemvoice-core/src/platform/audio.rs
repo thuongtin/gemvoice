@@ -25,6 +25,8 @@ use crate::wav::{FLOOR_DBFS, downmix, peak_dbfs, rms_dbfs};
 
 /// Chunks queued between the callback and the owner thread.
 const QUEUE_CHUNKS: usize = 2048;
+/// Seconds of audio reserved up front so a typical dictation never regrows.
+const PREALLOCATED_SECS: usize = 20;
 /// Hard cap of one recording (keeps a dictation under the inline limit).
 pub const MAX_RECORDING_SECS: u64 = 420;
 
@@ -215,6 +217,8 @@ struct Active {
     requested: Instant,
     stream: cpal::Stream,
     chunks: Receiver<Chunk>,
+    /// Hands drained chunk buffers back to the realtime callback for reuse.
+    recycle: SyncSender<Vec<f32>>,
     collect: bool,
     buffer: Vec<f32>,
     sample_rate: u32,
@@ -237,6 +241,9 @@ impl Active {
                 }
                 self.buffer.extend_from_slice(&chunk.samples);
             }
+            let mut spent = chunk.samples;
+            spent.clear();
+            let _ = self.recycle.try_send(spent);
         }
     }
 }
@@ -311,11 +318,12 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
             }
             Some(Command::Stop { reply }) => {
                 let failed = levels.failed();
+                let mut closing = None;
                 let recording = active.take().map(|mut a| {
                     let _ = a.stream.pause();
                     a.drain();
                     let Active { stream, buffer, sample_rate, channels, device, collect, .. } = a;
-                    drop(stream);
+                    closing = Some(stream);
                     collect.then(|| Recording {
                         mono: downmix(&buffer, usize::from(channels)),
                         sample_rate,
@@ -330,6 +338,9 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 );
                 levels.reset();
                 let _ = reply.send(recording.flatten());
+                // Tearing the stream down is the slow part; the transcription
+                // already has its audio, so do it after replying.
+                drop(closing);
             }
             Some(Command::Shutdown) => {
                 drop(active.take());
@@ -379,15 +390,16 @@ fn open_stream(
     let (device, name) = cache.resolve(id)?;
     let config = device.default_input_config().map_err(|e| format!("cannot read the microphone format: {e}"))?;
     let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
+    let (recycle, spare) = mpsc::sync_channel(QUEUE_CHUNKS);
     let format = config.sample_format();
     let configured = Instant::now();
     let stream_config: cpal::StreamConfig = config.into();
     let stream = match format {
-        SampleFormat::F32 => build::<f32>(&device, &stream_config, tx, levels),
-        SampleFormat::I16 => build::<i16>(&device, &stream_config, tx, levels),
-        SampleFormat::I32 => build::<i32>(&device, &stream_config, tx, levels),
-        SampleFormat::U16 => build::<u16>(&device, &stream_config, tx, levels),
-        SampleFormat::I8 => build::<i8>(&device, &stream_config, tx, levels),
+        SampleFormat::F32 => build::<f32>(&device, &stream_config, tx, spare, levels),
+        SampleFormat::I16 => build::<i16>(&device, &stream_config, tx, spare, levels),
+        SampleFormat::I32 => build::<i32>(&device, &stream_config, tx, spare, levels),
+        SampleFormat::U16 => build::<u16>(&device, &stream_config, tx, spare, levels),
+        SampleFormat::I8 => build::<i8>(&device, &stream_config, tx, spare, levels),
         other => return Err(format!("unsupported sample format {other}")),
     }
     .map_err(|e| format!("cannot open the microphone: {e}"))?;
@@ -396,18 +408,36 @@ fn open_stream(
         configured,
         stream,
         chunks: rx,
+        recycle,
         collect,
-        buffer: Vec::new(),
+        buffer: if collect {
+            Vec::with_capacity(
+                PREALLOCATED_SECS * stream_config.sample_rate as usize * usize::from(stream_config.channels),
+            )
+        } else {
+            Vec::new()
+        },
         sample_rate: stream_config.sample_rate,
         channels: stream_config.channels,
         device: name,
     })
 }
 
+/// Converts one callback's samples into a (reused) chunk buffer.
+fn fill_chunk<T>(chunk: &mut Vec<f32>, data: &[T])
+where
+    T: Sample,
+    f32: FromSample<T>,
+{
+    chunk.clear();
+    chunk.extend(data.iter().map(|s| f32::from_sample(*s)));
+}
+
 fn build<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     tx: SyncSender<Chunk>,
+    spare: Receiver<Vec<f32>>,
     levels: &Arc<Levels>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
@@ -425,7 +455,9 @@ where
             }
             let first = first_buffer.then(Instant::now);
             first_buffer = false;
-            let chunk: Vec<f32> = data.iter().map(|s| f32::from_sample(*s)).collect();
+            // Reuse a drained buffer; only the first few callbacks allocate.
+            let mut chunk = spare.try_recv().unwrap_or_default();
+            fill_chunk(&mut chunk, data);
             data_levels.rms_bits.store(rms_dbfs(&chunk).to_bits(), Ordering::Relaxed);
             data_levels.peak_bits.store(peak_dbfs(&chunk).to_bits(), Ordering::Relaxed);
             if tx.try_send(Chunk { samples: chunk, first }).is_err() {
@@ -440,4 +472,32 @@ where
         },
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn a_recycled_chunk_keeps_its_allocation() {
+        let mut chunk = Vec::new();
+        fill_chunk(&mut chunk, &[0i16; 480]);
+        let capacity = chunk.capacity();
+        let pointer = chunk.as_ptr();
+        chunk.clear();
+        fill_chunk(&mut chunk, &[1i16; 480]);
+        assert_eq!(chunk.capacity(), capacity);
+        assert_eq!(chunk.as_ptr(), pointer);
+    }
+
+    proptest! {
+        #[test]
+        fn fill_chunk_matches_a_plain_conversion(data in proptest::collection::vec(any::<i16>(), 0..2048), stale in proptest::collection::vec(any::<f32>(), 0..64)) {
+            let mut chunk = stale;
+            fill_chunk(&mut chunk, &data);
+            let expected: Vec<f32> = data.iter().map(|s| f32::from_sample(*s)).collect();
+            prop_assert_eq!(chunk, expected);
+        }
+    }
 }
