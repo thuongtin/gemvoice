@@ -1,14 +1,50 @@
 # AGENTS.md - GemVoice
 
 ## Project Overview
-- Native macOS voice dictation & transcription app built with `longbridge/nsh` (TSX UI + Rust `nshm` extension crates).
-- Speech-to-text backend: Google `gemini-transcribe-1` (Gemini Developer API with `customVocabulary`, plus batch file transcription).
-- Inspired by `anomalyco/hex` UX and workflows (global hotkey including F18, floating recording HUD, menu bar, history, vocabulary management, Hex vocabulary import, smart paste).
+- Native macOS voice dictation and file transcription app built with `longbridge/nsh` 0.9.0 (TSX UI at the root, Rust `nshm` extension in `ext/`).
+- Speech-to-text backend: Google `gemini-transcribe-1` on the Gemini Developer API (`customVocabulary` for dictation, timestamps and diarization for files).
+- UX follows `anomalyco/hex`: global shortcut including F18, Hold/Toggle, floating HUD, menu bar item, history, vocabulary, Hex import, smart paste.
 
-## Engineering Rules (Codebase-First / 7 Layers)
-1. **Codebase Shape:** Keep files modular and under 1,000 lines; explicit boundary types; zero dead code; no `U+2014` em dashes anywhere.
-2. **Static Analysis:** Must pass `nsh check` and `cargo clippy -- -D warnings` with zero warnings; no lint suppression (`@ts-ignore`, `eslint-disable`, `#[allow(warnings)]`).
-3. **Testing:** Must pass `nsh test` (`cargo test` + TSX headless tests) plus `proptest` property-based tests for audio WAV encoding, vocabulary sanitization, API response parsing, and dictation state machine.
-4. **Security:** Never hardcode `GEMINI_API_KEY` or log secrets/PII. Store API key in macOS Keychain with `GEMINI_API_KEY` env fallback.
-5. **Verification:** Build macOS app via `nsh build` / `nsh package`, verify live `gemini-transcribe-1` integration using env key, and run any headed UI smoke tests inside `agent-desktop` sandbox VM `work` (`agent-desktop sandbox exec work -- ...`), never on host desktop.
-6. **Git Hygiene:** Work strictly inside the assigned Orca worktree branch; never commit directly to the main checkout.
+## Architecture
+- `ext/gemvoice-core` (library + `gemvoice` CLI, no UI dependency):
+  - `gemini/`: request builder, response and error parsing, client (inline below 14 MB, resumable Files API above, 3 attempts with backoff, 60 s / 30 min timeouts, cancellation), pricing.
+  - `platform/`: cpal (CoreAudio) mic capture on a dedicated thread with a non-blocking callback, listen-only `CGEventTap`, AX check + `NSPasteboard` + Cmd+V paste with clipboard restore, permission probes, AppleScript output ducking, `SMAppService` login item.
+  - `engine/`: the dictation engine. `runner.rs` drives `state_machine.rs` (fail-closed: events that do not apply are refused, faults land in `error` and never back in recording, stale session results are dropped), `files.rs` runs file jobs on a worker thread.
+  - Pure modules with property tests: `wav` (downmix, resample, dBFS, silence gate, WAV codec), `vocab` (sanitize, 1000 cap, merge), `state_machine`, `gemini/response`, `gemini/error`, `hotkey`.
+  - `storage` writes JSON atomically under `~/Library/Application Support/com.thuongtin.gemvoice` or `GEMVOICE_DATA_DIR`. `keychain` reads the key from the Keychain, then `GEMINI_API_KEY`. `hex_import` only reads `~/Library/Application Support/hex/settings.json`.
+- `ext/gemvoice-native`: the `GemVoice` nshm module (`lib.rs`) and its boundary types (`types.rs`). It owns one engine per process and pumps a status signal to TSX every 50 ms.
+- TSX: `App.tsx` (main window, tray menu, sidebar), `src/state.ts` (signals over the native status), `src/format.ts` (pure helpers), one file per screen (`Home`, `History`, `Vocabulary`, `TranscribeFile`, `Settings`), `src/widgets.tsx`, `src/ui.tsx`, `src/Hud.tsx`.
+
+## Engineering Rules
+1. **Codebase shape:** files under 1,000 lines, explicit boundary types, no dead code, no `U+2014` em dash anywhere.
+2. **Static analysis:** `nsh check` and `cargo clippy --all-targets -- -D warnings` for both crates, zero warnings, no suppression (`@ts-ignore`, `eslint-disable`, `#[allow(...)]`, `#[ignore]`). Rust is formatted with `ext/rustfmt.toml`.
+3. **Testing:** `nsh test` (TSX headless tests plus the native crate) and `cargo test` in `ext/gemvoice-core` (unit + `proptest`). TSX tests stub `gemvoice-native` through `open(..., { modules })`.
+4. **Security:** never hardcode `GEMINI_API_KEY`, never log or print keys, transcripts in logs, or other PII. The key travels only in the `x-goog-api-key` header.
+5. **Verification:** `scripts/verify.sh` runs check, clippy, tests, release build and package. Live API checks use the env key through the CLI. Headed UI smoke tests run only inside the `agent-desktop` sandbox VM `work` (`agent-desktop sandbox exec work -- ...`), never on the host desktop.
+6. **Git:** work only inside the assigned Orca worktree branch; small commits; never commit `.env` files or secrets.
+
+## gemini-transcribe-1 facts (verified live)
+- About 25 audio tokens per second. $1.25 / 1M audio input tokens, $7.50 / 1M output tokens.
+- Vocabulary is silently ignored when diarization or timestamps are requested, so the app exposes two modes: *Vocabulary* and *Timestamps & Diarization*.
+- `video/*` input returns an empty transcript: the audio track is extracted with `/usr/bin/afconvert` (mono AAC) first.
+- Silent WAV input is refused locally (`no_speech`) so it is never billed.
+- Mixed Vietnamese-English TTS samples with the 114-term Hex vocabulary: about 6% WER, about 1 s latency for 5 s clips.
+
+## nsh limitations and workarounds
+- `GlobalShortcut` reports only the press, not the release, so Hold mode and F18 use a listen-only `CGEventTap` in `platform/key_tap.rs` (needs Input Monitoring).
+- Dropping a `Spawned` handle cancels its task. The status pump is kept alive in a `thread_local` in `gemvoice-native/src/lib.rs`.
+- Native calls run on the UI thread. Recording, uploads and file jobs live on engine threads; TSX only sees a status signal and `version` counter that triggers list and prefs reloads.
+- The overlay window kind is click-through and never takes focus, so the HUD is display only. Cancel with Esc, the menu bar item or the main window.
+- `nsh/base` components are unstyled; all styling lives in `src/ui.tsx`. `Scroll` takes `contentClass`; `Text` has no `selectable` prop (use the `select-text` class).
+- Launch at login uses `SMAppService.mainAppService`, which only works from the packaged `.app`; under `nsh run` the toggle reports the error.
+- `nsh package` here signs ad hoc. macOS ties TCC permissions to the signature, so a re-signed or rebuilt bundle may need Microphone, Accessibility and Input Monitoring granted again. Distribution needs a Developer ID signature and notarization.
+- The capability manifest allows two windows (`normal` main window, `overlay` HUD).
+- Recording is capped at 7 minutes (`MAX_RECORDING_SECS`) to stay well within the inline request limit.
+
+## Commands
+```sh
+scripts/verify.sh                                   # full local verification
+nsh run                                             # development run
+GEMVOICE_DATA_DIR=$(mktemp -d) nsh run              # run with a throwaway profile
+cd ext/gemvoice-core && cargo run --release --bin gemvoice -- transcribe <file> [--vocab | --diarize] [--json] [--hex-vocab]
+```

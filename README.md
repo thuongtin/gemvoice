@@ -1,3 +1,92 @@
 # GemVoice
 
-Native macOS voice dictation and audio transcription app built with [Native Shell (nsh)](https://github.com/longbridge/nsh) and Google `gemini-transcribe-1`, inspired by [Hex](https://github.com/anomalyco/hex).
+Native macOS voice dictation and audio transcription app built with
+[Native Shell (nsh)](https://github.com/longbridge/nsh) and Google
+`gemini-transcribe-1`, inspired by [Hex](https://github.com/anomalyco/hex).
+
+Hold (or toggle) a global shortcut, speak, and the transcript is pasted into
+the focused app. Audio and video files can be transcribed too, either with your
+custom vocabulary or with timestamps and speaker labels.
+
+## Features
+
+- **Dictation**: global shortcut (any key combo, F18 by default) in Hold or
+  Toggle mode, Esc cancels. A floating pill HUD shows the live level and timer.
+- **Smart paste**: pastes with Cmd+V into the focused field (checked through
+  Accessibility), restores the previous clipboard afterwards, falls back to
+  copy only, and offers "Paste last" from the app, menu bar and history.
+- **Audio**: downmix that never cancels speech on multi-channel arrays
+  (reSpeaker XVF3800) or opposite-polarity stereo mics (Yeti X), dBFS level
+  meter, 16 kHz mono WAV, a silence gate so empty recordings are never sent,
+  optional output ducking while recording, a 7 minute recording cap.
+- **Vocabulary**: up to 1000 terms sent as `customVocabulary`, with enable,
+  rename, search, and a read-only import from Hex
+  (`~/Library/Application Support/hex/settings.json`).
+- **Transcribe File**: wav, m4a, mp3, flac, ogg, mp4, mov. Two modes,
+  because the model ignores vocabulary when diarization is requested:
+  *Vocabulary* and *Timestamps & Diarization*. Large files go through the
+  Files API; video files have their audio track extracted first. Export to
+  TXT, timed TXT, SRT or JSON.
+- **History** with search, copy, delete, per-entry latency and cost.
+- **Settings**: API key in the Keychain (falls back to `GEMINI_API_KEY`),
+  Test Connection, microphone picker and test, ducking, silence threshold,
+  paste behaviour, launch at login, language hints, history size.
+- **Menu bar item** with start/stop, cancel, paste last and quick navigation.
+
+## Requirements
+
+- macOS 13 or later (the login item uses `SMAppService`).
+- `nsh` 0.9.0 and a Rust toolchain (edition 2024).
+- A Gemini API key with access to `gemini-transcribe-1`.
+- Permissions: Microphone, Accessibility (paste), Input Monitoring (shortcut).
+
+## Layout
+
+```
+App.tsx, src/*.tsx      TSX UI: sidebar screens, menu bar, HUD
+src/format.ts, state.ts Pure helpers and shared signals
+ext/gemvoice-core       Rust library + `gemvoice` CLI (no UI dependency)
+  gemini/               request, response, client (inline + Files API), cost, errors
+  platform/             mic capture, key tap, paste, permissions, ducking, login item
+  engine/               dictation engine (state machine runner, file jobs)
+  wav, vocab, hotkey, state_machine, storage, settings, history, keychain, hex_import
+ext/gemvoice-native     nshm module exposing the engine to TSX as `GemVoice`
+```
+
+## Build and run
+
+```sh
+nsh run                         # development run
+nsh build --release             # .nsh/out
+nsh package --target macos      # .nsh/out/GemVoice.app (ad hoc signed)
+scripts/verify.sh               # check, clippy, tests, build, package
+```
+
+Data lives in `~/Library/Application Support/com.thuongtin.gemvoice`
+(`settings.json`, `history.json`, `vocabulary.json`). Set `GEMVOICE_DATA_DIR`
+to use another directory, for example in smoke tests.
+
+## CLI
+
+```sh
+cd ext/gemvoice-core
+cargo run --release --bin gemvoice -- transcribe talk.m4a --vocab --json
+cargo run --release --bin gemvoice -- transcribe meeting.mp4 --diarize
+cargo run --release --bin gemvoice -- transcribe note.wav --vocab --hex-vocab
+cargo run --release --bin gemvoice -- test-connection
+cargo run --release --bin gemvoice -- import-hex
+```
+
+The key is read from the Keychain first, then from `GEMINI_API_KEY`. It is
+never printed or logged.
+
+## Pricing
+
+`gemini-transcribe-1` costs $1.25 per 1M audio input tokens (about 25 tokens
+per second of audio) and $7.50 per 1M output tokens. A 5 second dictation
+costs roughly $0.0003. Every history entry records its tokens and cost.
+
+## Known limitations
+
+See [AGENTS.md](AGENTS.md#nsh-limitations-and-workarounds) for the nsh
+specific limitations and the workarounds used.
