@@ -121,6 +121,9 @@ fn run_transcribe(store: &Store, args: TranscribeArgs) -> Result<(), String> {
     let mut outcome =
         transcribe::transcribe_path(&client, &args.file, &options, &cancel, &progress).map_err(|e| e.to_string())?;
     let replaced = outcome.correct(&corrections);
+    if outcome.truncated {
+        eprintln!("gemvoice: warning: Gemini hit its output limit, the end of the transcript is missing");
+    }
     if args.json {
         let mut value = serde_json::to_value(&outcome).map_err(|e| e.to_string())?;
         value["vocabulary_terms"] = options.vocabulary.len().into();

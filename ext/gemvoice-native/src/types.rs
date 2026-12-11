@@ -94,6 +94,8 @@ pub struct FileOutput {
     pub cost_usd: f64,
     /// Number of timed segments.
     pub segments: u32,
+    /// Gemini hit its output limit, so the end of the speech is missing.
+    pub truncated: bool,
 }
 
 impl From<&FileResult> for FileOutput {
@@ -112,6 +114,7 @@ impl From<&FileResult> for FileOutput {
             output_tokens: r.output_tokens as f64,
             cost_usd: r.cost_usd,
             segments: u32::try_from(r.segments).unwrap_or(u32::MAX),
+            truncated: r.truncated,
         }
     }
 }

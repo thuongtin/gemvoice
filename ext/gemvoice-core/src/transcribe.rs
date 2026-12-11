@@ -18,6 +18,9 @@ use crate::sounds_like::Corrections;
 /// Extensions the file picker offers.
 pub const FILE_EXTENSIONS: [&str; 7] = ["wav", "m4a", "mp3", "flac", "ogg", "mp4", "mov"];
 
+/// Gemini's finish reason when the output limit cut the transcript short.
+pub const MAX_TOKENS: &str = "MAX_TOKENS";
+
 /// A finished transcription with its measurements.
 #[derive(Debug, Clone, Serialize)]
 pub struct Outcome {
@@ -31,6 +34,9 @@ pub struct Outcome {
     pub output_tokens: u64,
     pub cost_usd: f64,
     pub segments: Vec<Segment>,
+    /// Gemini stopped at its output limit (`MAX_TOKENS`): speech is missing
+    /// from the end of the transcript.
+    pub truncated: bool,
 }
 
 impl Outcome {
@@ -39,6 +45,7 @@ impl Outcome {
         let usage = transcript.usage;
         let audio_tokens = if usage.audio_tokens > 0 { usage.audio_tokens } else { usage.prompt_tokens };
         let estimated = (audio_tokens as f64 / AUDIO_TOKENS_PER_SECOND * 1000.0).round() as u64;
+        let truncated = transcript.finish_reason.as_deref() == Some(MAX_TOKENS);
         Outcome {
             text: transcript.text,
             mode,
@@ -50,6 +57,7 @@ impl Outcome {
             output_tokens: usage.output_tokens,
             cost_usd: PRICING.cost_usd(&usage),
             segments: transcript.segments,
+            truncated,
         }
     }
 
@@ -259,16 +267,29 @@ mod tests {
     use super::*;
     use crate::gemini::{Usage, Word};
 
-    fn outcome(segments: Vec<Segment>) -> Outcome {
+    fn outcome_with(segments: Vec<Segment>, finish_reason: Option<&str>) -> Outcome {
         let transcript = Transcript {
             text: "hello world".into(),
             segments,
             language_code: Some("en".into()),
             usage: Usage { prompt_tokens: 51, audio_tokens: 50, output_tokens: 4 },
-            finish_reason: None,
+            finish_reason: finish_reason.map(str::to_owned),
             model_version: None,
         };
         Outcome::new(transcript, Mode::Diarization, None, 900)
+    }
+
+    fn outcome(segments: Vec<Segment>) -> Outcome {
+        outcome_with(segments, None)
+    }
+
+    #[test]
+    fn output_limit_marks_the_outcome_truncated() {
+        assert!(outcome_with(vec![], Some("MAX_TOKENS")).truncated);
+        assert!(!outcome_with(vec![], Some("STOP")).truncated);
+        assert!(!outcome(vec![]).truncated);
+        let json = serde_json::to_value(outcome_with(vec![], Some("MAX_TOKENS"))).unwrap();
+        assert_eq!(json["truncated"], true);
     }
 
     #[test]

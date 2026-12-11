@@ -462,6 +462,7 @@ fn log_result(session: u64, result: &Result<Outcome, GeminiError>) {
             "audio_tokens": o.audio_tokens,
             "output_tokens": o.output_tokens,
             "cost_usd": o.cost_usd,
+            "truncated": o.truncated,
         }),
         Err(e) => json!({ "session": session, "ok": false, "error": e.code(), "message": e.to_string() }),
     };

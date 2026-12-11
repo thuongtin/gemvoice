@@ -32,6 +32,8 @@ pub struct FileResult {
     pub output_tokens: u64,
     pub cost_usd: f64,
     pub segments: usize,
+    /// The transcript stops early (see [`Outcome::truncated`]).
+    pub truncated: bool,
 }
 
 impl FileResult {
@@ -50,6 +52,7 @@ impl FileResult {
             output_tokens: outcome.output_tokens,
             cost_usd: outcome.cost_usd,
             segments: outcome.segments.len(),
+            truncated: outcome.truncated,
         }
     }
 }
@@ -140,6 +143,7 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
                         "output_tokens": outcome.output_tokens,
                         "cost_usd": outcome.cost_usd,
                         "sounds_like_replaced": replaced,
+                        "truncated": outcome.truncated,
                     }),
                 );
                 shared.record(outcome.history_entry(EntryKind::File, now_ms(), Some(name.clone())));

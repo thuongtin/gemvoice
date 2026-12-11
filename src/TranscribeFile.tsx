@@ -116,7 +116,13 @@ function Result(props: {
         <Badge label={`${duration(props.output.latencyMs)} to text`} />
         {props.output.segments > 0 ? <Badge label={`${props.output.segments} segments`} /> : null}
         <Badge label={usd(props.output.costUsd)} tone="green" />
+        {props.output.truncated ? <Badge label="Truncated" tone="red" /> : null}
       </View>
+      {props.output.truncated ? (
+        <Text class="text-xs text-red-600 dark:text-red-400">
+          Gemini hit its output limit, so the end of this transcript is missing. Split the file into shorter parts.
+        </Text>
+      ) : null}
       <Segmented
         options={props.output.mode === "diarization" ? VIEWS : VIEWS.filter((v) => v.value === "text" || v.value === "json")}
         value={props.view}
