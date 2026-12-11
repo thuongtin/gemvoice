@@ -18,7 +18,7 @@ use crate::gemini::{GeminiError, Mode, TranscribeOptions};
 use crate::history::EntryKind;
 use crate::hotkey::{Capture, CaptureStep, KEY_ESCAPE, KeyInput, Matcher};
 use crate::platform::audio::{MAX_RECORDING_SECS, Open, Opened, Recorder, Recording};
-use crate::platform::ducking::Ducker;
+use crate::platform::ducking::{Ducker, Journal};
 use crate::platform::paste::{self, PasteOutcome};
 use crate::settings::PasteMethod;
 use crate::state_machine::{Event, Machine, Phase};
@@ -78,13 +78,14 @@ impl Runner {
         let settings = shared.settings();
         let hotkey = settings.hotkey;
         let microphone = settings.microphone;
+        let duck = Ducker::with_journal(Journal::at(shared.store.dir().join("ducked-volume.txt")));
         Runner {
             shared,
             tx,
             machine: Machine::default(),
             matcher: Matcher::new(hotkey),
             recorder,
-            duck: Ducker::default(),
+            duck,
             monitor_cancel: Arc::new(AtomicBool::new(false)),
             opening: None,
             cancel: Arc::new(AtomicBool::new(false)),
