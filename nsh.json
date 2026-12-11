@@ -3,6 +3,7 @@
   "id": "com.thuongtin.gemvoice",
   "version": "0.1.0",
   "build": 1,
+  "icon": "assets/AppIcon.png",
   "dependencies": {
     "gemvoice-native": {
       "path": "ext/gemvoice-native"
