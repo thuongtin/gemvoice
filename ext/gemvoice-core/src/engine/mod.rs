@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
@@ -202,7 +202,7 @@ pub struct Engine {
     shared: Arc<Shared>,
     commands: Sender<Command>,
     tap: KeyTap,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -236,7 +236,7 @@ impl Engine {
         let tap = KeyTap::start(Arc::new(move |input| {
             let _ = lock(&key_tx).send(Command::Key(input));
         }));
-        Engine { shared, commands: tx, tap, thread }
+        Engine { shared, commands: tx, tap, thread: Mutex::new(thread) }
     }
 
     fn send(&self, command: Command) {
@@ -524,13 +524,31 @@ impl Engine {
     }
 }
 
-impl Drop for Engine {
-    fn drop(&mut self) {
+impl Engine {
+    /// Stops the dictation thread, which restores ducked volume and closes
+    /// the microphone, waiting at most `limit`. The app calls it when it
+    /// quits, since a static engine is never dropped; later calls do nothing.
+    pub fn shutdown(&self, limit: Duration) {
+        let Some(thread) = lock(&self.thread).take() else {
+            return;
+        };
         debug_log::event("app.stop", serde_json::Value::Null);
         self.cancel_file();
         self.send(Command::Shutdown);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let deadline = Instant::now() + limit;
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
         }
+        if thread.is_finished() {
+            let _ = thread.join();
+        } else {
+            debug_log::event("app.stop_timeout", json!({ "limit_ms": limit.as_millis() }));
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown(Duration::from_secs(5));
     }
 }

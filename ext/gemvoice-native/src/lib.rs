@@ -21,6 +21,9 @@ pub use types::{Entry, FileJob, FileOutput, ImportReport, KeyInfo, Mic, Perms, P
 /// How often the status signal follows the engine.
 const PUMP_PERIOD: Duration = Duration::from_millis(50);
 
+/// How long quitting waits for the engine to restore volume.
+const SHUTDOWN_LIMIT: Duration = Duration::from_millis(150);
+
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
 thread_local! {
@@ -77,6 +80,16 @@ impl GemVoice {
         state.set(Status::from(&engine().snapshot()));
         start_pump(state);
         state
+    }
+
+    /// Stops the engine before the app quits: ducked volume comes back and
+    /// the microphone closes. nsh waits 200 ms for quit listeners, so this
+    /// waits a little less. A static engine is never dropped, so without
+    /// this a quit while recording would leave other audio turned down.
+    pub fn shutdown() {
+        if let Some(engine) = ENGINE.get() {
+            engine.shutdown(SHUTDOWN_LIMIT);
+        }
     }
 
     /// Starts recording, as pressing the hotkey would.

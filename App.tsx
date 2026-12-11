@@ -2,7 +2,7 @@
 
 import { computed, effect, mount, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
-import { Tray, Window } from "nsh/desktop";
+import { Application, Tray, Window } from "nsh/desktop";
 import { GemVoice } from "gemvoice-native";
 import icon from "./src/tray.svg";
 import { History } from "./src/History";
@@ -156,5 +156,9 @@ function Content() {
     </>
   );
 }
+
+// Quitting while recording must bring ducked volume back: the engine is a
+// static that is never dropped, so it is stopped here.
+Application.on("quit", () => GemVoice.shutdown());
 
 mount(App);
