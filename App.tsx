@@ -1,0 +1,191 @@
+// GemVoice: the main window with its sidebar, the menu bar item and the recording pill.
+
+import { computed, effect, mount, resource, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
+import { Application, Tray, Window } from "nsh/desktop";
+import { GemVoice } from "gemvoice-native";
+import icon from "./src/tray.svg";
+import { History } from "./src/History";
+import { Home } from "./src/Home";
+import { Hud } from "./src/Hud";
+import { Settings } from "./src/Settings";
+import { TranscribeFile } from "./src/TranscribeFile";
+import { Vocabulary } from "./src/Vocabulary";
+import { ICONS, NAV_ICONS } from "./src/icons";
+import { attempt, connect, isBusy, keyRevision, notice, page, phaseTitle, status, type Page } from "./src/state";
+import { Dot, Icon } from "./src/ui";
+import { checkNow, checkQuietly, installedVersion } from "./src/updates";
+
+const PAGES: readonly { id: Page; title: string }[] = [
+  { id: "home", title: "Home" },
+  { id: "history", title: "History" },
+  { id: "vocabulary", title: "Vocabulary" },
+  { id: "file", title: "Transcribe File" },
+  { id: "settings", title: "Settings" },
+];
+
+function App() {
+  connect();
+  checkQuietly();
+  const shown = signal(true);
+  const show = (target?: Page) => {
+    if (target) page.set(target);
+    shown.set(true);
+    Window.get("main")?.focus();
+  };
+  const phase = computed(() => status().phase);
+  effect(() => {
+    const current = phase();
+    Tray.set({
+      icon,
+      tooltip: `GemVoice: ${phaseTitle(current)}`,
+      onClick: () => show(),
+      menu: [
+        { label: phaseTitle(current), disabled: true },
+        {
+          label: current === "recording" ? "Stop and transcribe" : "Start dictation",
+          disabled: current === "transcribing" || current === "pasting",
+          onSelect: () => GemVoice.toggleDictation(),
+        },
+        isBusy(current) ? { label: "Cancel", onSelect: () => GemVoice.cancelDictation() } : null,
+        { label: "Paste last transcript", onSelect: () => attempt(() => GemVoice.pasteLast()) },
+        { type: "separator" },
+        { label: "Open GemVoice", onSelect: () => show() },
+        { label: "Transcribe File...", onSelect: () => show("file") },
+        { label: "Settings...", onSelect: () => show("settings") },
+        { label: "Check for Updates...", onSelect: () => checkNow() },
+        { type: "separator" },
+        { role: "quit" },
+      ],
+    });
+  });
+  return (
+    <>
+      <Window
+        id="main"
+        title="GemVoice"
+        open={shown()}
+        defaultSize={{ width: 1000, height: 700 }}
+        minSize={{ width: 760, height: 520 }}
+        titleBar={{ style: "hidden", height: 44 }}
+        closeOnPress={false}
+        onClosePress={() => shown.set(false)}
+      >
+        <View class="flex-1 flex-row bg-ground">
+          <Sidebar />
+          <View class="flex-1">
+            <View class="h-10" desktop={{ windowDrag: true }} />
+            <Notice />
+            <Content />
+          </View>
+        </View>
+      </Window>
+      <Hud />
+    </>
+  );
+}
+
+function Sidebar() {
+  const key = resource(keyRevision, () => GemVoice.keyInfo());
+  const listening = () => status().keyTapActive;
+  const keySource = () => key()?.source ?? null;
+  return (
+    <View class="w-[220px] gap-7 border-r border-line bg-rail px-4 pt-14 pb-6" desktop={{ windowDrag: true }}>
+      <View class="flex-row items-center gap-2.5 px-2">
+        <Icon src={ICONS.logo} />
+        <Text class="text-lg font-semibold tracking-tight text-ink">
+          GemVoice
+        </Text>
+      </View>
+      <View class="gap-1">
+        {PAGES.map((item) => (
+          <Button
+            testID={`nav-${item.id}`}
+            selected={page() === item.id}
+            onPress={() => page.set(item.id)}
+            class="h-10 flex-row items-center gap-3 rounded-lg px-3 hover:bg-chip/60 selected:bg-teal-bg"
+          >
+            <Icon src={page() === item.id ? NAV_ICONS[item.id].on : NAV_ICONS[item.id].idle} />
+            <Text class={page() === item.id ? "text-sm font-medium text-white" : "text-sm text-chip-ink"}>
+              {item.title}
+            </Text>
+          </Button>
+        ))}
+      </View>
+      <View class="flex-1" />
+      <View class="gap-2.5 rounded-[10px] border border-line bg-rail-box p-3.5">
+        <StatusLine
+          ok={listening()}
+          text={
+            status().phase !== "idle"
+              ? phaseTitle(status().phase)
+              : listening()
+                ? `Listening for ${status().hotkeyLabel}`
+                : "Hotkey listener off"
+          }
+          tone={status().phase === "recording" ? "rec" : undefined}
+        />
+        <StatusLine
+          ok={keySource() !== null}
+          text={
+            keySource() === "keychain"
+              ? "Gemini key in Keychain"
+              : keySource()
+                ? "Gemini key from environment"
+                : "No Gemini key"
+          }
+        />
+        <Text class="text-xs text-ink-3">{installedVersion() ? `Version ${installedVersion()}` : "Development build"}</Text>
+      </View>
+    </View>
+  );
+}
+
+function StatusLine(props: { ok: boolean; text: string; tone?: "rec" }) {
+  return (
+    <View class="flex-row items-center gap-2">
+      <Dot tone={props.tone ?? (props.ok ? "gem" : "amber")} />
+      <Text class="text-[13px] text-ink">{props.text}</Text>
+    </View>
+  );
+}
+
+function Notice() {
+  return (
+    <If when={notice()}>
+      {(n) => (
+        <View
+          class={
+            n().error
+              ? "flex-row items-center gap-2 border-b border-danger-line bg-danger-bg px-10 py-2"
+              : "flex-row items-center gap-2 border-b border-line bg-teal-bg px-10 py-2"
+          }
+        >
+          <Text class={n().error ? "flex-1 text-sm text-danger" : "flex-1 text-sm text-teal-ink"}>{n().text}</Text>
+          <Button onPress={() => notice.set(null)} class="rounded-md px-2 py-0.5 hover:bg-white/10">
+            <Text class="text-sm text-chip-ink">Dismiss</Text>
+          </Button>
+        </View>
+      )}
+    </If>
+  );
+}
+
+function Content() {
+  const current = computed(() => page());
+  return (
+    <>
+      {current() === "home" ? <Home /> : null}
+      {current() === "history" ? <History /> : null}
+      {current() === "vocabulary" ? <Vocabulary /> : null}
+      {current() === "file" ? <TranscribeFile /> : null}
+      {current() === "settings" ? <Settings /> : null}
+    </>
+  );
+}
+
+// Quitting while recording must bring ducked volume back: the engine is a
+// static that is never dropped, so it is stopped here.
+Application.on("quit", () => GemVoice.shutdown());
+
+mount(App);

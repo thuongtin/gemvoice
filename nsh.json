@@ -1,0 +1,67 @@
+{
+  "name": "GemVoice",
+  "id": "com.thuongtin.gemvoice",
+  "version": "0.2.0",
+  "build": 2,
+  "icon": "assets/AppIcon.png",
+  "updater": {
+    "github": "thuongtin/gemvoice",
+    "publicKey": "7Md5wfszH5SNCequMflm8ZJqWkGrxRs4nRndCAvpsYE="
+  },
+  "dependencies": {
+    "gemvoice-native": {
+      "path": "ext/gemvoice-native"
+    }
+  },
+  "capabilities": {
+    "application": true,
+    "windows": {
+      "kinds": [
+        "normal",
+        "overlay"
+      ],
+      "levels": [
+        "normal",
+        "floating"
+      ],
+      "max": 2,
+      "overlay": true
+    }
+  },
+  "appearance": "dark",
+  "theme": {
+    "cssVars": {
+      "theme": {
+        "ground": "#16171A",
+        "rail": "#131416",
+        "rail-box": "#1A1B1E",
+        "line": "#26272C",
+        "panel": "#1C1D21",
+        "panel-line": "#2A2B30",
+        "well": "#141518",
+        "chip": "#26272C",
+        "pick": "#303137",
+        "edge": "#3A3B42",
+        "ink": "#ECECEE",
+        "ink-soft": "#D6D6DA",
+        "ink-2": "#A3A4AB",
+        "ink-3": "#8E8F97",
+        "chip-ink": "#C6C7CD",
+        "gem": "#3CC8B4",
+        "on-gem": "#0B2420",
+        "teal-bg": "#1B3531",
+        "teal-ink": "#7FDCCB",
+        "violet-bg": "#25243A",
+        "violet-ink": "#B8B3EC",
+        "amber-bg": "#30281A",
+        "amber-ink": "#E5B566",
+        "amber-line": "#4A3D24",
+        "danger": "#F09A9A",
+        "danger-line": "#4A2A2E",
+        "danger-bg": "#2A1B1E",
+        "rec": "#F2555A",
+        "hud": "#1C1D21"
+      }
+    }
+  }
+}

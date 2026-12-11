@@ -1,0 +1,307 @@
+// Settings: API key, hotkey, microphone, recording, the recording pill, output, general and,
+// at the bottom, the version with diagnostics and updates.
+
+import { resource, Scroll, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
+import { GemVoice, type Prefs } from "gemvoice-native";
+import { parseLanguages } from "./format";
+import { fail, inform, keyChanged, keyRevision, prefs, updatePrefs } from "./state";
+import { Badge, Btn, Card, Field, Heading, Segmented, Toggle } from "./ui";
+import { checkNow, installedVersion } from "./updates";
+import { HotkeyCard, MicrophoneCard } from "./widgets";
+
+export function Settings() {
+  return (
+    <Scroll class="flex-1" contentClass="px-10 pt-2 pb-10 gap-5">
+      <Heading title="Settings" subtitle="Changes save as you make them." />
+      <KeyCard />
+      <View class="flex-row flex-wrap gap-5">
+        <View class="gap-5" style={{ flexGrow: 1, flexShrink: 1, flexBasis: 380 }}>
+          <HotkeyCard />
+          <MicrophoneCard />
+          <AudioCard />
+        </View>
+        <View class="gap-5" style={{ flexGrow: 1, flexShrink: 1, flexBasis: 380 }}>
+          <PillCard />
+          <PasteCard />
+          <GeneralCard />
+        </View>
+      </View>
+      <AboutCard />
+    </Scroll>
+  );
+}
+
+function KeyCard() {
+  const info = resource(keyRevision, () => GemVoice.keyInfo());
+  const draft = signal("");
+  const testing = signal(false);
+  const result = signal<{ text: string; ok: boolean } | null>(null);
+  const save = () => {
+    const key = draft().trim();
+    if (!key) return;
+    GemVoice.saveKey(key)
+      .then((masked) => {
+        draft.set("");
+        inform(`Saved key ${masked} to the Keychain`);
+        keyChanged();
+      })
+      .catch(fail);
+  };
+  const test = () => {
+    testing.set(true);
+    result.set(null);
+    GemVoice.testConnection()
+      .then((text) => result.set({ text, ok: true }))
+      .catch((error: unknown) => result.set({ text: error instanceof Error ? error.message : String(error), ok: false }))
+      .finally(() => testing.set(false));
+  };
+  const source = () => info()?.source ?? null;
+  return (
+    <Card title="Gemini API key">
+      <View class="flex-row flex-wrap items-center gap-2.5">
+        <View class="rounded-lg bg-well px-3 py-1.5">
+          <Text class="font-mono text-sm text-ink-soft">{info()?.masked ?? "No key set"}</Text>
+        </View>
+        {source() ? (
+          <Badge label={source() === "keychain" ? "Keychain" : "GEMINI_API_KEY"} tone="teal" />
+        ) : (
+          <Badge label="Missing" tone="amber" />
+        )}
+      </View>
+      <View class="flex-row flex-wrap items-center gap-2.5">
+        <Field
+          testID="api-key"
+          value={draft()}
+          masked
+          placeholder="Paste a new key from aistudio.google.com"
+          onChange={draft.set}
+          onSubmit={save}
+        />
+        <Btn label="Save" tone="primary" disabled={draft().trim().length === 0} onPress={save} />
+        <Btn
+          label="Remove"
+          tone="outline"
+          disabled={source() !== "keychain"}
+          onPress={() =>
+            GemVoice.clearKey()
+              .then(() => {
+                inform("Removed the key from the Keychain");
+                keyChanged();
+              })
+              .catch(fail)
+          }
+        />
+        <Btn label={testing() ? "Testing..." : "Test Connection"} disabled={testing()} onPress={test} />
+      </View>
+      {result() ? (
+        <Text class={`text-sm ${result()?.ok ? "text-teal-ink" : "text-danger"}`}>{result()?.text ?? ""}</Text>
+      ) : null}
+      <Text class="text-xs leading-normal text-ink-3">
+        The key lives in the macOS Keychain; GEMINI_API_KEY in the environment is used when the Keychain has none.
+      </Text>
+    </Card>
+  );
+}
+
+function AudioCard() {
+  const p = () => prefs();
+  return (
+    <Card title="Recording">
+      <Toggle
+        label="Lower other audio while recording"
+        hint="Music and videos stay quiet so they do not leak into the microphone."
+        checked={p()?.ducking ?? false}
+        onChange={(on) => updatePrefs({ ducking: on })}
+      />
+      <Segmented
+        fill
+        options={[
+          { value: 75, label: "75%" },
+          { value: 50, label: "50%" },
+          { value: 25, label: "25%" },
+          { value: 0, label: "Mute" },
+        ]}
+        value={p()?.duckPercent}
+        onChange={(percent) => updatePrefs({ duckPercent: percent })}
+      />
+      <Text class="mt-1 text-sm font-medium text-ink">Silence threshold</Text>
+      <Segmented
+        fill
+        options={[
+          { value: -60, label: "-60 dB" },
+          { value: -50, label: "-50 dB" },
+          { value: -45, label: "-45 dB" },
+          { value: -40, label: "-40 dB" },
+        ]}
+        value={p()?.silenceThresholdDbfs}
+        onChange={(dbfs) => updatePrefs({ silenceThresholdDbfs: dbfs })}
+      />
+      <Text class="text-xs leading-normal text-ink-3">
+        Recordings quieter than this are dropped instead of sent, so silence never costs money.
+      </Text>
+    </Card>
+  );
+}
+
+type PillPlace = Prefs["hudPosition"];
+
+const PLACES: { value: PillPlace; label: string }[] = [
+  { value: "top", label: "Top" },
+  { value: "bottom", label: "Bottom" },
+  { value: "pointer", label: "Pointer" },
+  { value: "hidden", label: "Off" },
+];
+
+/** Where the recording pill floats, picked from four small screens. */
+function PillCard() {
+  return (
+    <Card title="Recording pill">
+      <Text class="text-xs leading-normal text-ink-3">
+        Where the pill floats while you record and transcribe. Pointer keeps it just below the pointer.
+      </Text>
+      <View class="flex-row gap-2.5">
+        {PLACES.map((place) => (
+          <PlaceTile place={place.value} label={place.label} />
+        ))}
+      </View>
+    </Card>
+  );
+}
+
+function PlaceTile(props: { place: PillPlace; label: string }) {
+  const selected = () => prefs()?.hudPosition === props.place;
+  return (
+    <Button
+      accessibilityLabel={props.label}
+      selected={selected()}
+      onPress={() => updatePrefs({ hudPosition: props.place })}
+      class="flex-1 gap-2 rounded-xl border-2 border-transparent bg-well p-2 hover:bg-chip selected:border-gem"
+    >
+      <View class="relative overflow-hidden rounded-md bg-line" style={{ aspectRatio: 1.6 }}>
+        {props.place === "hidden" ? null : <MiniPill place={props.place} />}
+        {props.place === "pointer" ? (
+          <View class="absolute h-1.5 w-1.5 rounded-full bg-ink" style={{ left: "47%", top: "34%" }} />
+        ) : null}
+      </View>
+      <Text class={`text-center text-xs font-medium ${selected() ? "text-white" : "text-ink-2"}`}>{props.label}</Text>
+    </Button>
+  );
+}
+
+function MiniPill(props: { place: PillPlace }) {
+  const top = props.place === "top" ? "10%" : props.place === "pointer" ? "48%" : "76%";
+  return (
+    <View
+      class="absolute rounded-full border border-pick bg-hud"
+      style={{ width: "34%", height: "14%", left: "33%", top }}
+    />
+  );
+}
+
+function PasteCard() {
+  const p = () => prefs();
+  return (
+    <Card title="Output">
+      <Segmented
+        fill
+        options={[
+          { value: "paste", label: "Paste into app" },
+          { value: "copy_only", label: "Copy only" },
+        ]}
+        value={p()?.pasteMethod}
+        onChange={(method) => updatePrefs({ pasteMethod: method })}
+      />
+      <Toggle
+        label="Restore the clipboard after pasting"
+        checked={p()?.restoreClipboard ?? true}
+        onChange={(on) => updatePrefs({ restoreClipboard: on })}
+      />
+      <Toggle
+        label="Smart formatting"
+        hint="Punctuation, capitals and numbers as written text."
+        checked={p()?.smartFormatting ?? true}
+        onChange={(on) => updatePrefs({ smartFormatting: on })}
+      />
+    </Card>
+  );
+}
+
+function GeneralCard() {
+  const p = () => prefs();
+  const login = resource(() => GemVoice.launchAtLogin(), { initialValue: false });
+  const languages = signal((prefs()?.languageCodes ?? []).join(", "));
+  const saveLanguages = () => {
+    updatePrefs({ languageCodes: parseLanguages(languages()) });
+    inform("Saved languages");
+  };
+  return (
+    <Card title="General">
+      <Text class="text-sm font-medium text-ink">Languages hint</Text>
+      <View class="flex-row items-center gap-2.5">
+        <Field value={languages()} placeholder="vi, en (empty: detect)" onChange={languages.set} onSubmit={saveLanguages} />
+        <Btn label="Save" onPress={saveLanguages} />
+      </View>
+      <Text class="mt-1 text-sm font-medium text-ink">History kept</Text>
+      <Segmented
+        fill
+        options={[
+          { value: 100, label: "100" },
+          { value: 500, label: "500" },
+          { value: 2000, label: "2000" },
+        ]}
+        value={p()?.historyLimit}
+        onChange={(limit) => updatePrefs({ historyLimit: limit })}
+      />
+      <Toggle
+        label="Launch at login"
+        checked={login()}
+        onChange={(on) =>
+          GemVoice.setLaunchAtLogin(on)
+            .then(() => {
+              updatePrefs({ launchAtLogin: on });
+              login.refetch();
+            })
+            .catch(fail)
+        }
+      />
+    </Card>
+  );
+}
+
+/** The version, debug logs and updates. */
+function AboutCard() {
+  const p = () => prefs();
+  const version = installedVersion();
+  const folder = resource(() => Promise.resolve(GemVoice.logFolder()), { initialValue: "" });
+  return (
+    <Card>
+      <View class="flex-row flex-wrap items-center gap-5">
+        <View class="gap-1.5" style={{ flexGrow: 1, flexShrink: 1, flexBasis: 360 }}>
+          <Text class="text-[17px] font-semibold text-ink">
+            {version ? `GemVoice ${version}` : "GemVoice development build"}
+          </Text>
+          <Text class="text-xs leading-normal text-ink-3">
+            {version
+              ? "Checks GitHub Releases at startup. Updates are signed and verified before they install."
+              : "Updates only apply to the installed app."}{" "}
+            Debug logs never hold your key or transcripts.
+          </Text>
+        </View>
+        <View class="flex-row gap-2.5">
+          <Btn label="Open Log Folder" tone="quiet" onPress={() => GemVoice.openLogFolder().catch(fail)} />
+          <Btn label="Check for Updates..." onPress={checkNow} />
+        </View>
+      </View>
+      <View class="border-t border-line pt-2">
+        <Toggle
+          label="Write debug logs"
+          hint="Timings, audio levels, error codes and paste results. Never your API key, transcripts or typed text."
+          checked={p()?.debugLogging ?? true}
+          onChange={(on) => updatePrefs({ debugLogging: on })}
+        />
+        <Text class="select-text font-mono text-xs text-ink-3">{folder()}</Text>
+      </View>
+    </Card>
+  );
+}

@@ -1,0 +1,190 @@
+import { describe, expect, open, test } from "nsh/test";
+
+const ENTRY = {
+  id: "h1",
+  timestampMs: 1_765_000_000_000,
+  kind: "dictation",
+  mode: "vocabulary",
+  model: "gemini-transcribe-1",
+  durationMs: 4200,
+  latencyMs: 900,
+  audioTokens: 105,
+  outputTokens: 20,
+  costUsd: 0.00028,
+  transcript: "Deploy the Kubernetes cluster tomorrow",
+  languageCode: "en",
+  sourceName: null,
+  truncated: false,
+};
+
+const PREFS = {
+  hotkeyMode: "hold",
+  microphone: null,
+  pasteMethod: "paste",
+  restoreClipboard: true,
+  ducking: true,
+  duckPercent: 50,
+  launchAtLogin: false,
+  smartFormatting: true,
+  languageCodes: ["vi", "en"],
+  silenceThresholdDbfs: -50,
+  hudPosition: "bottom",
+  historyLimit: 500,
+  debugLogging: true,
+};
+
+/** Calls the app made to the faked native module, by method. */
+type Calls = Record<string, unknown[][]>;
+
+function fakes(calls: Calls) {
+  const record =
+    (name: string, answer: unknown = null) =>
+    async (...args: unknown[]) => {
+      (calls[name] ??= []).push(args);
+      return answer;
+    };
+  return {
+    "gemvoice-native": {
+      // Never resolves: the UI keeps its empty status, so tests do not depend on the engine.
+      "GemVoice.status": () => new Promise(() => undefined),
+      "GemVoice.prefs": PREFS,
+      "GemVoice.savePrefs": record("savePrefs", PREFS),
+      "GemVoice.history": [ENTRY],
+      "GemVoice.vocabulary": [
+        { id: "t1", term: "Kubernetes", enabled: true, source: "manual", createdMs: 1, soundsLike: [] },
+        { id: "t2", term: "GemVoice", enabled: false, source: "hex", createdMs: 2, soundsLike: ["gem boi", "dem voice"] },
+      ],
+      "GemVoice.vocabularyLimit": 1000,
+      "GemVoice.fileExtensions": ["wav", "m4a", "mp3", "flac", "ogg", "mp4", "mov"],
+      "GemVoice.addTerm": record("addTerm", "t3"),
+      "GemVoice.toggleDictation": record("toggleDictation"),
+      "GemVoice.copy": record("copy", true),
+      "GemVoice.importHex": record("importHex", { added: 3, duplicates: 1, invalid: 0, overLimit: 0, spellingsAdded: 2 }),
+      "GemVoice.setTermSoundsLike": record("setTermSoundsLike", ["gem voi"]),
+      "GemVoice.microphones": async () => [{ id: "mic-1", name: "Blue Yeti X", isDefault: true }],
+      "GemVoice.permissions": async () => ({
+        microphone: "granted",
+        accessibility: "denied",
+        inputMonitoring: "not_determined",
+      }),
+      "GemVoice.keyInfo": async () => ({ source: "environment", masked: "AIza...wxyz" }),
+      "GemVoice.launchAtLogin": async () => false,
+      "GemVoice.pointerLocation": { x: 100, y: 100 },
+      "GemVoice.logFolder": "/Users/test/Library/Application Support/com.thuongtin.gemvoice/logs",
+      "GemVoice.openLogFolder": record("openLogFolder"),
+    },
+  };
+}
+
+async function launch(calls: Calls) {
+  return open("./App.tsx", { platform: "macos", width: 1100, height: 800, modules: fakes(calls) });
+}
+
+describe("GemVoice", () => {
+  test("home shows the dictation controls, missing permissions and recent transcripts", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.waitFor("text:Not allowed");
+    const texts = app.texts();
+    expect(texts).not.toContain("Blue Yeti X (default)");
+    expect(texts).toContain("Start dictation");
+    expect(texts).toContain("Accessibility");
+    expect(texts).toContain("Not allowed");
+    expect(texts).toContain("Granted");
+    await app.press("id:dictate");
+    await app.waitUntil(() => (calls.toggleDictation ?? []).length === 1);
+  });
+
+  test("history lists and copies transcripts", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-history");
+    await app.waitFor("text:Deploy the Kubernetes cluster tomorrow");
+    expect(app.texts()).toContain("Dictation");
+    await app.press("role:button[Copy]");
+    await app.waitUntil(() => (calls.copy ?? []).length === 1);
+    expect(calls.copy[0]).toEqual(["Deploy the Kubernetes cluster tomorrow"]);
+  });
+
+  test("vocabulary counts, adds and imports terms", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-vocabulary");
+    await app.waitFor("text:Kubernetes");
+    expect(app.texts()).toContain("0/1000");
+    expect(app.texts()).toContain("Hex");
+    await app.type("id:vocab-new", "Gemini Live");
+    await app.press("role:button[Add]");
+    await app.waitUntil(() => (calls.addTerm ?? []).length === 1);
+    expect(calls.addTerm[0]).toEqual(["Gemini Live"]);
+    await app.press("role:button[Import from Hex]");
+    await app.waitFor("text:Imported 3 terms from Hex (1 already here, 2 new sounds-like spellings)");
+    expect(app.texts()).toContain("Sounds like: gem boi, dem voice");
+  });
+
+  test("vocabulary edits sounds-like spellings", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-vocabulary");
+    await app.waitFor("text:Sounds like: gem boi, dem voice");
+    await app.press("id:vocab-edit-t2");
+    await app.waitFor("id:vocab-sounds-like");
+    await app.type("id:vocab-sounds-like", ",  , gem   voi");
+    await app.press("role:button[Save]");
+    await app.waitUntil(() => (calls.setTermSoundsLike ?? []).length === 1);
+    expect(calls.setTermSoundsLike[0]).toEqual(["t2", ["gem boi", "dem voice", "gem voi"]]);
+  });
+
+  test("settings shows the masked key and saves prefs", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-settings");
+    await app.waitFor("text:AIza...wxyz");
+    expect(app.texts()).toContain("GEMINI_API_KEY");
+    expect(app.texts()).toContain("Test Connection");
+    await app.press("role:button[Copy only]");
+    await app.waitUntil(() => (calls.savePrefs ?? []).length === 1);
+    expect(calls.savePrefs[0]).toEqual([{ ...PREFS, pasteMethod: "copy_only" }]);
+  });
+
+  test("settings moves the recording pill like Hex", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-settings");
+    await app.waitFor("text:Recording pill");
+    await app.press("role:button[Top]");
+    await app.waitUntil(() => (calls.savePrefs ?? []).length === 1);
+    expect(calls.savePrefs[0]).toEqual([{ ...PREFS, hudPosition: "top" }]);
+    await app.press("role:button[Pointer]");
+    await app.waitUntil(() => (calls.savePrefs ?? []).length === 2);
+    expect(calls.savePrefs[1]).toEqual([{ ...PREFS, hudPosition: "pointer" }]);
+  });
+
+  test("settings mutes other audio with zero volume", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-settings");
+    await app.waitFor("text:Lower other audio while recording");
+    await app.press("role:button[Mute]");
+    await app.waitUntil(() => (calls.savePrefs ?? []).length === 1);
+    expect(calls.savePrefs[0]).toEqual([{ ...PREFS, duckPercent: 0 }]);
+  });
+
+  test("settings shows the diagnostics folder and opens it", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-settings");
+    await app.waitFor("text:Write debug logs");
+    expect(app.texts()).toContain("/Users/test/Library/Application Support/com.thuongtin.gemvoice/logs");
+    await app.press("role:button[Open Log Folder]");
+    await app.waitUntil(() => (calls.openLogFolder ?? []).length === 1);
+  });
+
+  test("transcribe file offers both modes", async () => {
+    const app = await launch({});
+    await app.press("id:nav-file");
+    await app.waitFor("text:Timestamps & Diarization");
+    expect(app.texts()).toContain("No file chosen");
+    expect(app.enabled("role:button[Transcribe]")).toBe(false);
+  });
+});
