@@ -135,11 +135,15 @@ if [ "$INSTALL" = 1 ]; then
   # GemVoice answers a quit request by hiding in the menu bar (AppleScript
   # gets "User canceled"), so end the installed copy with SIGTERM instead;
   # the app stops its engine on SIGTERM, so ducked volume comes back. Only
-  # the copy in /Applications: a dev build or a VM's copy keeps running.
+  # the copy in /Applications: a dev build or a VM's copy keeps running. A
+  # process counts when it has the installed executable file mapped (lsof
+  # matches the file itself, however the process was started) and is named
+  # GemVoice.
   INSTALLED_BIN=/Applications/GemVoice.app/Contents/MacOS/GemVoice
   installed_pids() {
-    for pid in $(pgrep -x GemVoice || true); do
-      [ "$(ps -o comm= -p "$pid" || true)" = "$INSTALLED_BIN" ] && echo "$pid"
+    [ -e "$INSTALLED_BIN" ] || return 0
+    for pid in $(lsof -t "$INSTALLED_BIN" 2>/dev/null || true); do
+      pgrep -x GemVoice | grep -qx "$pid" && echo "$pid"
     done
     return 0
   }
