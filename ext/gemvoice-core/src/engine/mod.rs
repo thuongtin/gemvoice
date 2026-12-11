@@ -427,9 +427,11 @@ impl Engine {
         files::start(&self.shared, path, diarize)
     }
 
-    /// Cancels the running file transcription.
+    /// Cancels the running file transcription. The screen frees up at once;
+    /// the worker finishes its network call and cleanup in the background
+    /// and then drops its result.
     pub fn cancel_file(&self) {
-        lock(&self.shared.file_cancel).store(true, Ordering::SeqCst);
+        files::cancel(&self.shared);
     }
 
     /// Checks the API key against the model endpoint.

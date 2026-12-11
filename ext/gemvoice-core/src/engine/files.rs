@@ -71,6 +71,36 @@ fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(|| "audio".to_owned(), |n| n.to_string_lossy().into_owned())
 }
 
+/// Cancels the current job and detaches it from the view at once, so a new
+/// file can start while a blocking request of the old one is still out.
+pub(super) fn cancel(shared: &Shared) {
+    let flag = lock(&shared.file_cancel).clone();
+    shared.update_view(|v| {
+        flag.store(true, Ordering::SeqCst);
+        if v.file.running {
+            v.file.running = false;
+            v.file.progress = None;
+            v.file.error = Some("Cancelled".into());
+        }
+    });
+}
+
+/// Applies a job's final state to the view unless the job was cancelled
+/// (and so detached); returns whether it applied. Runs under the view lock,
+/// so it never races with [`cancel`].
+fn finish(shared: &Shared, cancel: &AtomicBool, f: impl FnOnce(&mut FileView)) -> bool {
+    let mut applied = false;
+    shared.update_view(|v| {
+        if !cancel.load(Ordering::SeqCst) {
+            v.file.running = false;
+            v.file.progress = None;
+            f(&mut v.file);
+            applied = true;
+        }
+    });
+    applied
+}
+
 /// Checks `path` and starts the job on its own thread.
 pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(), String> {
     let path = PathBuf::from(path);
@@ -118,10 +148,15 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
     let shared = shared.clone();
     std::thread::spawn(move || {
         let progress_shared = shared.clone();
+        let progress_cancel = cancel.clone();
         let progress = move |step: &str| {
             debug_log::event("file.progress", json!({ "step": step }));
             let step = step.to_owned();
-            progress_shared.update_view(|v| v.file.progress = Some(step));
+            progress_shared.update_view(|v| {
+                if !progress_cancel.load(Ordering::SeqCst) {
+                    v.file.progress = Some(step);
+                }
+            });
         };
         let result = keychain::resolve()
             .ok_or(GeminiError::MissingKey)
@@ -146,25 +181,19 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
                         "truncated": outcome.truncated,
                     }),
                 );
-                shared.record(outcome.history_entry(EntryKind::File, now_ms(), Some(name.clone())));
+                let entry = outcome.history_entry(EntryKind::File, now_ms(), Some(name.clone()));
                 let result = FileResult::new(name, &outcome);
-                shared.update_view(|v| {
-                    v.file.running = false;
-                    v.file.progress = None;
-                    v.file.result = Some(result);
-                });
+                // A cancelled job's late result goes nowhere: not the screen, not history.
+                if finish(&shared, &cancel, |file| file.result = Some(result)) {
+                    shared.record(entry);
+                }
             }
             Err(e) => {
                 debug_log::event(
                     "file.result",
                     json!({ "ok": false, "error": e.code(), "cancelled": cancel.load(Ordering::SeqCst) }),
                 );
-                let message = if cancel.load(Ordering::SeqCst) { "Cancelled".to_owned() } else { e.to_string() };
-                shared.update_view(|v| {
-                    v.file.running = false;
-                    v.file.progress = None;
-                    v.file.error = Some(message);
-                });
+                finish(&shared, &cancel, |file| file.error = Some(e.to_string()));
             }
         }
     });
