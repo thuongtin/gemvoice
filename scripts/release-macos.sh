@@ -46,8 +46,10 @@ if [ "$PUBLISH" = 1 ]; then
   [ -f "$NOTES" ] || { echo "release: write $NOTES first" >&2; exit 1; }
   [ -f "$KEY" ] || { echo "release: update key $KEY is missing" >&2; exit 1; }
   [ -z "$(git status --porcelain)" ] || { echo "release: commit your changes first" >&2; exit 1; }
-  git fetch --quiet origin
-  [ -n "$(git branch -r --contains HEAD)" ] || { echo "release: push HEAD first" >&2; exit 1; }
+  gh api "repos/$REPO/commits/$(git rev-parse HEAD)" --silent 2>/dev/null || {
+    echo "release: push HEAD to $REPO first" >&2
+    exit 1
+  }
   if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
     echo "release: $TAG already exists, bump the version in nsh.json" >&2
     exit 1
