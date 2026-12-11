@@ -86,17 +86,30 @@ if [ "$INSTALL" = 1 ]; then
 fi
 if [ "$PUBLISH" = 1 ]; then
   echo "== publish $TAG"
-  ARCH="$(uname -m)"
-  [ "$ARCH" = arm64 ] && ARCH=aarch64
   DIST="$WORK/dist"
   mkdir -p "$DIST"
-  ARCHIVE="$DIST/GemVoice-$VERSION-macos-$ARCH.tar.gz"
-  COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" --uid 0 --gid 0 --uname root --gname wheel \
+  # Name the archive after the slices the executable really has, not the
+  # shell's architecture (a Rosetta shell reports x86_64 for an arm64 build).
+  EXE="$APP/Contents/MacOS/$(plutil -extract CFBundleExecutable raw -o - "$APP/Contents/Info.plist")"
+  TARBALL="$WORK/app.tar.gz"
+  COPYFILE_DISABLE=1 tar -czf "$TARBALL" --uid 0 --gid 0 --uname root --gname wheel \
     -C "$(dirname "$APP")" "$(basename "$APP")"
-  nsh update-manifest "$ARCHIVE" --key "$KEY" --notes "$NOTES" \
+  set --
+  for SLICE in $(lipo -archs "$EXE"); do
+    case "$SLICE" in
+      arm64) ARCH=aarch64 ;;
+      x86_64) ARCH=x86_64 ;;
+      *) continue ;;
+    esac
+    cp "$TARBALL" "$DIST/GemVoice-$VERSION-macos-$ARCH.tar.gz"
+    set -- "$@" "$DIST/GemVoice-$VERSION-macos-$ARCH.tar.gz"
+  done
+  [ "$#" -gt 0 ] || { echo "release: no arm64 or x86_64 slice in $EXE" >&2; exit 1; }
+  nsh update-manifest "$@" --key "$KEY" --notes "$NOTES" \
     --base-url "https://github.com/$REPO/releases/download/$TAG" -o "$DIST"
+  echo "platforms: $(plutil -extract platforms json -o - "$DIST/latest.json")"
   gh release create "$TAG" --repo "$REPO" --target "$(git rev-parse HEAD)" \
     --title "GemVoice $VERSION" --notes-file "$NOTES" \
-    "$ARCHIVE" "$DIST/latest.json" "$DIST/latest.json.sig"
+    "$@" "$DIST/latest.json" "$DIST/latest.json.sig"
 fi
 echo "release: ok"
