@@ -248,6 +248,13 @@ impl Engine {
         self.shared.version.load(Ordering::SeqCst)
     }
 
+    /// Whether the key listener is installed. It can come up on its own
+    /// thread (Input Monitoring granted later) without a version bump, so
+    /// pollers compare it separately.
+    pub fn key_tap_active(&self) -> bool {
+        self.tap.is_active()
+    }
+
     /// The current state with live levels.
     pub fn snapshot(&self) -> Snapshot {
         let view = lock(&self.shared.view).clone();
@@ -266,7 +273,7 @@ impl Engine {
             error: view.error,
             message: view.message,
             hotkey_label: data.settings.hotkey.label(),
-            key_tap_active: self.tap.is_active(),
+            key_tap_active: self.key_tap_active(),
             hud_position: data.settings.hud_position,
             latest: data.history.entries.first().cloned(),
             history_count: data.history.entries.len(),

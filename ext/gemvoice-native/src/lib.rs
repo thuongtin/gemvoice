@@ -43,8 +43,9 @@ async fn off_main<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> 
     blocking(f).await.map_err(|e| format!("Background task failed: {e}"))
 }
 
-/// Keeps the `Status` global in step with the engine: on every change, and
-/// continuously while the meter or the recording clock moves.
+/// Keeps the `Status` global in step with the engine: on every change, when
+/// the key listener comes up or goes down, and continuously while the meter
+/// or the recording clock moves.
 fn start_pump(state: Signal<Status>) {
     if PUMP.with(|p| p.borrow().is_some()) {
         return;
@@ -55,8 +56,9 @@ fn start_pump(state: Signal<Status>) {
         set_interval(PUMP_PERIOD, move || {
             let engine = engine();
             let version = engine.version();
-            let live = state.with(|s| s.phase == "recording" || s.monitoring);
-            if version == seen.get() && !live {
+            let (live, tap_changed) =
+                state.with(|s| (s.phase == "recording" || s.monitoring, s.key_tap_active != engine.key_tap_active()));
+            if version == seen.get() && !live && !tap_changed {
                 return;
             }
             seen.set(version);
