@@ -62,7 +62,7 @@ and the app icon.
 
 ## Requirements
 
-- macOS 13 or later (the login item uses `SMAppService`).
+- macOS 14 or later (the bundle's `LSMinimumSystemVersion`).
 - `nsh` 0.9.0 and a Rust toolchain (edition 2024).
 - A Gemini API key with access to `gemini-transcribe-1`.
 - Permissions: Microphone, Accessibility (paste), Input Monitoring (shortcut).

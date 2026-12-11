@@ -73,8 +73,8 @@ pub fn set_dock_icon_visible(visible: bool) {
     }
     app.setActivationPolicy(policy);
     if visible {
-        #[allow(deprecated)] // `activate` needs macOS 14; this works on all.
-        app.activateIgnoringOtherApps(true);
+        // macOS 14 API; the bundle's LSMinimumSystemVersion is 14.0.
+        app.activate();
     }
 }
 
