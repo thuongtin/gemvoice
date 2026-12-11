@@ -24,6 +24,9 @@ const PUMP_PERIOD: Duration = Duration::from_millis(50);
 /// How long quitting waits for the engine to restore volume.
 const SHUTDOWN_LIMIT: Duration = Duration::from_millis(150);
 
+/// How long a SIGTERM waits for the same; nothing else is waiting on it.
+const TERMINATE_LIMIT: Duration = Duration::from_secs(1);
+
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
 /// Whether macOS opened the app as a login item, read once as the app starts.
@@ -44,9 +47,21 @@ thread_local! {
 }
 
 /// The engine shared by every window, started on first use with the data
-/// directory the CLI uses too.
+/// directory the CLI uses too. A SIGTERM (`kill`, an install) skips the
+/// app's quit listeners, so it stops the engine on its own.
 fn engine() -> &'static Engine {
-    ENGINE.get_or_init(|| Engine::start(Store::new(Store::default_dir())))
+    ENGINE.get_or_init(|| {
+        let engine = Engine::start(Store::new(Store::default_dir()));
+        let stop = || {
+            if let Some(engine) = ENGINE.get() {
+                engine.shutdown(TERMINATE_LIMIT);
+            }
+        };
+        if let Err(error) = gemvoice_core::platform::terminate::on_terminate(stop) {
+            eprintln!("gemvoice: SIGTERM cleanup unavailable: {error}");
+        }
+        engine
+    })
 }
 
 /// Runs `f` on a worker thread so the UI never waits on I/O.
