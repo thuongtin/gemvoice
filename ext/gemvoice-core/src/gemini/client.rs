@@ -221,58 +221,65 @@ impl Client {
         parsed
     }
 
+    /// Uploads `path` through a resumable session. A failed transfer is not
+    /// resumed: each retry opens a new session and sends the whole file again.
     fn upload(&self, path: &Path, mime: &str, size: u64, cancel: &AtomicBool) -> Result<RemoteFile, GeminiError> {
-        let start_url = format!("{}/upload/v1beta/files", self.config.base_url);
-        let display = path.file_name().and_then(|n| n.to_str()).unwrap_or("audio");
-        let meta = serde_json::json!({ "file": { "display_name": display } }).to_string();
-        let upload_url = with_retry(self.config.max_attempts, self.config.backoff, cancel, |_| {
-            let response = self
-                .agent
-                .post(&start_url)
-                .config()
-                .timeout_global(Some(Duration::from_secs(60)))
-                .build()
-                .header("x-goog-api-key", &self.key)
-                .header("X-Goog-Upload-Protocol", "resumable")
-                .header("X-Goog-Upload-Command", "start")
-                .header("X-Goog-Upload-Header-Content-Length", size.to_string())
-                .header("X-Goog-Upload-Header-Content-Type", mime)
-                .header("content-type", "application/json")
-                .send(meta.as_bytes())
-                .map_err(transport_error)?;
-            let url = response.headers().get("x-goog-upload-url").and_then(|v| v.to_str().ok()).map(str::to_owned);
-            let status = response.status().as_u16();
-            let body = read_body(response);
-            debug_log::event(
-                "gemini.http",
-                json!({ "endpoint": "upload.start", "status": status, "has_url": url.is_some(), "file_bytes": size }),
-            );
-            match (url, body) {
-                (Some(url), Ok(_)) => Ok(url),
-                (_, Err(e)) => Err(e),
-                (None, Ok(_)) => {
-                    Err(GeminiError::Decode(format!("upload start returned HTTP {status} without an upload URL")))
-                }
+        let body = with_retry(self.config.max_attempts, self.config.backoff, cancel, |attempt| {
+            let upload_url = self.start_upload(path, mime, size)?;
+            if cancel.load(Ordering::SeqCst) {
+                return Err(GeminiError::Cancelled);
             }
-        })?;
-        if cancel.load(Ordering::SeqCst) {
-            return Err(GeminiError::Cancelled);
-        }
-        let mut reader = File::open(path).map_err(|e| GeminiError::Io(e.to_string()))?;
-        let body = exchange("upload.data", 0, size as usize, || {
-            self.agent
-                .post(&upload_url)
-                .config()
-                .timeout_global(Some(self.config.long_timeout))
-                .build()
-                .header("x-goog-api-key", &self.key)
-                .header("content-length", size.to_string())
-                .header("X-Goog-Upload-Offset", "0")
-                .header("X-Goog-Upload-Command", "upload, finalize")
-                .send(ureq::SendBody::from_reader(&mut reader))
+            let mut reader = File::open(path).map_err(|e| GeminiError::Io(e.to_string()))?;
+            exchange("upload.data", attempt, size as usize, || {
+                self.agent
+                    .post(&upload_url)
+                    .config()
+                    .timeout_global(Some(self.config.long_timeout))
+                    .build()
+                    .header("x-goog-api-key", &self.key)
+                    .header("content-length", size.to_string())
+                    .header("X-Goog-Upload-Offset", "0")
+                    .header("X-Goog-Upload-Command", "upload, finalize")
+                    .send(ureq::SendBody::from_reader(&mut reader))
+            })
         })?;
         let value: Value = serde_json::from_str(&body).map_err(|e| GeminiError::Decode(e.to_string()))?;
         RemoteFile::from_json(value.get("file").unwrap_or(&value))
+    }
+
+    /// Opens a resumable upload session and returns its URL.
+    fn start_upload(&self, path: &Path, mime: &str, size: u64) -> Result<String, GeminiError> {
+        let start_url = format!("{}/upload/v1beta/files", self.config.base_url);
+        let display = path.file_name().and_then(|n| n.to_str()).unwrap_or("audio");
+        let meta = serde_json::json!({ "file": { "display_name": display } }).to_string();
+        let response = self
+            .agent
+            .post(&start_url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(60)))
+            .build()
+            .header("x-goog-api-key", &self.key)
+            .header("X-Goog-Upload-Protocol", "resumable")
+            .header("X-Goog-Upload-Command", "start")
+            .header("X-Goog-Upload-Header-Content-Length", size.to_string())
+            .header("X-Goog-Upload-Header-Content-Type", mime)
+            .header("content-type", "application/json")
+            .send(meta.as_bytes())
+            .map_err(transport_error)?;
+        let url = response.headers().get("x-goog-upload-url").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let status = response.status().as_u16();
+        let body = read_body(response);
+        debug_log::event(
+            "gemini.http",
+            json!({ "endpoint": "upload.start", "status": status, "has_url": url.is_some(), "file_bytes": size }),
+        );
+        match (url, body) {
+            (Some(url), Ok(_)) => Ok(url),
+            (_, Err(e)) => Err(e),
+            (None, Ok(_)) => {
+                Err(GeminiError::Decode(format!("upload start returned HTTP {status} without an upload URL")))
+            }
+        }
     }
 
     fn wait_active(&self, name: &str, cancel: &AtomicBool) -> Result<(), GeminiError> {
@@ -438,6 +445,78 @@ mod tests {
         assert!(matches!(Client::new("  ", ClientConfig::default()), Err(GeminiError::MissingKey)));
         let client = Client::new("secret-value", ClientConfig::default()).unwrap();
         assert!(!format!("{client:?}").contains("secret-value"));
+    }
+
+    /// A one-thread HTTP server that answers each request with the next canned
+    /// response and records each request line and body length.
+    fn fake_server(
+        responses: impl FnOnce(&str) -> Vec<String>,
+    ) -> (String, std::thread::JoinHandle<Vec<(String, usize)>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let responses = responses(&base);
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for response in responses {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                seen.push((line.trim().to_owned(), length));
+                reader.get_mut().write_all(response.as_bytes()).unwrap();
+            }
+            seen
+        });
+        (base, handle)
+    }
+
+    fn reply(status: &str, headers: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+    }
+
+    #[test]
+    fn upload_retries_a_failed_transfer_in_a_new_session() {
+        let file = serde_json::json!({"file": {"name": "files/abc", "uri": "https://g/files/abc"}}).to_string();
+        let (base, server) = fake_server(|base| {
+            let started = reply("200 OK", &format!("x-goog-upload-url: {base}/data\r\n"), "{}");
+            vec![started.clone(), reply("503 Service Unavailable", "", "{}"), started, reply("200 OK", "", &file)]
+        });
+        let dir = std::env::temp_dir().join(format!("gemvoice-upload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audio.wav");
+        std::fs::write(&path, vec![7u8; 4096]).unwrap();
+        let config = ClientConfig { base_url: base, backoff: Duration::from_millis(1), ..ClientConfig::default() };
+        let client = Client::new("test-key", config).unwrap();
+        let cancel = AtomicBool::new(false);
+        let uploaded = client.upload(&path, "audio/wav", 4096, &cancel).unwrap();
+        assert_eq!(uploaded.name, "files/abc");
+        let seen = server.join().unwrap();
+        let lines: Vec<&str> = seen.iter().map(|(line, _)| line.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "POST /upload/v1beta/files HTTP/1.1",
+                "POST /data HTTP/1.1",
+                "POST /upload/v1beta/files HTTP/1.1",
+                "POST /data HTTP/1.1"
+            ]
+        );
+        assert_eq!(seen[3].1, 4096, "the retry sends the whole file again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
