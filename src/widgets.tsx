@@ -1,10 +1,10 @@
 // Cards used on more than one page: microphone, hotkey and permissions.
 
 import { resource, Text, View } from "nsh";
-import { GemVoice, type Mic } from "gemvoice-native";
-import { decibels, meterPercent, accessLabel } from "./format";
+import { GemVoice, type Mic, type Perms } from "gemvoice-native";
+import { accessLabel, decibels, meterPercent } from "./format";
 import { attempt, fail, prefs, status, updatePrefs } from "./state";
-import { Badge, Btn, Card, Meter, Segmented } from "./ui";
+import { Badge, Btn, Card, Keycap, Meter, Segmented } from "./ui";
 
 /** The input chooser with a live level meter. */
 export function MicrophoneCard() {
@@ -27,12 +27,10 @@ export function MicrophoneCard() {
         ))}
       </View>
       <View class="flex-row items-center gap-3">
-        <Meter percent={live() ? meterPercent(status().level) : 0} tone={status().peakDbfs > -1 ? "red" : "violet"} />
-        <Text class="w-16 text-right text-xs text-zinc-500 dark:text-zinc-400">
-          {live() ? decibels(status().rmsDbfs) : "off"}
-        </Text>
+        <Meter percent={live() ? meterPercent(status().level) : 0} tone={status().peakDbfs > -1 ? "rec" : "gem"} />
+        <Text class="w-16 text-right text-xs text-ink-3">{live() ? decibels(status().rmsDbfs) : "off"}</Text>
       </View>
-      <View class="flex-row gap-2">
+      <View class="flex-row gap-2.5">
         <Btn
           label={testing() ? "Stop test" : "Test microphone"}
           disabled={recording()}
@@ -40,9 +38,7 @@ export function MicrophoneCard() {
         />
         <Btn label="Refresh" tone="quiet" onPress={() => microphones.refetch()} />
       </View>
-      {status().device ? (
-        <Text class="text-xs text-zinc-500 dark:text-zinc-400">Using {status().device}</Text>
-      ) : null}
+      {status().device ? <Text class="text-xs text-ink-3">Using {status().device}</Text> : null}
     </Card>
   );
 }
@@ -50,7 +46,7 @@ export function MicrophoneCard() {
 function MicRow(props: { name: string; checked: boolean; onPress: () => void }) {
   return (
     <View
-      class="flex-row items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-zinc-100 dark:hover:bg-zinc-700"
+      class={`min-h-11 flex-row items-center gap-3 rounded-[10px] px-3 hover:bg-chip/60 ${props.checked ? "bg-chip" : ""}`}
       onPress={props.onPress}
       role="radio"
       accessibilityLabel={props.name}
@@ -58,11 +54,13 @@ function MicRow(props: { name: string; checked: boolean; onPress: () => void }) 
       <View
         class={
           props.checked
-            ? "h-3.5 w-3.5 rounded-full border-4 border-violet-600"
-            : "h-3.5 w-3.5 rounded-full border border-zinc-400"
+            ? "h-[18px] w-[18px] items-center justify-center rounded-full border-2 border-gem"
+            : "h-[18px] w-[18px] rounded-full border-2 border-edge"
         }
-      />
-      <Text class="text-sm text-zinc-900 dark:text-zinc-100">{props.name}</Text>
+      >
+        {props.checked ? <View class="h-2 w-2 rounded-full bg-gem" /> : null}
+      </View>
+      <Text class={`flex-1 text-sm ${props.checked ? "font-medium text-ink" : "text-ink-soft"}`}>{props.name}</Text>
     </View>
   );
 }
@@ -72,12 +70,8 @@ export function HotkeyCard() {
   const capturing = () => status().capturingHotkey;
   return (
     <Card title="Dictation hotkey">
-      <View class="flex-row items-center gap-3">
-        <View class="rounded-lg border border-zinc-300 bg-zinc-50 px-3 py-1.5 dark:border-zinc-600 dark:bg-zinc-900">
-          <Text class="font-mono text-base text-zinc-900 dark:text-zinc-100">
-            {capturing() ? "Press keys..." : status().hotkeyLabel}
-          </Text>
-        </View>
+      <View class="flex-row flex-wrap items-center gap-3.5">
+        <Keycap label={capturing() ? "Press keys..." : status().hotkeyLabel} />
         <Segmented
           options={[
             { value: "hold", label: "Hold to talk" },
@@ -87,22 +81,19 @@ export function HotkeyCard() {
           onChange={(mode) => updatePrefs({ hotkeyMode: mode })}
         />
       </View>
-      <Text class="text-xs text-zinc-500 dark:text-zinc-400">
+      <Text class="text-xs leading-normal text-ink-3">
         {capturing()
           ? "Press the new shortcut. Escape cancels."
           : prefs()?.hotkeyMode === "toggle"
             ? "Press once to start recording and again to transcribe and paste."
             : "Hold to record; release to transcribe and paste."}
       </Text>
-      <View class="flex-row gap-2">
-        <Btn
-          label={capturing() ? "Cancel" : "Change shortcut"}
-          onPress={() => GemVoice.captureHotkey(!capturing())}
-        />
+      <View class="flex-row gap-2.5">
+        <Btn label={capturing() ? "Cancel" : "Change shortcut"} onPress={() => GemVoice.captureHotkey(!capturing())} />
         <Btn label="Use F18" tone="quiet" onPress={() => attempt(() => GemVoice.resetHotkey())} />
       </View>
       {status().keyTapActive ? null : (
-        <Text class="text-xs text-amber-700 dark:text-amber-300">
+        <Text class="text-xs leading-normal text-amber-ink">
           The hotkey listener is off. Allow Input Monitoring and Accessibility, then reopen GemVoice.
         </Text>
       )}
@@ -116,33 +107,35 @@ const PANES = [
   { key: "input_monitoring", title: "Input Monitoring", why: "Hears the global hotkey." },
 ] as const;
 
+type Pane = (typeof PANES)[number]["key"];
+
+function access(perms: Perms | undefined, key: Pane): string {
+  if (!perms) return "not_determined";
+  return key === "microphone" ? perms.microphone : key === "accessibility" ? perms.accessibility : perms.inputMonitoring;
+}
+
+/** Whether any permission GemVoice needs is not granted yet (unknown counts as granted). */
+export function permissionsMissing(perms: Perms | undefined): boolean {
+  return perms !== undefined && PANES.some((pane) => access(perms, pane.key) !== "granted");
+}
+
 /** The macOS privacy permissions GemVoice needs, each with a link to its settings pane. */
-export function PermissionsCard() {
-  const perms = resource(() => GemVoice.permissions());
-  const state = (key: (typeof PANES)[number]["key"]) => {
-    const p = perms();
-    if (!p) return "not_determined";
-    return key === "microphone" ? p.microphone : key === "accessibility" ? p.accessibility : p.inputMonitoring;
-  };
+export function PermissionsCard(props: { perms: Perms | undefined; onRefresh: () => void }) {
   return (
-    <Card title="Permissions">
+    <Card title="Permissions" aside={<Btn label="Check again" tone="quiet" onPress={props.onRefresh} />}>
       {PANES.map((pane) => (
-        <View class="flex-row items-center gap-3">
+        <View class="min-h-12 flex-row items-center gap-3 border-t border-line pt-2">
           <View class="flex-1 gap-0.5">
-            <Text class="text-sm text-zinc-900 dark:text-zinc-100">{pane.title}</Text>
-            <Text class="text-xs text-zinc-500 dark:text-zinc-400">{pane.why}</Text>
+            <Text class="text-sm font-medium text-ink">{pane.title}</Text>
+            <Text class="text-xs text-ink-3">{pane.why}</Text>
           </View>
-          <Badge label={accessLabel(state(pane.key))} tone={state(pane.key) === "granted" ? "green" : "amber"} />
-          <Btn
-            label="Open Settings"
-            tone="quiet"
-            onPress={() => GemVoice.openPermission(pane.key).catch(fail)}
+          <Badge
+            label={accessLabel(access(props.perms, pane.key))}
+            tone={access(props.perms, pane.key) === "granted" ? "teal" : "amber"}
           />
+          <Btn label="Open Settings" tone="quiet" onPress={() => GemVoice.openPermission(pane.key).catch(fail)} />
         </View>
       ))}
-      <View class="flex-row">
-        <Btn label="Check again" tone="quiet" onPress={() => perms.refetch()} />
-      </View>
     </Card>
   );
 }

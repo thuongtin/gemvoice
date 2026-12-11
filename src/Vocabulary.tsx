@@ -4,7 +4,8 @@ import { computed, Scroll, signal, Text, View } from "nsh";
 import { GemVoice, type Term } from "gemvoice-native";
 import { parseSpellings } from "./format";
 import { attempt, fail, inform, status, version } from "./state";
-import { Badge, Btn, Card, Field, Heading, Toggle } from "./ui";
+import { ICONS } from "./icons";
+import { Badge, Btn, DISPLAY, Field, Heading, Toggle } from "./ui";
 
 export function Vocabulary() {
   const query = signal("");
@@ -36,19 +37,20 @@ export function Vocabulary() {
       .finally(() => importing.set(false));
   };
   return (
-    <View class="flex-1 p-6 gap-4">
+    <View class="flex-1 gap-5 px-10 pt-2">
       <Heading
         title="Vocabulary"
         subtitle="Names, jargon and spellings that dictation should get right. Terms guide Vocabulary mode; sounds-like spellings are replaced in every transcript."
       />
       <View class="flex-row items-center gap-3">
-        <Text testID="vocab-count" class="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+        <Text testID="vocab-count" class="text-lg font-semibold text-ink" style={DISPLAY}>
           {`${status().vocabularyTotal}/${limit}`}
         </Text>
-        <Text class="text-sm text-zinc-500 dark:text-zinc-400">{`${status().vocabularyActive} on`}</Text>
+        <Text class="text-sm text-ink-3">{`${status().vocabularyActive} on`}</Text>
         <View class="flex-1" />
         <Btn
           label={importing() ? "Importing..." : "Import from Hex"}
+          tone="outline"
           disabled={importing()}
           onPress={importHex}
         />
@@ -57,10 +59,12 @@ export function Vocabulary() {
         <Field testID="vocab-new" value={draft()} placeholder="Add a term, like Kubernetes" onChange={draft.set} onSubmit={add} />
         <Btn label="Add" tone="primary" disabled={draft().trim().length === 0} onPress={add} />
       </View>
-      <Field testID="vocab-search" value={query()} placeholder="Search terms" onChange={query.set} />
-      <Scroll class="flex-1" contentClass="gap-2 pb-6">
+      <View class="flex-row">
+        <Field testID="vocab-search" icon={ICONS.search} value={query()} placeholder="Search terms" onChange={query.set} />
+      </View>
+      <Scroll class="flex-1" contentClass="gap-2.5 pb-10">
         {terms().length === 0 ? (
-          <Text class="text-sm text-zinc-500 dark:text-zinc-400">
+          <Text class="text-sm text-ink-3">
             {query() ? "No term matches the search." : "No terms yet. Add one or import them from Hex."}
           </Text>
         ) : null}
@@ -90,7 +94,7 @@ function TermRow(props: { term: Term }) {
     editing.set(true);
   };
   return (
-    <Card class="py-2">
+    <View class="gap-2 rounded-2xl border border-panel-line bg-panel px-5 py-3">
       {editing() ? (
         <View class="gap-2">
           <View class="flex-row items-center gap-2">
@@ -98,13 +102,15 @@ function TermRow(props: { term: Term }) {
             <Btn label="Save" tone="primary" onPress={save} />
             <Btn label="Cancel" tone="quiet" onPress={() => editing.set(false)} />
           </View>
-          <Field
-            testID="vocab-sounds-like"
-            value={spellings()}
-            placeholder="Sounds like, comma separated (e.g. ốc cà, o ca)"
-            onChange={spellings.set}
-            onSubmit={save}
-          />
+          <View class="flex-row">
+            <Field
+              testID="vocab-sounds-like"
+              value={spellings()}
+              placeholder="Sounds like, comma separated (e.g. ốc cà, o ca)"
+              onChange={spellings.set}
+              onSubmit={save}
+            />
+          </View>
         </View>
       ) : (
         <View class="flex-row items-center gap-3">
@@ -115,16 +121,16 @@ function TermRow(props: { term: Term }) {
               onChange={(on) => attempt(() => GemVoice.setTermEnabled(props.term.id, on))}
             />
             {props.term.soundsLike.length > 0 ? (
-              <Text class="text-xs text-zinc-500 dark:text-zinc-400 line-clamp-1">
+              <Text class="text-xs text-ink-3 line-clamp-1">
                 {`Sounds like: ${props.term.soundsLike.join(", ")}`}
               </Text>
             ) : null}
           </View>
           {props.term.source === "hex" ? <Badge label="Hex" tone="violet" /> : null}
           <Btn testID={`vocab-edit-${props.term.id}`} label="Edit" tone="quiet" onPress={startEditing} />
-          <Btn label="Remove" tone="quiet" onPress={() => attempt(() => GemVoice.removeTerm(props.term.id))} />
+          <Btn label="Remove" tone="danger" onPress={() => attempt(() => GemVoice.removeTerm(props.term.id))} />
         </View>
       )}
-    </Card>
+    </View>
   );
 }

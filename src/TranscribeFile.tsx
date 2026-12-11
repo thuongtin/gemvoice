@@ -3,6 +3,7 @@
 import { Scroll, signal, Text, View } from "nsh";
 import { GemVoice, type FileOutput } from "gemvoice-native";
 import { baseName, duration, usd, withExtension } from "./format";
+import { ICONS } from "./icons";
 import { attempt, fail, inform, status } from "./state";
 import { Badge, Btn, Card, Heading, Segmented } from "./ui";
 
@@ -56,17 +57,17 @@ export function TranscribeFile() {
       .catch(fail);
   };
   return (
-    <Scroll class="flex-1" contentClass="p-6 gap-4">
+    <Scroll class="flex-1" contentClass="px-10 pt-2 pb-10 gap-5">
       <Heading
         title="Transcribe File"
         subtitle={`Audio or video: ${GemVoice.fileExtensions().join(", ")}. Large files upload through the Files API.`}
       />
       <Card title="Source">
         <View class="flex-row items-center gap-3">
-          <Text class="flex-1 text-sm text-zinc-900 dark:text-zinc-100">
+          <Text class="flex-1 line-clamp-1 text-sm font-medium text-ink">
             {path() ? baseName(path() ?? "") : "No file chosen"}
           </Text>
-          <Btn label="Choose file..." onPress={pick} disabled={job().running} />
+          <Btn label="Choose file..." tone="outline" onPress={pick} disabled={job().running} />
         </View>
         <Segmented
           options={[
@@ -76,7 +77,7 @@ export function TranscribeFile() {
           value={mode()}
           onChange={(m) => mode.set(m)}
         />
-        <Text class="text-xs text-zinc-500 dark:text-zinc-400">
+        <Text class="text-xs text-ink-3">
           {mode() === "vocabulary"
             ? "Uses your enabled vocabulary terms for better spelling. No timestamps."
             : "Adds timestamps and speaker labels. gemini-transcribe-1 ignores vocabulary in this mode."}
@@ -88,12 +89,12 @@ export function TranscribeFile() {
             disabled={!path() || job().running}
             onPress={start}
           />
-          {job().running ? <Btn label="Cancel" onPress={() => GemVoice.cancelFile()} /> : null}
+          {job().running ? <Btn label="Cancel" tone="outline" onPress={() => GemVoice.cancelFile()} /> : null}
           {job().running ? (
-            <Text class="text-sm text-zinc-500 dark:text-zinc-400 animate-pulse">{job().progress ?? "Working..."}</Text>
+            <Text class="text-sm text-ink-2 animate-pulse">{job().progress ?? "Working..."}</Text>
           ) : null}
         </View>
-        {job().error ? <Text class="text-sm text-red-600 dark:text-red-400">{job().error ?? ""}</Text> : null}
+        {job().error ? <Text class="text-sm text-danger">{job().error ?? ""}</Text> : null}
       </Card>
       {job().result ? <Result output={job().result as FileOutput} view={view()} onView={view.set} onExport={exportResult} /> : null}
     </Scroll>
@@ -110,16 +111,17 @@ function Result(props: {
   return (
     <Card title={props.output.sourceName}>
       <View class="flex-row flex-wrap gap-2">
-        <Badge label={props.output.mode === "diarization" ? "Speakers" : "Vocabulary"} tone="violet" />
+        <Badge label="File" tone="violet" />
+        <Badge label={props.output.mode === "diarization" ? "Speakers" : "Vocabulary"} />
         {props.output.languageCode ? <Badge label={props.output.languageCode} /> : null}
         <Badge label={duration(props.output.durationMs)} />
         <Badge label={`${duration(props.output.latencyMs)} to text`} />
         {props.output.segments > 0 ? <Badge label={`${props.output.segments} segments`} /> : null}
-        <Badge label={usd(props.output.costUsd)} tone="green" />
-        {props.output.truncated ? <Badge label="Truncated" tone="red" /> : null}
+        <Badge label={usd(props.output.costUsd)} />
+        {props.output.truncated ? <Badge label="Truncated" tone="amber" /> : null}
       </View>
       {props.output.truncated ? (
-        <Text class="text-xs text-red-600 dark:text-red-400">
+        <Text class="text-xs leading-normal text-amber-ink">
           Gemini hit its output limit, so the end of this transcript is missing. Split the file into shorter parts.
         </Text>
       ) : null}
@@ -128,9 +130,9 @@ function Result(props: {
         value={props.view}
         onChange={props.onView}
       />
-      <View class="max-h-96 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-900">
+      <View class="max-h-96 rounded-lg border border-line bg-well p-4">
         <Scroll>
-          <Text class="select-text font-mono text-sm text-zinc-900 dark:text-zinc-100">
+          <Text class="select-text font-mono text-sm text-ink">
             {text()}
           </Text>
         </Scroll>
@@ -138,6 +140,7 @@ function Result(props: {
       <View class="flex-row gap-2">
         <Btn
           label="Copy"
+          icon={ICONS.copy}
           onPress={() => {
             if (GemVoice.copy(text())) inform("Copied");
           }}

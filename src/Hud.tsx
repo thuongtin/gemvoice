@@ -54,8 +54,11 @@ const placement = computed(() => {
   return untracked(() => originFor(position, screens, pointer()));
 });
 
+/** The rolling input levels, oldest first: kept while recording or testing the microphone, for the
+ * pill and Home's microphone panel. */
+export const wave = signal<number[]>(silentWave());
+
 export function Hud() {
-  const wave = signal<number[]>(silentWave());
   const win = signal<WindowRef | null>(null);
   // In pointer mode the window keeps moving with the pointer while the pill is on screen.
   effect(() => {
@@ -78,12 +81,12 @@ export function Hud() {
     }, FOLLOW_MS);
     return () => clearInterval(timer);
   });
-  let recording = false;
+  let listening = false;
   effect(() => {
     const s = status();
-    const now = s.phase === "recording";
-    if (now && !recording) wave.set(silentWave());
-    recording = now;
+    const now = s.phase === "recording" || s.monitoring;
+    if (now && !listening) wave.set(silentWave());
+    listening = now;
     if (now) wave.set(pushLevel(untracked(wave), s.level));
   });
 

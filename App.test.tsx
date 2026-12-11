@@ -81,11 +81,12 @@ async function launch(calls: Calls) {
 }
 
 describe("GemVoice", () => {
-  test("home shows the dictation controls, permissions and microphones", async () => {
+  test("home shows the dictation controls, missing permissions and recent transcripts", async () => {
     const calls: Calls = {};
     const app = await launch(calls);
-    await app.waitFor("text:Blue Yeti X (default)");
+    await app.waitFor("text:Not allowed");
     const texts = app.texts();
+    expect(texts).not.toContain("Blue Yeti X (default)");
     expect(texts).toContain("Start dictation");
     expect(texts).toContain("Accessibility");
     expect(texts).toContain("Not allowed");

@@ -1,12 +1,11 @@
-// The HUD's pill: a live waveform while recording, a shimmer while the transcript is on its way,
-// and short failure notices. It takes plain props (no native calls), so previews and tests can draw it.
+// The HUD's pill, in the Night Gem look: a live gem waveform while recording, a spinner while the
+// transcript is on its way, a check while pasting and short failure notices. It takes plain props (no native calls), so previews and tests can draw it.
 
 import { Text, View } from "nsh";
 import { clock } from "./format";
 import { barHeight, barOpacity, processingHeight, WAVE_BARS } from "./hudLayout";
-
-const RED = "#f43f5e";
-const VIOLET = "#a78bfa";
+import { ICONS } from "./icons";
+import { Icon } from "./ui";
 
 /** What the pill shows. */
 export interface HudPillProps {
@@ -21,8 +20,10 @@ export interface HudPillProps {
 export function HudPill(props: HudPillProps) {
   return (
     <View
-      class="h-12 flex-row items-center gap-3 rounded-full border border-white/10 bg-zinc-950/90 px-4"
-      style={{ boxShadow: [{ x: 0, y: 6, blur: 18, color: "#00000059" }] }}
+      class={`h-12 flex-row items-center gap-3 rounded-full border bg-hud px-[18px] ${
+        props.phase === "error" ? "border-amber-line" : "border-pick"
+      }`}
+      style={{ boxShadow: [{ x: 0, y: 6, blur: 14, color: "#00000073" }] }}
     >
       {props.phase === "error" ? <Failure text={props.error ?? ""} /> : <Live {...props} />}
     </View>
@@ -34,23 +35,34 @@ function Live(props: HudPillProps) {
   const recording = () => props.phase === "recording";
   return (
     <>
-      {recording() ? <RecordingDot /> : <Spinner />}
-      {recording() ? <Waveform levels={props.wave} /> : <Shimmer />}
-      {recording() ? (
-        <Text class="w-10 text-right font-mono text-sm text-white/90">{clock(props.elapsedMs)}</Text>
+      {props.phase === "pasting" ? (
+        <>
+          <View class="h-[22px] w-[22px] items-center justify-center rounded-full bg-gem">
+            <Icon src={ICONS.check} />
+          </View>
+          <Text class="text-sm font-medium text-ink">Pasting</Text>
+        </>
       ) : (
-        <Text class="text-sm font-medium text-white/90">{props.phase === "pasting" ? "Pasting" : "Transcribing"}</Text>
+        <>
+          {recording() ? <RecordingDot /> : <Spinner />}
+          {recording() ? <Waveform levels={props.wave} /> : <Shimmer />}
+          {recording() ? (
+            <Text class="w-10 text-right font-mono text-sm text-ink">{clock(props.elapsedMs)}</Text>
+          ) : (
+            <Text class="text-sm font-medium text-ink">Transcribing</Text>
+          )}
+        </>
       )}
     </>
   );
 }
 
-/** A red dot with a ring spreading out of it. */
+/** A red dot in a soft ring, with a ring spreading out of it. */
 function RecordingDot() {
   return (
-    <View class="h-3 w-3 items-center justify-center">
-      <View class="absolute h-3 w-3 rounded-full animate-ping" style={{ backgroundColor: RED, opacity: 0.6 }} />
-      <View class="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: RED }} />
+    <View class="h-[18px] w-[18px] items-center justify-center rounded-full bg-rec/20">
+      <View class="absolute h-2.5 w-2.5 rounded-full bg-rec/60 animate-ping" />
+      <View class="h-2.5 w-2.5 rounded-full bg-rec" />
     </View>
   );
 }
@@ -59,10 +71,9 @@ function RecordingDot() {
 function Spinner() {
   return (
     <View
-      class="h-3.5 w-3.5 rounded-full border-2"
+      class="h-[18px] w-[18px] rounded-full border-[3px] border-pick"
       style={{
-        borderColor: "rgba(167, 139, 250, 0.25)",
-        borderTopColor: VIOLET,
+        borderTopColor: "#3EE6C1",
         animationName: "spin",
         animationDuration: 800,
         animationTimingFunction: "linear",
@@ -78,7 +89,7 @@ function Waveform(props: { levels: number[] }) {
     <View class="h-7 flex-row items-center gap-0.5">
       {props.levels.map((level, index) => (
         <View
-          class="w-[3px] rounded-full bg-white"
+          class="w-[3px] rounded-full bg-gem"
           style={{
             height: barHeight(level, index),
             opacity: barOpacity(index),
@@ -98,10 +109,9 @@ function Shimmer() {
     <View class="h-7 flex-row items-center gap-0.5">
       {Array.from({ length: WAVE_BARS }, (_, index) => (
         <View
-          class="w-[3px] rounded-full"
+          class="w-[3px] rounded-full bg-gem/70"
           style={{
             height: processingHeight(index),
-            backgroundColor: VIOLET,
             animationName: "pulse",
             animationDuration: 1100,
             animationDelay: index * 45,
@@ -117,10 +127,8 @@ function Shimmer() {
 function Failure(props: { text: string }) {
   return (
     <>
-      <View class="h-5 w-5 items-center justify-center rounded-full" style={{ backgroundColor: RED }}>
-        <Text class="text-xs font-bold text-white">!</Text>
-      </View>
-      <Text class="max-w-[290px] line-clamp-1 text-sm text-white/90">
+      <Icon src={ICONS.warn} />
+      <Text class="max-w-[290px] line-clamp-1 text-sm font-medium text-amber-ink">
         {props.text}
       </Text>
     </>

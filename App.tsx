@@ -1,6 +1,6 @@
 // GemVoice: the main window with its sidebar, the menu bar item and the recording pill.
 
-import { computed, effect, mount, signal, Text, View } from "nsh";
+import { computed, effect, mount, resource, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { Application, Tray, Window } from "nsh/desktop";
 import { GemVoice } from "gemvoice-native";
@@ -11,15 +11,17 @@ import { Hud } from "./src/Hud";
 import { Settings } from "./src/Settings";
 import { TranscribeFile } from "./src/TranscribeFile";
 import { Vocabulary } from "./src/Vocabulary";
-import { attempt, connect, isBusy, notice, page, phaseTitle, status, type Page } from "./src/state";
-import { checkNow, checkQuietly } from "./src/updates";
+import { ICONS, NAV_ICONS } from "./src/icons";
+import { attempt, connect, isBusy, keyRevision, notice, page, phaseTitle, status, type Page } from "./src/state";
+import { DISPLAY, Dot, Icon } from "./src/ui";
+import { checkNow, checkQuietly, installedVersion } from "./src/updates";
 
-const PAGES: readonly { id: Page; title: string; glyph: string }[] = [
-  { id: "home", title: "Home", glyph: "⌂" },
-  { id: "history", title: "History", glyph: "⧖" },
-  { id: "vocabulary", title: "Vocabulary", glyph: "Aa" },
-  { id: "file", title: "Transcribe File", glyph: "♫" },
-  { id: "settings", title: "Settings", glyph: "⚙" },
+const PAGES: readonly { id: Page; title: string }[] = [
+  { id: "home", title: "Home" },
+  { id: "history", title: "History" },
+  { id: "vocabulary", title: "Vocabulary" },
+  { id: "file", title: "Transcribe File" },
+  { id: "settings", title: "Settings" },
 ];
 
 function App() {
@@ -65,12 +67,14 @@ function App() {
         open={shown()}
         defaultSize={{ width: 1000, height: 700 }}
         minSize={{ width: 760, height: 520 }}
+        titleBar={{ style: "hidden", height: 44 }}
         closeOnPress={false}
         onClosePress={() => shown.set(false)}
       >
-        <View class="flex-1 flex-row bg-zinc-50 dark:bg-zinc-900">
+        <View class="flex-1 flex-row bg-ground">
           <Sidebar />
           <View class="flex-1">
+            <View class="h-10" desktop={{ windowDrag: true }} />
             <Notice />
             <Content />
           </View>
@@ -82,38 +86,66 @@ function App() {
 }
 
 function Sidebar() {
+  const key = resource(keyRevision, () => GemVoice.keyInfo());
+  const listening = () => status().keyTapActive;
+  const keySource = () => key()?.source ?? null;
   return (
-    <View class="w-52 gap-1 border-r border-zinc-200 bg-zinc-100 p-3 dark:border-zinc-800 dark:bg-zinc-950">
-      <View class="mb-3 flex-row items-center gap-2 px-2 pt-2">
-        <View class="h-7 w-7 items-center justify-center rounded-lg bg-violet-600">
-          <Text class="text-sm font-bold text-white">G</Text>
-        </View>
-        <Text class="text-base font-semibold text-zinc-900 dark:text-zinc-100">GemVoice</Text>
+    <View class="w-[220px] gap-7 border-r border-line bg-rail px-4 pt-14 pb-6" desktop={{ windowDrag: true }}>
+      <View class="flex-row items-center gap-2.5 px-2">
+        <Icon src={ICONS.logo} />
+        <Text class="text-[19px] font-semibold tracking-tight text-ink" style={DISPLAY}>
+          GemVoice
+        </Text>
       </View>
-      {PAGES.map((item) => (
-        <Button
-          testID={`nav-${item.id}`}
-          selected={page() === item.id}
-          onPress={() => page.set(item.id)}
-          class="flex-row items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-zinc-200 selected:bg-white selected:shadow-sm dark:hover:bg-zinc-800 dark:selected:bg-zinc-800"
-        >
-          <Text class="w-5 text-center text-sm text-zinc-500 dark:text-zinc-400">{item.glyph}</Text>
-          <Text class="text-sm text-zinc-900 dark:text-zinc-100">{item.title}</Text>
-        </Button>
-      ))}
+      <View class="gap-1">
+        {PAGES.map((item) => (
+          <Button
+            testID={`nav-${item.id}`}
+            selected={page() === item.id}
+            onPress={() => page.set(item.id)}
+            class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 hover:bg-chip/60 selected:bg-chip"
+          >
+            <Icon src={page() === item.id ? NAV_ICONS[item.id].on : NAV_ICONS[item.id].idle} />
+            <Text class={page() === item.id ? "text-sm font-medium text-white" : "text-sm text-chip-ink"}>
+              {item.title}
+            </Text>
+          </Button>
+        ))}
+      </View>
       <View class="flex-1" />
-      <View class="flex-row items-center gap-2 px-2 pb-1">
-        <View
-          class={
-            status().phase === "recording"
-              ? "h-2 w-2 rounded-full bg-red-500"
-              : status().phase === "error"
-                ? "h-2 w-2 rounded-full bg-amber-500"
-                : "h-2 w-2 rounded-full bg-emerald-500"
+      <View class="gap-2.5 rounded-xl border border-line bg-rail-box p-3.5">
+        <StatusLine
+          ok={listening()}
+          text={
+            status().phase !== "idle"
+              ? phaseTitle(status().phase)
+              : listening()
+                ? `Listening for ${status().hotkeyLabel}`
+                : "Hotkey listener off"
+          }
+          tone={status().phase === "recording" ? "rec" : undefined}
+        />
+        <StatusLine
+          ok={keySource() !== null}
+          text={
+            keySource() === "keychain"
+              ? "Gemini key in Keychain"
+              : keySource()
+                ? "Gemini key from environment"
+                : "No Gemini key"
           }
         />
-        <Text class="text-xs text-zinc-500 dark:text-zinc-400">{phaseTitle(status().phase)}</Text>
+        <Text class="text-xs text-ink-3">{installedVersion() ? `Version ${installedVersion()}` : "Development build"}</Text>
       </View>
+    </View>
+  );
+}
+
+function StatusLine(props: { ok: boolean; text: string; tone?: "rec" }) {
+  return (
+    <View class="flex-row items-center gap-2">
+      <Dot tone={props.tone ?? (props.ok ? "gem" : "amber")} />
+      <Text class="text-[13px] text-ink">{props.text}</Text>
     </View>
   );
 }
@@ -125,21 +157,13 @@ function Notice() {
         <View
           class={
             n().error
-              ? "flex-row items-center gap-2 bg-red-50 px-6 py-2 dark:bg-red-950"
-              : "flex-row items-center gap-2 bg-violet-50 px-6 py-2 dark:bg-violet-950"
+              ? "flex-row items-center gap-2 border-b border-danger-line bg-danger-bg px-10 py-2"
+              : "flex-row items-center gap-2 border-b border-line bg-teal-bg px-10 py-2"
           }
         >
-          <Text
-            class={
-              n().error
-                ? "flex-1 text-sm text-red-700 dark:text-red-300"
-                : "flex-1 text-sm text-violet-800 dark:text-violet-200"
-            }
-          >
-            {n().text}
-          </Text>
-          <Button onPress={() => notice.set(null)} class="rounded px-2 py-0.5 hover:bg-black/5">
-            <Text class="text-sm text-zinc-600 dark:text-zinc-300">Dismiss</Text>
+          <Text class={n().error ? "flex-1 text-sm text-danger" : "flex-1 text-sm text-teal-ink"}>{n().text}</Text>
+          <Button onPress={() => notice.set(null)} class="rounded-md px-2 py-0.5 hover:bg-white/10">
+            <Text class="text-sm text-chip-ink">Dismiss</Text>
           </Button>
         </View>
       )}

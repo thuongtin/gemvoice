@@ -112,3 +112,11 @@ export function phaseTitle(phase: string): string {
       return "Ready";
   }
 }
+
+/** Moves when the API key is saved or removed, so every view of the key reloads it. */
+export const keyRevision = signal(1);
+
+/** Tells the views of the API key to reload it. */
+export function keyChanged(): void {
+  keyRevision.set(keyRevision() + 1);
+}

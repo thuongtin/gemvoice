@@ -1,57 +1,91 @@
-// History: every transcript kept, searchable, with copy, paste-last and delete.
+// History: every transcript kept, searchable and filtered by kind, grouped by day, with copy,
+// paste-last and delete.
 
 import { computed, Scroll, signal, Text, View } from "nsh";
 import { GemVoice, type Entry } from "gemvoice-native";
-import { ago, duration, usd } from "./format";
+import { dayKey, dayLabel, duration, groupBy, timeOfDay, usd } from "./format";
+import { ICONS } from "./icons";
 import { attempt, inform, status, version } from "./state";
-import { Badge, Btn, Card, Field, Heading } from "./ui";
+import { Badge, Btn, Field, Heading, IconBtn, Segmented } from "./ui";
+
+type Kind = "all" | "dictation" | "file";
 
 export function History() {
   const query = signal("");
+  const kind = signal<Kind>("all");
   const confirming = signal(false);
   const entries = computed<Entry[]>(() => {
     version();
-    return attempt(() => GemVoice.history(query())) ?? [];
+    const found = attempt(() => GemVoice.history(query())) ?? [];
+    return kind() === "all" ? found : found.filter((entry) => (entry.kind === "file") === (kind() === "file"));
   });
+  const days = computed(() => groupBy(entries(), (entry) => dayKey(entry.timestampMs)));
   return (
-    <View class="flex-1 p-6 gap-4">
+    <View class="flex-1 gap-5 px-10 pt-2">
       <Heading
         title="History"
         subtitle={`${status().historyCount} transcripts, ${usd(status().totalCostUsd)} in total.`}
-      />
-      <View class="flex-row items-center gap-2">
-        <Field testID="history-search" value={query()} placeholder="Search transcripts" onChange={query.set} />
-        <Btn label="Paste last" onPress={() => attempt(() => GemVoice.pasteLast())} />
-        {confirming() ? (
-          <>
+      >
+        <View class="flex-row gap-2.5">
+          <Btn label="Paste last" icon={ICONS.paste} onPress={() => attempt(() => GemVoice.pasteLast())} />
+          {confirming() ? (
+            <>
+              <Btn
+                label="Delete all"
+                tone="danger"
+                onPress={() => {
+                  GemVoice.clearHistory();
+                  confirming.set(false);
+                  inform("History cleared");
+                }}
+              />
+              <Btn label="Keep" tone="quiet" onPress={() => confirming.set(false)} />
+            </>
+          ) : (
             <Btn
-              label="Delete all"
+              label="Clear all"
               tone="danger"
-              onPress={() => {
-                GemVoice.clearHistory();
-                confirming.set(false);
-                inform("History cleared");
-              }}
+              disabled={status().historyCount === 0}
+              onPress={() => confirming.set(true)}
             />
-            <Btn label="Keep" tone="quiet" onPress={() => confirming.set(false)} />
-          </>
-        ) : (
-          <Btn
-            label="Clear all"
-            tone="quiet"
-            disabled={status().historyCount === 0}
-            onPress={() => confirming.set(true)}
-          />
-        )}
+          )}
+        </View>
+      </Heading>
+      <View class="flex-row items-center gap-3">
+        <Field
+          testID="history-search"
+          icon={ICONS.search}
+          value={query()}
+          placeholder="Search transcripts"
+          onChange={query.set}
+        />
+        <Segmented
+          options={[
+            { value: "all", label: "All" },
+            { value: "dictation", label: "Dictation" },
+            { value: "file", label: "File" },
+          ]}
+          value={kind()}
+          onChange={kind.set}
+        />
       </View>
-      <Scroll class="flex-1" contentClass="gap-3 pb-6">
+      <Scroll class="flex-1" contentClass="gap-5 pb-10">
         {entries().length === 0 ? (
-          <Text class="text-sm text-zinc-500 dark:text-zinc-400">
-            {query() ? "No transcript matches the search." : "Your transcripts will show up here."}
+          <Text class="text-sm text-ink-2">
+            {query() || kind() !== "all" ? "No transcript matches." : "Your transcripts will show up here."}
           </Text>
         ) : null}
-        <Each of={entries()} key={(entry) => entry.id}>
-          {(entry) => <EntryRow entry={entry()} />}
+        <Each of={days()} key={(day) => day.key}>
+          {(day) => (
+            <View class="gap-2.5">
+              <Text class="text-xs font-semibold uppercase tracking-widest text-ink-3">
+                {dayLabel(day().items[0]?.timestampMs ?? 0, Date.now())}
+              </Text>
+              <Each of={day().items} key={(entry) => entry.id}>
+                {(entry) => <EntryRow entry={entry()} />}
+              </Each>
+            </View>
+          )}
         </Each>
       </Scroll>
     </View>
@@ -59,37 +93,39 @@ export function History() {
 }
 
 function EntryRow(props: { entry: Entry }) {
+  const entry = () => props.entry;
   return (
-    <Card>
-      <View class="flex-row flex-wrap items-center gap-2">
-        <Badge label={props.entry.kind === "file" ? "File" : "Dictation"} tone="violet" />
-        <Badge label={props.entry.mode === "diarization" ? "Speakers" : "Vocabulary"} />
-        {props.entry.languageCode ? <Badge label={props.entry.languageCode} /> : null}
-        {props.entry.truncated ? <Badge label="Truncated" tone="red" /> : null}
-        <Text class="text-xs text-zinc-500 dark:text-zinc-400">{ago(props.entry.timestampMs, Date.now())}</Text>
-        <Text class="text-xs text-zinc-500 dark:text-zinc-400">{duration(props.entry.durationMs)}</Text>
-        <Text class="text-xs text-zinc-500 dark:text-zinc-400">{usd(props.entry.costUsd)}</Text>
-        {props.entry.sourceName ? (
-          <Text class="text-xs text-zinc-500 dark:text-zinc-400">{props.entry.sourceName}</Text>
-        ) : null}
+    <View class="flex-row gap-[18px] rounded-2xl border border-panel-line bg-panel px-5 py-[18px]">
+      <View class="w-14 gap-1 pt-0.5">
+        <Text class="text-[13px] font-medium text-ink-soft">{timeOfDay(entry().timestampMs)}</Text>
+        <Text class="text-xs text-ink-3">{duration(entry().durationMs)}</Text>
       </View>
-      <Text class="select-text text-sm text-zinc-900 dark:text-zinc-100">
-        {props.entry.transcript}
-      </Text>
+      <View class="flex-1 gap-2.5">
+        <Text class="select-text text-[15px] leading-relaxed text-ink">{entry().transcript}</Text>
+        <View class="flex-row flex-wrap items-center gap-1.5">
+          {entry().kind === "file" ? <Badge label="File" tone="violet" /> : <Badge label="Dictation" tone="teal" />}
+          {entry().sourceName ? <Badge label={entry().sourceName ?? ""} /> : null}
+          {entry().languageCode ? <Badge label={entry().languageCode ?? ""} /> : null}
+          <Badge label={entry().mode === "diarization" ? "Speakers" : "Vocabulary"} />
+          {entry().truncated ? <Badge label="Truncated" tone="amber" /> : null}
+          <Text class="ml-1 text-xs text-ink-3">{usd(entry().costUsd)}</Text>
+        </View>
+      </View>
       <View class="flex-row gap-2">
-        <Btn
+        <IconBtn
           label="Copy"
-          tone="quiet"
+          icon={ICONS.copyChip}
           onPress={() => {
-            if (GemVoice.copy(props.entry.transcript)) inform("Copied");
+            if (GemVoice.copy(entry().transcript)) inform("Copied");
           }}
         />
-        <Btn
+        <IconBtn
           label="Delete"
-          tone="quiet"
-          onPress={() => attempt(() => GemVoice.deleteEntry(props.entry.id))}
+          tone="danger"
+          icon={ICONS.trash}
+          onPress={() => attempt(() => GemVoice.deleteEntry(entry().id))}
         />
       </View>
-    </Card>
+    </View>
   );
 }

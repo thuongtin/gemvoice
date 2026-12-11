@@ -1,101 +1,231 @@
-// Home: dictation status and controls, microphone, hotkey, permissions and the latest transcript.
+// Home: the dictation hero with the live microphone, the latest transcript, totals, recent
+// transcripts and, while one is missing, the macOS permissions.
 
-import { Scroll, Text, View } from "nsh";
-import { GemVoice } from "gemvoice-native";
-import { clock, duration, usd } from "./format";
-import { attempt, isBusy, phaseTitle, status } from "./state";
-import { Badge, Btn, Card, Heading, Pair } from "./ui";
-import { HotkeyCard, MicrophoneCard, PermissionsCard } from "./widgets";
+import { computed, resource, Scroll, Text, View } from "nsh";
+import { GemVoice, type Entry } from "gemvoice-native";
+import { ago, clock, decibels, duration, timeOfDay, usd } from "./format";
+import { wave } from "./Hud";
+import { ICONS } from "./icons";
+import { attempt, isBusy, page, phaseTitle, prefs, status, version } from "./state";
+import { Badge, Btn, Card, DISPLAY, Dot, Eyebrow, Heading, Icon, Keycap, Stat } from "./ui";
+import { PermissionsCard, permissionsMissing } from "./widgets";
 
 export function Home() {
-  const phase = () => status().phase;
+  const perms = resource(() => GemVoice.permissions());
   return (
-    <Scroll class="flex-1" contentClass="p-6 gap-4">
-      <Heading title="Home" subtitle={`Hold ${status().hotkeyLabel} anywhere to dictate.`} />
-      <Card title="Dictation">
-        <View class="flex-row items-center gap-3">
-          <View
-            class={
-              phase() === "recording"
-                ? "h-3 w-3 rounded-full bg-red-500 animate-pulse"
-                : phase() === "error"
-                  ? "h-3 w-3 rounded-full bg-amber-500"
-                  : isBusy(phase())
-                    ? "h-3 w-3 rounded-full bg-violet-500 animate-pulse"
-                    : "h-3 w-3 rounded-full bg-emerald-500"
-            }
-          />
-          <Text class="text-lg font-medium text-zinc-900 dark:text-zinc-100">{phaseTitle(phase())}</Text>
-          {phase() === "recording" ? (
-            <Text class="font-mono text-sm text-zinc-500 dark:text-zinc-400">{clock(status().elapsedMs)}</Text>
-          ) : null}
-          <View class="flex-1" />
-          <Btn
-            testID="dictate"
-            tone="primary"
-            label={phase() === "recording" ? "Stop and transcribe" : "Start dictation"}
-            disabled={phase() === "transcribing" || phase() === "pasting"}
-            onPress={() => GemVoice.toggleDictation()}
-          />
-          {isBusy(phase()) ? <Btn label="Cancel" onPress={() => GemVoice.cancelDictation()} /> : null}
-        </View>
-        {status().error ? (
-          <View class="flex-row items-center gap-2 rounded-lg bg-red-50 p-2 dark:bg-red-950">
-            <Text class="flex-1 text-sm text-red-700 dark:text-red-300">{status().error ?? ""}</Text>
-            <Btn label="Dismiss" tone="quiet" onPress={() => GemVoice.cancelDictation()} />
-          </View>
-        ) : null}
-        {status().message ? (
-          <View class="flex-row items-center gap-2 rounded-lg bg-violet-50 p-2 dark:bg-violet-950">
-            <Text class="flex-1 text-sm text-violet-800 dark:text-violet-200">{status().message ?? ""}</Text>
-            <Btn label="OK" tone="quiet" onPress={() => GemVoice.dismissMessage()} />
-          </View>
-        ) : null}
-      </Card>
-      <LatestCard />
-      <View class="flex-row gap-4">
-        <View class="flex-1 gap-4">
-          <MicrophoneCard />
-        </View>
-        <View class="flex-1 gap-4">
-          <HotkeyCard />
-          <PermissionsCard />
+    <Scroll class="flex-1" contentClass="px-10 pt-2 pb-10 gap-6">
+      <Heading title="Home" subtitle="Your voice, typed into any app.">
+        <PhasePill />
+      </Heading>
+      <Banners />
+      <Hero />
+      <View class="flex-row flex-wrap gap-5">
+        <LatestCard />
+        <View class="gap-3" style={{ flexGrow: 1, flexShrink: 1, flexBasis: 240 }}>
+          <Stat label="Transcripts kept" value={`${status().historyCount}`} />
+          <Stat label="Spent so far" value={usd(status().totalCostUsd)} />
+          <Stat label="Vocabulary in use" value={`${status().vocabularyActive} terms`} />
         </View>
       </View>
+      <RecentCard />
+      {permissionsMissing(perms()) ? <PermissionsCard perms={perms()} onRefresh={() => perms.refetch()} /> : null}
     </Scroll>
   );
 }
 
-function LatestCard() {
+/** The engine's phase as a colored pill. */
+function PhasePill() {
+  const phase = () => status().phase;
+  const box = () =>
+    phase() === "recording"
+      ? "bg-danger-bg"
+      : phase() === "error"
+        ? "bg-amber-bg"
+        : isBusy(phase())
+          ? "bg-violet-bg"
+          : "bg-teal-bg";
+  const text = () =>
+    phase() === "recording"
+      ? "text-danger"
+      : phase() === "error"
+        ? "text-amber-ink"
+        : isBusy(phase())
+          ? "text-violet-ink"
+          : "text-teal-ink";
   return (
-    <Card title="Latest transcript">
-      {status().latest ? (
-        <View class="gap-3">
-          <Text class="select-text text-base text-zinc-900 dark:text-zinc-100">
-            {status().latest?.transcript ?? ""}
-          </Text>
-          <View class="flex-row flex-wrap gap-2">
-            <Badge label={status().latest?.kind === "file" ? "File" : "Dictation"} tone="violet" />
-            <Badge label={duration(status().latest?.durationMs ?? 0)} />
-            <Badge label={`${duration(status().latest?.latencyMs ?? 0)} to text`} />
-            <Badge label={usd(status().latest?.costUsd ?? 0)} tone="green" />
-            {status().latest?.truncated ? <Badge label="Truncated" tone="red" /> : null}
-          </View>
-          <View class="flex-row gap-2">
-            <Btn label="Copy" onPress={() => GemVoice.copy(status().latest?.transcript ?? "")} />
-            <Btn label="Paste last" onPress={() => attempt(() => GemVoice.pasteLast())} />
-          </View>
+    <View class={`h-8 flex-row items-center gap-2 rounded-full px-3.5 ${box()}`}>
+      <Dot tone={phase() === "recording" ? "rec" : phase() === "error" ? "amber" : "gem"} />
+      <Text class={`text-[13px] font-medium ${text()}`}>
+        {phase() === "recording" ? `Recording ${clock(status().elapsedMs)}` : phaseTitle(phase())}
+      </Text>
+    </View>
+  );
+}
+
+/** The engine's error and message lines. */
+function Banners() {
+  return (
+    <>
+      {status().error ? (
+        <View class="flex-row items-center gap-3 rounded-2xl border border-amber-line bg-amber-bg px-4 py-2">
+          <Icon src={ICONS.warn} />
+          <Text class="flex-1 text-sm text-amber-ink">{status().error ?? ""}</Text>
+          <Btn label="Dismiss" tone="quiet" onPress={() => GemVoice.cancelDictation()} />
         </View>
+      ) : null}
+      {status().message ? (
+        <View class="flex-row items-center gap-3 rounded-2xl border border-line bg-teal-bg px-4 py-2">
+          <Text class="flex-1 text-sm text-teal-ink">{status().message ?? ""}</Text>
+          <Btn label="OK" tone="quiet" onPress={() => GemVoice.dismissMessage()} />
+        </View>
+      ) : null}
+    </>
+  );
+}
+
+/** How to dictate, the dictation buttons and the live microphone. */
+function Hero() {
+  const phase = () => status().phase;
+  const toggle = () => prefs()?.hotkeyMode === "toggle";
+  return (
+    <View class="flex-row flex-wrap gap-7 rounded-[20px] border border-panel-line bg-panel p-7">
+      <View class="gap-3.5" style={{ flexGrow: 3, flexShrink: 1, flexBasis: 340 }}>
+        <Eyebrow label="Dictation" />
+        <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
+          <Text class="text-[32px] font-semibold tracking-tight text-ink" style={DISPLAY}>
+            {toggle() ? "Press" : "Hold"}
+          </Text>
+          <Keycap label={status().capturingHotkey ? "..." : status().hotkeyLabel} large />
+          <Text class="text-[32px] font-semibold tracking-tight text-ink" style={DISPLAY}>
+            {toggle() ? "to start dictating" : "anywhere to dictate"}
+          </Text>
+        </View>
+        <Text class="max-w-[460px] text-sm leading-relaxed text-ink-2">
+          {toggle()
+            ? "Press it again to transcribe with Gemini and paste into the focused app. Press Escape to cancel."
+            : "Release to transcribe with Gemini and paste into the focused app. Press Escape to cancel."}
+        </Text>
+        <View class="mt-1.5 flex-row flex-wrap gap-2.5">
+          <Btn
+            testID="dictate"
+            tone="primary"
+            large
+            icon={ICONS.micOnGem}
+            label={phase() === "recording" ? "Stop and transcribe" : "Start dictation"}
+            disabled={phase() === "transcribing" || phase() === "pasting"}
+            onPress={() => GemVoice.toggleDictation()}
+          />
+          {isBusy(phase()) ? (
+            <Btn label="Cancel" tone="outline" large onPress={() => GemVoice.cancelDictation()} />
+          ) : (
+            <Btn label="Transcribe a file" tone="outline" large onPress={() => page.set("file")} />
+          )}
+        </View>
+      </View>
+      <MicPanel />
+    </View>
+  );
+}
+
+/** The input device, its level and a waveform that moves while recording or testing. */
+function MicPanel() {
+  const live = () => status().phase === "recording" || status().monitoring;
+  const languages = () => prefs()?.languageCodes ?? [];
+  return (
+    <View
+      class="gap-3.5 rounded-2xl border border-line bg-well p-[18px]"
+      style={{ flexGrow: 2, flexShrink: 1, flexBasis: 280 }}
+    >
+      <View class="flex-row items-center justify-between gap-2">
+        <View class="flex-1 flex-row items-center gap-2">
+          <Icon src={ICONS.mic} />
+          <Text class="flex-1 line-clamp-1 text-sm font-medium text-ink">{status().device ?? "System default microphone"}</Text>
+        </View>
+        <Text class="text-xs text-ink-3">{live() ? decibels(status().rmsDbfs) : "idle"}</Text>
+      </View>
+      <View class="h-16 flex-row items-center gap-[3px]">
+        {wave().map((level) => (
+          <View
+            class="flex-1 rounded-sm bg-gem"
+            style={{
+              height: Math.round(6 + Math.min(1, level) * 58),
+              opacity: 0.35 + Math.min(1, level) * 0.6,
+            }}
+          />
+        ))}
+      </View>
+      <View class="flex-row flex-wrap gap-1.5">
+        <Badge label={prefs()?.hotkeyMode === "toggle" ? "Press to toggle" : "Hold to talk"} />
+        <Badge label={prefs()?.pasteMethod === "copy_only" ? "Copy only" : "Paste into app"} />
+        <Badge label={languages().length > 0 ? languages().join(", ") : "Any language"} />
+      </View>
+    </View>
+  );
+}
+
+/** The newest transcript with its numbers and the copy and paste buttons. */
+function LatestCard() {
+  const latest = () => status().latest ?? null;
+  return (
+    <View
+      class="gap-4 rounded-[20px] border border-panel-line bg-panel p-6"
+      style={{ flexGrow: 2, flexShrink: 1, flexBasis: 420 }}
+    >
+      <View class="flex-row items-center justify-between gap-2">
+        <Text class="text-lg font-semibold text-ink" style={DISPLAY}>
+          Latest transcript
+        </Text>
+        {latest() ? <Text class="text-xs text-ink-3">{ago(latest()?.timestampMs ?? 0, Date.now())}</Text> : null}
+      </View>
+      {latest() ? (
+        <>
+          <Text class="select-text text-[17px] leading-relaxed text-ink">{latest()?.transcript ?? ""}</Text>
+          <View class="flex-row flex-wrap gap-1.5">
+            {latest()?.kind === "file" ? <Badge label="File" tone="violet" /> : <Badge label="Dictation" tone="teal" />}
+            <Badge label={duration(latest()?.durationMs ?? 0)} />
+            <Badge label={`${duration(latest()?.latencyMs ?? 0)} to text`} />
+            <Badge label={usd(latest()?.costUsd ?? 0)} />
+            {latest()?.truncated ? <Badge label="Truncated" tone="amber" /> : null}
+          </View>
+          <View class="flex-1" />
+          <View class="flex-row gap-2.5">
+            <Btn label="Copy" icon={ICONS.copy} onPress={() => GemVoice.copy(latest()?.transcript ?? "")} />
+            <Btn label="Paste last" icon={ICONS.paste} onPress={() => attempt(() => GemVoice.pasteLast())} />
+          </View>
+        </>
       ) : (
-        <Text class="text-sm text-zinc-500 dark:text-zinc-400">
+        <Text class="text-sm leading-relaxed text-ink-2">
           Nothing yet. Hold the hotkey, speak, and release: the text lands where your cursor is.
         </Text>
       )}
-      <View class="gap-1 border-t border-zinc-100 pt-2 dark:border-zinc-700">
-        <Pair label="Transcripts kept" value={`${status().historyCount}`} />
-        <Pair label="Spent so far" value={usd(status().totalCostUsd)} />
-        <Pair label="Vocabulary in use" value={`${status().vocabularyActive} terms`} />
-      </View>
-    </Card>
+    </View>
+  );
+}
+
+/** A few transcripts before the latest one, with a link to History. */
+function RecentCard() {
+  const recent = computed<Entry[]>(() => {
+    version();
+    return (attempt(() => GemVoice.history("")) ?? []).slice(1, 4);
+  });
+  return (
+    <>
+      {recent().length === 0 ? null : (
+        <Card
+          title="Earlier"
+          aside={<Btn label="Open history" tone="quiet" onPress={() => page.set("history")} />}
+        >
+          <View>
+            {recent().map((entry) => (
+              <View class="min-h-12 flex-row items-center gap-4 border-t border-line">
+                <Text class="w-12 text-xs text-ink-3">{timeOfDay(entry.timestampMs)}</Text>
+                <Text class="flex-1 line-clamp-1 text-sm text-ink-soft">{entry.transcript}</Text>
+                <Badge label={entry.kind === "file" ? "File" : "Dictation"} />
+              </View>
+            ))}
+          </View>
+        </Card>
+      )}
+    </>
   );
 }
