@@ -46,8 +46,14 @@ if [ "$PUBLISH" = 1 ]; then
   [ -f "$NOTES" ] || { echo "release: write $NOTES first" >&2; exit 1; }
   [ -f "$KEY" ] || { echo "release: update key $KEY is missing" >&2; exit 1; }
   [ -z "$(git status --porcelain)" ] || { echo "release: commit your changes first" >&2; exit 1; }
-  gh api "repos/$REPO/commits/$(git rev-parse HEAD)" --silent 2>/dev/null || {
-    echo "release: push HEAD to $REPO first" >&2
+  # A branch of $REPO itself must contain HEAD: the commit API also resolves
+  # commits that only exist in a fork, so fetch the branches and ask git.
+  CHECK=refs/release-check
+  git fetch --quiet --no-tags "https://github.com/$REPO.git" "+refs/heads/*:$CHECK/*"
+  ON_BRANCH="$(git for-each-ref --contains HEAD --format='%(refname)' "$CHECK/")"
+  git for-each-ref --format='delete %(refname)' "$CHECK/" | git update-ref --stdin
+  [ -n "$ON_BRANCH" ] || {
+    echo "release: push HEAD to a branch of $REPO first" >&2
     exit 1
   }
   if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
