@@ -142,6 +142,30 @@ pub fn wav_header_duration_ms(path: &Path) -> Option<u64> {
     None
 }
 
+/// Largest WAV file checked for silence before upload; bigger files are sent
+/// as they are rather than read into memory.
+const SILENCE_CHECK_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Refuses a 16-bit PCM WAV file with no speech, so it is never billed.
+/// Formats the decoder does not read are left to the model.
+fn reject_silent_wav(path: &Path) -> Result<(), GeminiError> {
+    let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= SILENCE_CHECK_MAX_BYTES);
+    if !small {
+        return Ok(());
+    }
+    let bytes = std::fs::read(path).map_err(|e| GeminiError::Io(e.to_string()))?;
+    let Ok((info, samples)) = crate::wav::decode_wav(&bytes) else {
+        return Ok(());
+    };
+    let floats: Vec<f32> = samples.iter().map(|s| f32::from(*s) / 32768.0).collect();
+    let mono = crate::wav::downmix(&floats, usize::from(info.channels));
+    match crate::wav::SilenceGate::default().check(&mono, info.sample_rate) {
+        Ok(_) => Ok(()),
+        Err(crate::wav::Rejection::TooShort) => Err(GeminiError::NoSpeech("the audio is too short".into())),
+        Err(crate::wav::Rejection::Silent) => Err(GeminiError::NoSpeech("the audio is silent".into())),
+    }
+}
+
 /// Transcribes a file on disk.
 pub fn transcribe_path(
     client: &Client,
@@ -159,6 +183,9 @@ pub fn transcribe_path(
     };
     let audio = extracted.as_ref().map_or(path, |t| t.0.as_path());
     let mime = mime_for_path(audio)?;
+    if mime == "audio/wav" {
+        reject_silent_wav(audio)?;
+    }
     let transcript = client.transcribe_file(audio, mime, options, cancel, progress)?;
     let latency = started.elapsed().as_millis() as u64;
     let duration = if mime == "audio/wav" { wav_header_duration_ms(path) } else { None };
@@ -247,6 +274,23 @@ mod tests {
         let o = outcome(vec![Segment { speaker: Some("Speaker 1".into()), text: "hello world".into(), words }]);
         assert_eq!(to_srt(&o), "1\n00:00:00,120 --> 00:00:01,250\nSpeaker 1: hello world\n");
         assert!(to_text(&o).starts_with("[00:00.120] Speaker 1: hello world"));
+    }
+
+    #[test]
+    fn silent_wav_is_refused_before_upload() {
+        let dir = std::env::temp_dir().join(format!("gemvoice-silence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let silent = dir.join("silent.wav");
+        std::fs::write(&silent, crate::wav::encode_wav(&vec![0i16; 32_000], 16_000, 1)).unwrap();
+        assert!(matches!(reject_silent_wav(&silent), Err(GeminiError::NoSpeech(_))));
+        let tone: Vec<i16> = (0..32_000).map(|i| ((i as f32 * 0.1).sin() * 8000.0) as i16).collect();
+        let voiced = dir.join("tone.wav");
+        std::fs::write(&voiced, crate::wav::encode_wav(&tone, 16_000, 1)).unwrap();
+        assert!(reject_silent_wav(&voiced).is_ok());
+        let foreign = dir.join("float.wav");
+        std::fs::write(&foreign, b"RIFF\0\0\0\0WAVEjunk").unwrap();
+        assert!(reject_silent_wav(&foreign).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

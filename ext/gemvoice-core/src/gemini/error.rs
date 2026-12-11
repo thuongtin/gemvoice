@@ -35,6 +35,8 @@ pub enum GeminiError {
     Cancelled,
     #[error("Could not read the audio: {0}")]
     Io(String),
+    #[error("Nothing to transcribe: {0}")]
+    NoSpeech(String),
 }
 
 impl GeminiError {
@@ -66,6 +68,7 @@ impl GeminiError {
             GeminiError::Decode(_) => "decode",
             GeminiError::Cancelled => "cancelled",
             GeminiError::Io(_) => "io",
+            GeminiError::NoSpeech(_) => "no_speech",
         }
     }
 }
