@@ -20,7 +20,7 @@ use nsh_core::prelude::*;
 
 pub use types::{Entry, FileJob, FileOutput, ImportReport, KeyInfo, Mic, Perms, Prefs, ScreenPoint, Status, Term};
 
-/// Continuous levels, the recording clock and tap health only.
+/// Continuous levels and the recording clock, only while one is moving.
 const PUMP_PERIOD: Duration = Duration::from_millis(50);
 
 /// How long quitting waits for the engine to restore volume.
@@ -43,9 +43,12 @@ fn read_launched_at_login() -> bool {
 }
 
 thread_local! {
-    /// The pump's task: dropping it would cancel it, so it is kept here
-    /// for the life of the app.
-    static PUMP: RefCell<Option<[Spawned<()>; 2]>> = const { RefCell::new(None) };
+    /// The change listener's task: dropping it would cancel it, so it is
+    /// kept here for the life of the app.
+    static PUMP: RefCell<Option<Spawned<()>>> = const { RefCell::new(None) };
+    /// The meter timer; it exists only while recording or monitoring, so an
+    /// idle app has no timer at all.
+    static METER: RefCell<Option<Spawned<()>>> = const { RefCell::new(None) };
 }
 
 /// The engine shared by every window, started on first use with the data
@@ -69,9 +72,10 @@ async fn off_main<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> 
     blocking(f).await.map_err(|e| format!("Background task failed: {e}"))
 }
 
-/// Keeps the `Status` global in step with the engine: on every change, when
-/// the key listener comes up or goes down, and continuously while the meter
-/// or the recording clock moves.
+/// Keeps the `Status` global in step with the engine: on every change
+/// (the key listener coming up or going down included) and, through a timer
+/// that runs only meanwhile, continuously while the meter or the recording
+/// clock moves.
 fn start_pump(state: Signal<Status>) {
     if PUMP.with(|p| p.borrow().is_some()) {
         return;
@@ -84,16 +88,36 @@ fn start_pump(state: Signal<Status>) {
         hud::notify();
         let _ = wake.try_send(());
     });
-    let tasks = Owner::detached().run(|| {
-        let edges = spawn(async move {
+    let edges = Owner::detached().run(|| {
+        spawn(async move {
             while changes.recv().await.is_ok() {
                 refresh(state, false);
+                sync_meter(state);
             }
-        });
-        let meter = set_interval(PUMP_PERIOD, move || refresh(state, true));
-        [edges, meter]
+        })
     });
-    PUMP.with(|p| *p.borrow_mut() = Some(tasks));
+    PUMP.with(|p| *p.borrow_mut() = Some(edges));
+}
+
+/// Whether the status moves on its own, so the meter timer must run.
+fn meter_needed(phase: &str, monitoring: bool) -> bool {
+    phase == "recording" || monitoring
+}
+
+/// Starts or stops the meter timer to match the status. Called from the
+/// change listener, never from inside the tick itself.
+fn sync_meter(state: Signal<Status>) {
+    let needed = state.with(|s| meter_needed(&s.phase, s.monitoring));
+    METER.with(|m| {
+        let mut meter = m.borrow_mut();
+        match (needed, meter.is_some()) {
+            (true, false) => {
+                *meter = Some(Owner::detached().run(|| set_interval(PUMP_PERIOD, move || refresh(state, true))));
+            }
+            (false, true) => *meter = None,
+            _ => {}
+        }
+    });
 }
 
 fn refresh(state: Signal<Status>, tick: bool) {
@@ -101,7 +125,7 @@ fn refresh(state: Signal<Status>, tick: bool) {
     let changed = state.with(|s| {
         s.version != engine.version() as f64
             || s.key_tap_active != engine.key_tap_active()
-            || (tick && (s.phase == "recording" || s.monitoring))
+            || (tick && meter_needed(&s.phase, s.monitoring))
     });
     if changed {
         state.set(Status::from(&engine.snapshot()));
@@ -120,6 +144,7 @@ impl GemVoice {
         let state = global::<Status>();
         start_pump(state);
         state.set(Status::from(&engine().snapshot()));
+        sync_meter(state);
         state
     }
 
@@ -388,4 +413,18 @@ fn write_text(path: PathBuf, text: &str) -> Result<(), String> {
 fn native(registry: &mut Registry) {
     LAUNCHED_AT_LOGIN.get_or_init(read_launched_at_login);
     registry.module::<GemVoice>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::meter_needed;
+
+    #[test]
+    fn the_meter_runs_only_while_something_moves() {
+        assert!(meter_needed("recording", false));
+        assert!(meter_needed("idle", true));
+        for phase in ["idle", "transcribing", "pasting", "cancelling", "error"] {
+            assert!(!meter_needed(phase, false), "{phase}");
+        }
+    }
 }
