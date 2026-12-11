@@ -11,6 +11,7 @@
   - `platform/`: cpal (CoreAudio) mic capture on a dedicated thread with a non-blocking callback, listen-only `CGEventTap`, AX check + `NSPasteboard` + Cmd+V paste with clipboard restore, permission probes, AppleScript output ducking, `SMAppService` login item.
   - `engine/`: the dictation engine. `runner.rs` drives `state_machine.rs` (fail-closed: events that do not apply are refused, faults land in `error` and never back in recording, stale session results are dropped), `files.rs` runs file jobs on a worker thread.
   - Pure modules with property tests: `wav` (downmix, resample, dBFS, silence gate, WAV codec), `vocab` (sanitize, 1000 cap, merge), `state_machine`, `gemini/response`, `gemini/error`, `hotkey`.
+  - `debug_log` writes diagnostics as JSONL to `<data dir>/logs/gemvoice-YYYY-MM-DD.jsonl` (UTC), rolls a day over to `.old.jsonl` past 5 MB, deletes files older than 7 days, records panics and runs every line through `redact_secrets`. `engine/diag.rs` logs startup facts. Events: `app.start`, `hotkey.*`, `dictation.*` (start, stop with levels and gate verdict, request, result, fault, cancel, stale results), `audio.*`, `keytap.*`, `paste.deliver` (outcome, Accessibility, frontmost bundle id, clipboard restore), `gemini.http`/`gemini.retry`/`gemini.parsed`, `file.*`, `settings.changed`. Logged: sizes, word and character counts, timings, dBFS, tokens, error codes. Never logged: keys, transcript text, vocabulary terms, clipboard contents, keys other than the hotkey. Settings switch: `debug_logging` (default on).
   - `storage` writes JSON atomically under `~/Library/Application Support/com.thuongtin.gemvoice` or `GEMVOICE_DATA_DIR`. `keychain` reads the key from the Keychain, then `GEMINI_API_KEY`. `hex_import` only reads `~/Library/Application Support/hex/settings.json`.
 - `ext/gemvoice-native`: the `GemVoice` nshm module (`lib.rs`) and its boundary types (`types.rs`). It owns one engine per process and pumps a status signal to TSX every 50 ms.
 - TSX: `App.tsx` (main window, tray menu, sidebar), `src/state.ts` (signals over the native status), `src/format.ts` (pure helpers), one file per screen (`Home`, `History`, `Vocabulary`, `TranscribeFile`, `Settings`), `src/widgets.tsx`, `src/ui.tsx`, `src/Hud.tsx`.
@@ -19,7 +20,7 @@
 1. **Codebase shape:** files under 1,000 lines, explicit boundary types, no dead code, no `U+2014` em dash anywhere.
 2. **Static analysis:** `nsh check` and `cargo clippy --all-targets -- -D warnings` for both crates, zero warnings, no suppression (`@ts-ignore`, `eslint-disable`, `#[allow(...)]`, `#[ignore]`). Rust is formatted with `ext/rustfmt.toml`.
 3. **Testing:** `nsh test` (TSX headless tests plus the native crate) and `cargo test` in `ext/gemvoice-core` (unit + `proptest`). TSX tests stub `gemvoice-native` through `open(..., { modules })`.
-4. **Security:** never hardcode `GEMINI_API_KEY`, never log or print keys, transcripts in logs, or other PII. The key travels only in the `x-goog-api-key` header.
+4. **Security:** never hardcode `GEMINI_API_KEY`, never log or print keys, transcripts in logs, or other PII. New diagnostics go through `debug_log::event` with counts and codes only. The key travels only in the `x-goog-api-key` header.
 5. **Verification:** `scripts/verify.sh` runs check, clippy, tests, release build and package. Live API checks use the env key through the CLI. Headed UI smoke tests run only inside the `agent-desktop` sandbox VM `work` (`agent-desktop sandbox exec work -- ...`), never on the host desktop.
 6. **Git:** work only inside the assigned Orca worktree branch; small commits; never commit `.env` files or secrets.
 
@@ -45,6 +46,11 @@
 ## UI smoke test (VM `work`)
 - Stage the packaged app in the VM share folder, install it to `~/Applications` in the guest with a `.command` script opened by Terminal, register it with `lsregister`, and start it with `open --env GEMVOICE_DATA_DIR=/tmp/gemvoice-smoke`. The guest cannot write to the share folder, so read results from the Terminal window. Remove the app, data and share folder afterwards.
 - Screenshots from the last run: `docs/screenshots/home.png`, `docs/screenshots/settings.png`.
+
+## Release (host)
+- `scripts/release-macos.sh [--install]` packages with `nsh package --sign "Developer ID Application: Thuong Tin Ho (R2SL983X2A)"` (hardened runtime, timestamp, `audio-input` entitlement), notarizes with the `crossdesk-notary` keychain profile, staples, checks `spctl`, and with `--install` replaces `/Applications/GemVoice.app`. Override with `GEMVOICE_SIGN_IDENTITY` / `GEMVOICE_NOTARY_PROFILE`.
+- A Developer ID signature keeps the TCC grants (Microphone, Accessibility, Input Monitoring) across updates, unlike ad hoc builds.
+- Hex also defaults to F18: quit Hex (or change one hotkey) before dictating with GemVoice.
 
 ## Commands
 ```sh

@@ -62,11 +62,18 @@ nsh run                         # development run
 nsh build --release             # .nsh/out
 nsh package --target macos      # .nsh/out/GemVoice.app (ad hoc signed)
 scripts/verify.sh               # check, clippy, tests, build, package
+scripts/release-macos.sh --install  # Developer ID sign, notarize, staple, install
 ```
 
 Data lives in `~/Library/Application Support/com.thuongtin.gemvoice`
 (`settings.json`, `history.json`, `vocabulary.json`). Set `GEMVOICE_DATA_DIR`
 to use another directory, for example in smoke tests.
+
+Diagnostics go to `logs/gemvoice-YYYY-MM-DD.jsonl` in the same directory
+(Settings > Diagnostics shows the folder and turns them off). They hold
+timings, audio levels, error codes, token counts and paste results; never the
+API key, transcript text, vocabulary or clipboard. Files rotate at 5 MB and
+are deleted after 7 days.
 
 ## CLI
 
