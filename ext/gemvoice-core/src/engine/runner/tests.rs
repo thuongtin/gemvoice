@@ -208,3 +208,11 @@ fn the_error_hold_wakes_exactly_when_it_ends() {
     assert_eq!(wait_for(Phase::Error, None, Some(ERROR_HOLD * 2)), Some(Duration::ZERO));
     assert_eq!(wait_for(Phase::Error, None, None), None);
 }
+
+#[test]
+fn a_panicking_transcription_becomes_an_error() {
+    let result = guard_transcription(|| panic!("boom"));
+    assert!(matches!(result, Err(GeminiError::Decode(_))));
+    let result = guard_transcription(|| Err(GeminiError::Timeout));
+    assert!(matches!(result, Err(GeminiError::Timeout)));
+}

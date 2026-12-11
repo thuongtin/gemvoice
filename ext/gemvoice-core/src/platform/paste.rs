@@ -106,19 +106,20 @@ fn post_command_v() -> bool {
 }
 
 /// Pastes `text` into the frontmost app, or only copies it when `paste` is
-/// false or Accessibility is not granted. With `restore_clipboard`, the
-/// previous clipboard comes back after a short delay unless something else
-/// replaced ours first or no text field has focus. Blocks for that delay;
-/// call off the main thread.
-pub fn deliver(text: &str, paste: bool, restore_clipboard: bool) -> PasteOutcome {
+/// false or Accessibility is not granted. `done` receives the outcome as
+/// soon as the keystroke is posted, so the caller never waits on the
+/// clipboard restore. With `restore_clipboard`, the previous clipboard then
+/// comes back after a short delay unless something else replaced ours first
+/// or no text field has focus. Blocks for that delay; call off the main thread.
+pub fn deliver(text: &str, paste: bool, restore_clipboard: bool, done: impl FnOnce(PasteOutcome)) {
     let trusted = accessibility_trusted();
     let can_paste = paste && trusted;
     let focus = can_paste.then(focus::focused);
     // Only a known text field may get the old clipboard back: after a Cmd+V
     // into nothing, the transcript must stay pasteable by hand.
-    let restore = restore_clipboard && focus == Some(Focus::Editable);
-    let mut restored = None;
-    let outcome = deliver_inner(text, can_paste, restore, &mut restored);
+    let may_restore = restore_clipboard && focus == Some(Focus::Editable);
+    let pasteboard = NSPasteboard::generalPasteboard();
+    let (outcome, pending) = deliver_inner(&pasteboard, text, can_paste, may_restore);
     debug_log::event(
         "paste.deliver",
         json!({
@@ -127,12 +128,20 @@ pub fn deliver(text: &str, paste: bool, restore_clipboard: bool) -> PasteOutcome
             "accessibility": trusted,
             "restore_clipboard": restore_clipboard,
             "focus": focus,
-            "restored": restored,
+            "restoring": pending.is_some(),
             "chars": text.chars().count(),
             "frontmost": frontmost_bundle_id(),
         }),
     );
-    outcome
+    done(outcome);
+    if let Some((saved, count)) = pending {
+        std::thread::sleep(RESTORE_DELAY);
+        let unchanged = pasteboard.changeCount() == count;
+        if unchanged {
+            restore(&pasteboard, &saved);
+        }
+        debug_log::event("paste.restore", json!({ "restored": unchanged }));
+    }
 }
 
 /// Bundle id of the app that receives the paste (for "pasted into X but
@@ -142,25 +151,20 @@ fn frontmost_bundle_id() -> Option<String> {
     app.bundleIdentifier().map(|id| id.to_string())
 }
 
-fn deliver_inner(text: &str, can_paste: bool, restore_clipboard: bool, restored: &mut Option<bool>) -> PasteOutcome {
-    let pasteboard = NSPasteboard::generalPasteboard();
-    let saved = (can_paste && restore_clipboard).then(|| snapshot(&pasteboard));
-    let Some(count) = write_text(&pasteboard, text) else {
-        return PasteOutcome::Failed;
+/// Writes and pastes the text; the second value is the clipboard to put back
+/// (with the change count of our write) once the target app has read it.
+fn deliver_inner(
+    pasteboard: &NSPasteboard,
+    text: &str,
+    can_paste: bool,
+    restore_clipboard: bool,
+) -> (PasteOutcome, Option<(Snapshot, isize)>) {
+    let saved = (can_paste && restore_clipboard).then(|| snapshot(pasteboard));
+    let Some(count) = write_text(pasteboard, text) else {
+        return (PasteOutcome::Failed, None);
     };
-    if !can_paste {
-        return PasteOutcome::Copied;
+    if !can_paste || !post_command_v() {
+        return (PasteOutcome::Copied, None);
     }
-    if !post_command_v() {
-        return PasteOutcome::Copied;
-    }
-    if let Some(saved) = saved {
-        std::thread::sleep(RESTORE_DELAY);
-        let unchanged = pasteboard.changeCount() == count;
-        if unchanged {
-            restore(&pasteboard, &saved);
-        }
-        *restored = Some(unchanged);
-    }
-    PasteOutcome::Pasted
+    (PasteOutcome::Pasted, saved.map(|saved| (saved, count)))
 }

@@ -418,14 +418,16 @@ impl Engine {
         let settings = self.settings();
         let shared = self.shared.clone();
         std::thread::spawn(move || {
-            let outcome = paste::deliver(&text, true, settings.restore_clipboard);
-            debug_log::event("paste.last", json!({ "outcome": outcome, "chars": text.chars().count() }));
-            let message = match outcome {
-                PasteOutcome::Pasted => "Pasted the last transcript",
-                PasteOutcome::Copied => "Copied the last transcript; allow Accessibility to paste",
-                PasteOutcome::Failed => "Could not use the clipboard",
-            };
-            shared.update_view(|v| v.message = Some(message.into()));
+            let chars = text.chars().count();
+            paste::deliver(&text, true, settings.restore_clipboard, |outcome| {
+                debug_log::event("paste.last", json!({ "outcome": outcome, "chars": chars }));
+                let message = match outcome {
+                    PasteOutcome::Pasted => "Pasted the last transcript",
+                    PasteOutcome::Copied => "Copied the last transcript; allow Accessibility to paste",
+                    PasteOutcome::Failed => "Could not use the clipboard",
+                };
+                shared.update_view(|v| v.message = Some(message.into()));
+            });
         });
         Ok(())
     }

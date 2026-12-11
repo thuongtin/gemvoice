@@ -31,6 +31,15 @@ const ERROR_HOLD: Duration = Duration::from_secs(5);
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Runs the transcription body; a panic becomes an error so the phase can
+/// never stay stuck in Transcribing waiting for a result that will not come.
+fn guard_transcription(work: impl FnOnce() -> Result<Outcome, GeminiError>) -> Result<Outcome, GeminiError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        debug_log::event("dictation.worker_panicked", serde_json::Value::Null);
+        Err(GeminiError::Decode("internal error".into()))
+    })
+}
+
 /// How often a live recording is checked for a dead microphone.
 const RECORDING_POLL: Duration = Duration::from_millis(100);
 
@@ -424,36 +433,38 @@ impl Runner {
         let corrections = self.shared.corrections();
         let shared = self.shared.clone();
         std::thread::spawn(move || {
-            let duration = duration_ms(recording.mono.len(), recording.sample_rate);
-            let wav = dictation_wav(&recording.mono, recording.sample_rate);
-            drop(recording);
-            let options = TranscribeOptions {
-                mode: Mode::Vocabulary,
-                vocabulary,
-                language_codes: settings.language_codes.clone(),
-                smart: settings.smart_formatting,
-            };
-            debug_log::event(
-                "dictation.request",
-                json!({
-                    "session": session,
-                    "wav_bytes": wav.len(),
-                    "audio_ms": duration,
-                    "vocabulary_terms": options.vocabulary.len(),
-                    "languages": options.language_codes,
-                    "smart": options.smart,
-                }),
-            );
-            let result = shared.client().and_then(|client| {
-                let started = Instant::now();
-                let transcript = client.transcribe_inline("audio/wav", &wav, &options, &cancel)?;
-                let latency = started.elapsed().as_millis() as u64;
-                let mut outcome = Outcome::new(transcript, Mode::Vocabulary, Some(duration), latency);
-                let replaced = outcome.correct(&corrections);
-                if replaced > 0 {
-                    debug_log::event("dictation.sounds_like", json!({ "session": session, "replaced": replaced }));
-                }
-                Ok(outcome)
+            let result = guard_transcription(move || {
+                let duration = duration_ms(recording.mono.len(), recording.sample_rate);
+                let wav = dictation_wav(&recording.mono, recording.sample_rate);
+                drop(recording);
+                let options = TranscribeOptions {
+                    mode: Mode::Vocabulary,
+                    vocabulary,
+                    language_codes: settings.language_codes.clone(),
+                    smart: settings.smart_formatting,
+                };
+                debug_log::event(
+                    "dictation.request",
+                    json!({
+                        "session": session,
+                        "wav_bytes": wav.len(),
+                        "audio_ms": duration,
+                        "vocabulary_terms": options.vocabulary.len(),
+                        "languages": options.language_codes,
+                        "smart": options.smart,
+                    }),
+                );
+                shared.client().and_then(|client| {
+                    let started = Instant::now();
+                    let transcript = client.transcribe_inline("audio/wav", &wav, &options, &cancel)?;
+                    let latency = started.elapsed().as_millis() as u64;
+                    let mut outcome = Outcome::new(transcript, Mode::Vocabulary, Some(duration), latency);
+                    let replaced = outcome.correct(&corrections);
+                    if replaced > 0 {
+                        debug_log::event("dictation.sounds_like", json!({ "session": session, "replaced": replaced }));
+                    }
+                    Ok(outcome)
+                })
             });
             log_result(session, &result);
             let _ = tx.send(Command::Transcribed { session, result: Box::new(result) });
@@ -489,9 +500,19 @@ impl Runner {
         let tx = self.tx.clone();
         let text = outcome.text;
         std::thread::spawn(move || {
-            let outcome =
-                paste::deliver(&text, settings.paste_method == PasteMethod::Paste, settings.restore_clipboard);
-            let _ = tx.send(Command::Pasted { session, outcome });
+            let sent = std::cell::Cell::new(false);
+            let done = |outcome| {
+                sent.set(true);
+                let _ = tx.send(Command::Pasted { session, outcome });
+            };
+            let paste_now = settings.paste_method == PasteMethod::Paste;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                paste::deliver(&text, paste_now, settings.restore_clipboard, done);
+            }));
+            if result.is_err() && !sent.get() {
+                debug_log::event("paste.panicked", json!({ "session": session }));
+                let _ = tx.send(Command::Pasted { session, outcome: PasteOutcome::Failed });
+            }
         });
     }
 
