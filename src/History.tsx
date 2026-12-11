@@ -65,6 +65,7 @@ function EntryRow(props: { entry: Entry }) {
         <Badge label={props.entry.kind === "file" ? "File" : "Dictation"} tone="violet" />
         <Badge label={props.entry.mode === "diarization" ? "Speakers" : "Vocabulary"} />
         {props.entry.languageCode ? <Badge label={props.entry.languageCode} /> : null}
+        {props.entry.truncated ? <Badge label="Truncated" tone="red" /> : null}
         <Text class="text-xs text-zinc-500 dark:text-zinc-400">{ago(props.entry.timestampMs, Date.now())}</Text>
         <Text class="text-xs text-zinc-500 dark:text-zinc-400">{duration(props.entry.durationMs)}</Text>
         <Text class="text-xs text-zinc-500 dark:text-zinc-400">{usd(props.entry.costUsd)}</Text>

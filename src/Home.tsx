@@ -79,6 +79,7 @@ function LatestCard() {
             <Badge label={duration(status().latest?.durationMs ?? 0)} />
             <Badge label={`${duration(status().latest?.latencyMs ?? 0)} to text`} />
             <Badge label={usd(status().latest?.costUsd ?? 0)} tone="green" />
+            {status().latest?.truncated ? <Badge label="Truncated" tone="red" /> : null}
           </View>
           <View class="flex-row gap-2">
             <Btn label="Copy" onPress={() => GemVoice.copy(status().latest?.transcript ?? "")} />

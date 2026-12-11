@@ -39,6 +39,8 @@ pub struct Entry {
     pub language_code: Option<String>,
     /// File name, for file transcriptions.
     pub source_name: Option<String>,
+    /// True when the model stopped before the end of the audio.
+    pub truncated: bool,
 }
 
 impl From<&HistoryEntry> for Entry {
@@ -61,6 +63,7 @@ impl From<&HistoryEntry> for Entry {
             transcript: e.transcript.clone(),
             language_code: e.language_code.clone(),
             source_name: e.source_name.clone(),
+            truncated: e.truncated,
         }
     }
 }

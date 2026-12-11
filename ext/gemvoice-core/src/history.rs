@@ -31,6 +31,9 @@ pub struct HistoryEntry {
     pub language_code: Option<String>,
     /// File name (not path) for file transcriptions.
     pub source_name: Option<String>,
+    /// Gemini stopped at its output limit: the end of the speech is missing.
+    /// Older history files lack it and read as `false`.
+    pub truncated: bool,
 }
 
 /// The persisted list.

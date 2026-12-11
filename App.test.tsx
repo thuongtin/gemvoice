@@ -14,6 +14,7 @@ const ENTRY = {
   transcript: "Deploy the Kubernetes cluster tomorrow",
   languageCode: "en",
   sourceName: null,
+  truncated: false,
 };
 
 const PREFS = {

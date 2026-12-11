@@ -104,6 +104,7 @@ impl Outcome {
             transcript: self.text.clone(),
             language_code: self.language_code.clone(),
             source_name,
+            truncated: self.truncated,
         }
     }
 }
