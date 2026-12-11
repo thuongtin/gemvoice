@@ -96,7 +96,15 @@ fn line(name: &str, fields: Value, now: SystemTime) -> String {
             map.insert("value".into(), other);
         }
     }
-    redact_secrets(&Value::Object(map).to_string())
+    redact_home(&redact_secrets(&Value::Object(map).to_string()), std::env::var_os("HOME").as_deref())
+}
+
+/// Replaces the home folder with `~`, so paths do not carry the account name.
+fn redact_home(text: &str, home: Option<&std::ffi::OsStr>) -> String {
+    match home.and_then(|h| h.to_str()).map(|h| h.trim_end_matches('/')) {
+        Some(home) if home.len() > 1 => text.replace(home, "~"),
+        _ => text.to_owned(),
+    }
 }
 
 impl Logger {
@@ -162,19 +170,16 @@ fn install_panic_hook() {
     ONCE.get_or_init(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // Only where it happened: the payload is free text that may carry
+            // private values, and the location is enough to find the bug.
             let location = info.location().map(|l| format!("{}:{}", l.file(), l.line()));
-            let message = info
-                .payload()
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_owned())
-                .or_else(|| info.payload().downcast_ref::<String>().cloned());
             let thread = std::thread::current().name().map(str::to_owned);
             // `try_lock` semantics: a panic while logging must not deadlock.
             if let Some(mutex) = LOGGER.get()
                 && let Ok(mut guard) = mutex.try_lock()
                 && let Some(logger) = guard.as_mut().filter(|l| l.enabled)
             {
-                let fields = serde_json::json!({ "location": location, "message": message, "thread": thread });
+                let fields = serde_json::json!({ "location": location, "thread": thread });
                 logger.write(&line("panic", fields, SystemTime::now()));
             }
             previous(info);
@@ -234,6 +239,15 @@ mod tests {
         assert!(value["message"].as_str().unwrap().contains("[redacted]"));
         let scalar: Value = serde_json::from_str(&line("n", Value::from(3), UNIX_EPOCH)).unwrap();
         assert_eq!(scalar["value"], 3);
+    }
+
+    #[test]
+    fn home_folder_becomes_tilde() {
+        let home = std::ffi::OsStr::new("/Users/someone/");
+        let text = redact_home(r#"{"exe":"/Users/someone/Applications/GemVoice.app"}"#, Some(home));
+        assert_eq!(text, r#"{"exe":"~/Applications/GemVoice.app"}"#);
+        assert_eq!(redact_home("/Users/x", Some(std::ffi::OsStr::new("/"))), "/Users/x");
+        assert_eq!(redact_home("/Users/x", None), "/Users/x");
     }
 
     #[test]

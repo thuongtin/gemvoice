@@ -153,7 +153,7 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
             Err(e) => {
                 debug_log::event(
                     "file.result",
-                    json!({ "ok": false, "error": e.code(), "message": e.to_string(), "cancelled": cancel.load(Ordering::SeqCst) }),
+                    json!({ "ok": false, "error": e.code(), "cancelled": cancel.load(Ordering::SeqCst) }),
                 );
                 let message = if cancel.load(Ordering::SeqCst) { "Cancelled".to_owned() } else { e.to_string() };
                 shared.update_view(|v| {

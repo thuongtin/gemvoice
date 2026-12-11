@@ -327,7 +327,8 @@ impl Client {
 }
 
 /// Sends one request with `send`, reads the body and logs the exchange
-/// (endpoint, status, sizes, time; never headers or bodies).
+/// (endpoint, status, sizes, time and the error code; never headers, bodies
+/// or the error's text, which comes from the response).
 fn exchange(
     endpoint: &str,
     attempt: u32,
@@ -348,7 +349,6 @@ fn exchange(
             "request_bytes": request_bytes,
             "response_bytes": body.as_ref().ok().map(String::len),
             "error": body.as_ref().err().map(GeminiError::code),
-            "message": body.as_ref().err().map(ToString::to_string),
         }),
     );
     body
