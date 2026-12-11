@@ -1,78 +1,74 @@
-// The floating recording pill: an overlay window at the bottom center of the primary display.
+// The floating HUD window: placed at the bottom of the display under the pointer, it shows
+// `HudPill` and keeps the rolling waveform the pill draws while recording.
 
-import { Text, View } from "nsh";
+import { computed, effect, signal, untracked, View } from "nsh";
 import { displays, Window } from "nsh/desktop";
-import { clock, meterPercent } from "./format";
+import { GemVoice } from "gemvoice-native";
+import { HudPill } from "./HudPill";
+import { flipPointer, hudOrigin, pushLevel, screenAt, silentWave } from "./hudLayout";
 import { status } from "./state";
 
-const WIDTH = 240;
-const HEIGHT = 52;
-const MARGIN = 72;
-
-/** Where the pill sits: centered, `MARGIN` above the bottom of the primary display's visible area. */
-export function hudPosition(): { x: number; y: number } {
-  const all = displays();
-  const screen = all.find((d) => d.primary) ?? all[0];
-  if (!screen) return { x: 0, y: 0 };
-  const area = screen.visibleBounds;
-  return {
-    x: Math.round(area.origin.x + (area.size.width - WIDTH) / 2),
-    y: Math.round(area.origin.y + area.size.height - HEIGHT - MARGIN),
-  };
-}
+/** The window is larger than the pill so its shadow has room. */
+const SIZE = { width: 360, height: 72 };
+/** Window gap above the visible area's bottom (Dock or screen edge); with the pill centered in the
+ * window, the pill itself floats 24 points up, as Hex's HUD does. */
+const GAP = 12;
 
 /** Whether the pill should be on screen. */
 export function hudVisible(): boolean {
   const s = status();
-  return s.showHud && (s.phase === "recording" || s.phase === "transcribing" || s.phase === "pasting");
+  if (!s.showHud) return false;
+  if (s.phase === "error") return Boolean(s.error);
+  return s.phase === "recording" || s.phase === "transcribing" || s.phase === "pasting";
 }
 
+/** Only changes when the pill appears or goes, not on every meter tick. */
+const shown = computed(() => hudVisible());
+
+/** The pointer in top-left screen coordinates, or `null` when the platform does not tell. */
+function pointer(): { x: number; y: number } | null {
+  try {
+    return flipPointer(GemVoice.pointerLocation(), displays());
+  } catch {
+    return null;
+  }
+}
+
+/** Where the window opens: placed again each time the pill appears, on the display under the pointer. */
+const placement = computed(() => {
+  shown();
+  const screens = displays();
+  return untracked(() => hudOrigin(screenAt(screens, pointer()), SIZE, GAP));
+});
+
 export function Hud() {
+  const wave = signal<number[]>(silentWave());
+  let recording = false;
+  effect(() => {
+    const s = status();
+    const now = s.phase === "recording";
+    if (now && !recording) wave.set(silentWave());
+    recording = now;
+    if (now) wave.set(pushLevel(untracked(wave), s.level));
+  });
+
   return (
     <Window
       id="hud"
       kind="overlay"
-      open={hudVisible()}
+      open={shown()}
       level="floating"
+      workspaces="all"
       transparent
-      defaultSize={{ width: WIDTH, height: HEIGHT }}
-      defaultPosition={hudPosition()}
+      shadow={false}
+      focusable={false}
+      activate={false}
+      defaultSize={SIZE}
+      defaultPosition={placement()}
     >
       <View class="flex-1 items-center justify-center">
-        <View class="h-11 flex-row items-center gap-3 rounded-full bg-zinc-900/90 px-4 shadow-lg">
-          <View
-            class={
-              status().phase === "recording"
-                ? "h-2.5 w-2.5 rounded-full bg-red-500 animate-pulse"
-                : "h-2.5 w-2.5 rounded-full bg-violet-400 animate-pulse"
-            }
-          />
-          {status().phase === "recording" ? (
-            <>
-              <Bars level={status().level} />
-              <Text class="font-mono text-sm text-white">{clock(status().elapsedMs)}</Text>
-            </>
-          ) : (
-            <Text class="text-sm text-white">{status().phase === "pasting" ? "Pasting..." : "Transcribing..."}</Text>
-          )}
-        </View>
+        <HudPill phase={status().phase} wave={wave()} elapsedMs={status().elapsedMs} error={status().error ?? null} />
       </View>
     </Window>
-  );
-}
-
-const BAR_WEIGHTS = [0.45, 0.75, 1, 0.8, 0.55, 0.9, 0.65];
-
-/** A small bar graph that follows the input level. */
-function Bars(props: { level: number }) {
-  return (
-    <View class="h-6 flex-row items-center gap-0.5">
-      {BAR_WEIGHTS.map((weight) => (
-        <View
-          class="w-1 rounded-full bg-white"
-          style={{ height: Math.max(3, Math.round((meterPercent(props.level) / 100) * 22 * weight)) }}
-        />
-      ))}
-    </View>
   );
 }
