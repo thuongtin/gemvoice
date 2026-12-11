@@ -18,8 +18,8 @@ use crate::gemini::{Client, ClientConfig, GeminiError, Mode, TranscribeOptions};
 use crate::history::EntryKind;
 use crate::hotkey::{Capture, CaptureStep, KEY_ESCAPE, KeyInput, Matcher};
 use crate::keychain;
-use crate::platform::audio::{MAX_RECORDING_SECS, Recorder, Recording};
-use crate::platform::ducking::Duck;
+use crate::platform::audio::{MAX_RECORDING_SECS, Open, Opened, Recorder, Recording};
+use crate::platform::ducking::Ducker;
 use crate::platform::paste::{self, PasteOutcome};
 use crate::settings::PasteMethod;
 use crate::state_machine::{Event, Machine, Phase};
@@ -30,13 +30,17 @@ use crate::wav::{Rejection, SilenceGate, dictation_wav, duration_ms, peak_dbfs, 
 /// How long an error stays on screen before returning to idle.
 const ERROR_HOLD: Duration = Duration::from_secs(5);
 
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(super) struct Runner {
     shared: Arc<Shared>,
     tx: Sender<Command>,
     machine: Machine,
     matcher: Matcher,
     recorder: Recorder,
-    duck: Option<Duck>,
+    duck: Ducker,
+    monitor_cancel: Arc<AtomicBool>,
+    opening: Option<Instant>,
     cancel: Arc<AtomicBool>,
     started: Option<Instant>,
     error_at: Option<Instant>,
@@ -57,7 +61,9 @@ impl Runner {
             machine: Machine::default(),
             matcher: Matcher::new(hotkey),
             recorder,
-            duck: None,
+            duck: Ducker::default(),
+            monitor_cancel: Arc::new(AtomicBool::new(false)),
+            opening: None,
             cancel: Arc::new(AtomicBool::new(false)),
             started: None,
             error_at: None,
@@ -80,18 +86,31 @@ impl Runner {
                 Err(RecvTimeoutError::Timeout) => self.tick(),
             }
         }
-        self.duck = None;
-        let _ = self.recorder.stop();
+        self.cancel.store(true, Ordering::Release);
+        self.monitor_cancel.store(true, Ordering::Release);
+        self.duck.end();
+        self.recorder.discard();
     }
 
     fn handle(&mut self, command: Command) {
         match command {
-            Command::Key(input) => self.key(input),
-            Command::Start => self.start(),
+            Command::Key(input, at) => self.key(input, at),
+            Command::Opened { session, result } => self.opened(session, result),
+            Command::MissingKey(session) => {
+                if self.is_opening(session) {
+                    self.fault("no_key", "Add your Gemini API key in Settings first".into());
+                }
+            }
+            Command::MonitorFailed(token, error) => {
+                if !token.load(Ordering::Acquire) {
+                    self.shared.update_view(|v| v.message = Some(error));
+                }
+            }
+            Command::Start => self.start(Instant::now()),
             Command::Stop => self.stop(),
             Command::Toggle => match self.machine.phase() {
                 Phase::Recording => self.stop(),
-                Phase::Idle | Phase::Error => self.start(),
+                Phase::Idle | Phase::Error => self.start(Instant::now()),
                 _ => {}
             },
             Command::Cancel => self.cancel(),
@@ -129,7 +148,11 @@ impl Runner {
     fn tick(&mut self) {
         let phase = self.machine.phase();
         if phase == Phase::Recording {
-            if self.recorder.levels().failed() {
+            if let Some(at) = self.opening {
+                if at.elapsed() >= OPEN_TIMEOUT {
+                    self.fault("start_timeout", "The microphone did not respond".into());
+                }
+            } else if self.recorder.levels().failed() {
                 debug_log::event("audio.failed_while_recording", json!({ "session": self.machine.session() }));
                 self.fault("mic_lost", "The microphone stopped working (disconnected?)".into());
             } else if self.started.is_some_and(|t| t.elapsed() >= Duration::from_secs(MAX_RECORDING_SECS)) {
@@ -140,12 +163,11 @@ impl Runner {
         if phase == Phase::Error && self.error_at.is_some_and(|t| t.elapsed() >= ERROR_HOLD) {
             let _ = self.machine.apply(Event::Reset);
             self.error_at = None;
-            self.shared.update_view(|v| v.error = None);
-            self.back_to_idle();
+            self.back_to_idle(None);
         }
     }
 
-    fn key(&mut self, input: KeyInput) {
+    fn key(&mut self, input: KeyInput, at: Instant) {
         if let Some(capture) = self.capture.as_mut() {
             match capture.feed(input) {
                 CaptureStep::Pending => return,
@@ -174,29 +196,34 @@ impl Runner {
         let mode = self.shared.settings().hotkey_mode;
         let modifier_only = self.matcher.hotkey().key_code.is_none();
         let action = action_for(mode, phase, event, modifier_only);
+        match action {
+            Some(Action::Start) => self.start(at),
+            Some(Action::Stop) => self.stop(),
+            Some(Action::Cancel) => self.cancel(),
+            None => {}
+        }
         debug_log::event(
             "hotkey.event",
             json!({
-                "event": format!("{event:?}"),
+                "edge": format!("{event:?}"),
                 "phase": phase.as_str(),
                 "mode": format!("{mode:?}"),
                 "action": action.map(|a| format!("{a:?}")),
                 "hotkey": self.matcher.hotkey().label(),
             }),
         );
-        match action {
-            Some(Action::Start) => self.start(),
-            Some(Action::Stop) => self.stop(),
-            Some(Action::Cancel) => self.cancel(),
-            None => {}
-        }
     }
 
     fn publish(&self) {
+        self.publish_with(|_| {});
+    }
+
+    fn publish_with(&self, edit: impl FnOnce(&mut super::View)) {
         let (phase, session) = (self.machine.phase(), self.machine.session());
         let started = self.started;
         let (capturing, monitoring) = (self.capture.is_some(), self.monitor);
         self.shared.update_view(|v| {
+            edit(v);
             v.phase = phase;
             v.session = session;
             v.recording_started = if phase == Phase::Recording { started } else { None };
@@ -206,62 +233,101 @@ impl Runner {
     }
 
     fn apply_monitor(&mut self) {
+        self.monitor_cancel.store(true, Ordering::Release);
         if self.monitor {
-            if let Err(e) = self.recorder.monitor(self.shared.settings().microphone) {
-                self.shared.update_view(|v| v.message = Some(e));
-            }
+            let tx = self.tx.clone();
+            let token = Arc::new(AtomicBool::new(false));
+            self.monitor_cancel = token.clone();
+            self.recorder.open(Open {
+                device: self.shared.settings().microphone,
+                collect: false,
+                requested: Instant::now(),
+                cancelled: token.clone(),
+                preflight: Box::new(|| true),
+                reply: Box::new(move |result| {
+                    if let Err(error) = result {
+                        let _ = tx.send(Command::MonitorFailed(token, error));
+                    }
+                }),
+            });
         } else {
-            let _ = self.recorder.stop();
+            self.recorder.discard();
         }
     }
 
-    fn back_to_idle(&mut self) {
+    fn back_to_idle(&mut self, message: Option<&str>) {
         self.started = None;
+        self.opening = None;
+        self.publish_with(|v| {
+            v.error = None;
+            v.message = message.map(str::to_owned);
+        });
         if self.monitor {
             self.apply_monitor();
         }
-        self.publish();
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, at: Instant) {
         if self.machine.apply(Event::Start).is_err() {
             return;
         }
         self.error_at = None;
-        self.shared.update_view(|v| {
+        self.started = None;
+        self.opening = Some(at);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.monitor_cancel.store(true, Ordering::Release);
+        // Acknowledge the press atomically. No Keychain, CoreAudio, disk
+        // logging or volume work on the path to this notification.
+        self.publish_with(|v| {
             v.error = None;
             v.message = None;
+            v.device = None;
         });
+        let published = at.elapsed();
         let session = self.machine.session();
-        if keychain::resolve().is_none() {
-            debug_log::event("dictation.no_key", json!({ "session": session }));
-            self.fault("no_key", "Add your Gemini API key in Settings first".into());
+        let tx = self.tx.clone();
+        let preflight_tx = tx.clone();
+        self.recorder.open(Open {
+            device: self.shared.settings().microphone,
+            collect: true,
+            requested: at,
+            cancelled: self.cancel.clone(),
+            preflight: Box::new(move || {
+                if keychain::resolve().is_none() {
+                    let _ = preflight_tx.send(Command::MissingKey(session));
+                    return false;
+                }
+                true
+            }),
+            reply: Box::new(move |result| {
+                let _ = tx.send(Command::Opened { session, result });
+            }),
+        });
+        debug_log::event("dictation.opening", json!({"session":session, "publish_us":published.as_micros()}));
+    }
+
+    fn is_opening(&self, session: u64) -> bool {
+        self.machine.phase() == Phase::Recording && self.machine.session() == session && self.opening.is_some()
+    }
+
+    fn opened(&mut self, session: u64, result: Result<Opened, String>) {
+        // Never close from a stale callback: discard was already queued
+        // before the next session, which may now own a different stream.
+        if !self.is_opening(session) {
             return;
         }
-        let settings = self.shared.settings();
-        self.cancel = Arc::new(AtomicBool::new(false));
-        match self.recorder.start(settings.microphone.clone()) {
-            Ok(device) => {
-                debug_log::event(
-                    "dictation.start",
-                    json!({
-                        "session": session,
-                        "device": device,
-                        "microphone_setting": settings.microphone,
-                        "ducking": settings.ducking,
-                    }),
-                );
-                self.started = Some(Instant::now());
+        self.opening = None;
+        match result {
+            Ok(Opened { device, playing }) => {
+                self.started = Some(playing);
+                self.publish_with(|v| v.device = Some(device));
+                let settings = self.shared.settings();
                 if settings.ducking {
-                    self.duck = Some(Duck::begin(settings.duck_percent));
+                    self.duck.begin(settings.duck_percent);
                 }
-                self.shared.update_view(|v| v.device = Some(device));
-                self.publish();
+                debug_log::event("dictation.start", json!({"session":session,"ducking":settings.ducking}));
             }
-            Err(e) => {
-                debug_log::event("dictation.start_failed", json!({ "session": session, "error": e }));
-                self.fault("start_failed", e);
-            }
+            Err(e) => self.fault("start_failed", e),
         }
     }
 
@@ -269,8 +335,12 @@ impl Runner {
         if self.machine.phase() != Phase::Recording {
             return;
         }
+        if self.opening.is_some() {
+            self.cancel();
+            return;
+        }
+        self.duck.end();
         let recording = self.recorder.stop();
-        self.duck = None;
         let held_ms = self.started.map(|t| t.elapsed().as_millis() as u64);
         let Some(recording) = recording else {
             debug_log::event("dictation.no_audio", json!({ "session": self.machine.session(), "held_ms": held_ms }));
@@ -304,8 +374,7 @@ impl Runner {
                 Rejection::TooShort => "Too short, nothing was sent",
                 Rejection::Silent => "No speech detected, nothing was sent",
             };
-            self.shared.update_view(|v| v.message = Some(text.into()));
-            self.back_to_idle();
+            self.back_to_idle(Some(text));
             return;
         }
         if self.machine.apply(Event::Stop).is_err() {
@@ -413,8 +482,7 @@ impl Runner {
             PasteOutcome::Copied => "Copied to the clipboard",
             PasteOutcome::Failed => "Could not use the clipboard",
         };
-        self.shared.update_view(|v| v.message = Some(message.into()));
-        self.back_to_idle();
+        self.back_to_idle(Some(message));
     }
 
     fn cancel(&mut self) {
@@ -424,22 +492,20 @@ impl Runner {
         );
         match self.machine.phase() {
             Phase::Recording | Phase::Transcribing => {
+                self.cancel.store(true, Ordering::SeqCst);
                 if self.machine.phase() == Phase::Recording {
-                    let _ = self.recorder.stop();
-                    self.duck = None;
+                    self.recorder.discard();
+                    self.duck.end();
                 }
                 if self.machine.apply(Event::Cancel).is_ok() {
-                    self.cancel.store(true, Ordering::SeqCst);
                     let _ = self.machine.apply(Event::Cancelled);
-                    self.shared.update_view(|v| v.message = Some("Cancelled".into()));
-                    self.back_to_idle();
+                    self.back_to_idle(Some("Cancelled"));
                 }
             }
             Phase::Error => {
                 let _ = self.machine.apply(Event::Reset);
                 self.error_at = None;
-                self.shared.update_view(|v| v.error = None);
-                self.back_to_idle();
+                self.back_to_idle(None);
             }
             _ => {}
         }
@@ -453,17 +519,17 @@ impl Runner {
             "dictation.fault",
             json!({ "session": self.machine.session(), "phase": self.machine.phase().as_str(), "code": code }),
         );
+        self.cancel.store(true, Ordering::Release);
         if self.machine.phase() == Phase::Recording {
-            let _ = self.recorder.stop();
+            self.recorder.discard();
         }
-        self.duck = None;
-        self.cancel.store(true, Ordering::SeqCst);
+        self.duck.end();
+        self.opening = None;
         if self.machine.apply(Event::Fault).is_ok() {
             self.error_at = Some(Instant::now());
         }
         self.started = None;
-        self.shared.update_view(|v| v.error = Some(message));
-        self.publish();
+        self.publish_with(|v| v.error = Some(message));
     }
 }
 
@@ -486,3 +552,6 @@ fn log_result(session: u64, result: &Result<Outcome, GeminiError>) {
     };
     debug_log::event("dictation.result", fields);
 }
+
+#[cfg(test)]
+mod tests;

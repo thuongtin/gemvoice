@@ -1,0 +1,187 @@
+//! Exercise the real matcher, runner and published view with a manually
+//! completed audio mailbox. No sleeping, device, Keychain or network.
+use std::sync::{Mutex, OnceLock, mpsc};
+
+use proptest::prelude::*;
+
+use super::*;
+use crate::engine::{Data, View, lock};
+use crate::hotkey::{KEY_F18, Modifiers};
+use crate::storage::Store;
+
+struct Fixture {
+    runner: Runner,
+    commands: Receiver<Command>,
+    audio: Box<dyn Fn() -> Option<Open>>,
+    wakes: Receiver<()>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let (recorder, audio) = Recorder::deferred();
+        let (tx, commands) = mpsc::channel();
+        let (wake, wakes) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            store: Store::new("unused"),
+            data: Mutex::new(Data {
+                settings: Default::default(),
+                history: Default::default(),
+                vocabulary: Default::default(),
+            }),
+            view: Mutex::new(View::default()),
+            version: 1.into(),
+            levels: recorder.levels().clone(),
+            file_cancel: Mutex::new(Arc::new(false.into())),
+            wake: OnceLock::new(),
+        });
+        assert!(shared.wake.set(Box::new(move || wake.send(()).unwrap())).is_ok());
+        Self { runner: Runner::new(shared, tx, recorder), commands, audio: Box::new(audio), wakes }
+    }
+
+    fn view(&self) -> View {
+        lock(&self.runner.shared.view).clone()
+    }
+
+    fn key(&mut self, input: KeyInput) {
+        self.runner.handle(Command::Key(input, Instant::now()));
+        self.runner.tick();
+    }
+
+    fn press(&mut self) -> Open {
+        self.key(down(KEY_F18));
+        assert!(self.wakes.try_recv().is_ok());
+        let view = self.view();
+        assert_eq!(view.phase, Phase::Recording);
+        assert!(view.recording_started.is_none() && view.device.is_none() && view.error.is_none());
+        let open = (self.audio)().unwrap();
+        assert!(open.collect);
+        open
+    }
+
+    fn deliver(&mut self, open: Open, succeeds: bool) {
+        (open.reply)(if succeeds {
+            Ok(Opened { device: "Fixture".into(), playing: Instant::now() })
+        } else {
+            Err("Open failed".into())
+        });
+        self.runner.handle(self.commands.try_recv().unwrap());
+    }
+}
+
+fn down(code: u16) -> KeyInput {
+    KeyInput::Down { code, modifiers: Modifiers::NONE, repeat: false }
+}
+
+const UP: KeyInput = KeyInput::Up { code: KEY_F18, modifiers: Modifiers::NONE };
+
+#[test]
+fn first_wake_precedes_preflight_and_audio_clock() {
+    let mut f = Fixture::new();
+    let request = f.press();
+    assert_eq!(f.runner.opening, Some(request.requested));
+    assert!(f.wakes.try_recv().is_err());
+    f.deliver(request, true);
+    assert_eq!(f.view().device.as_deref(), Some("Fixture"));
+    assert!(f.view().recording_started.is_some());
+    f.key(down(KEY_ESCAPE));
+    assert!((f.audio)().is_none());
+    assert_eq!(f.view().phase, Phase::Idle);
+}
+
+#[test]
+fn release_and_escape_during_startup_revoke_capture_without_stop_or_transcription() {
+    for edge in [UP, down(KEY_ESCAPE)] {
+        let mut f = Fixture::new();
+        let request = f.press();
+        f.key(edge);
+        assert!(request.cancelled.load(Ordering::Acquire));
+        assert!((f.audio)().is_none());
+        assert_eq!(f.view().phase, Phase::Idle);
+        f.deliver(request, true);
+        assert_eq!(f.view().phase, Phase::Idle);
+        assert!(f.view().device.is_none() && f.commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn open_failure_missing_key_and_timeout_show_error_then_dismiss() {
+    for cause in 0..3 {
+        let mut f = Fixture::new();
+        let request = f.press();
+        let cancel = request.cancelled.clone();
+        match cause {
+            0 => f.deliver(request, false),
+            1 => f.runner.handle(Command::MissingKey(f.view().session)),
+            _ => {
+                f.runner.opening = Some(Instant::now() - OPEN_TIMEOUT);
+                f.runner.tick();
+                f.deliver(request, true);
+            }
+        }
+        assert!(cancel.load(Ordering::Acquire));
+        assert!((f.audio)().is_none());
+        assert_eq!(f.view().phase, Phase::Error);
+        assert!(f.view().error.is_some());
+        f.runner.error_at = Some(Instant::now() - ERROR_HOLD);
+        f.runner.tick();
+        assert_eq!(f.view().phase, Phase::Idle);
+        assert!(f.view().error.is_none());
+    }
+}
+
+#[test]
+fn monitor_resumes_after_discard_and_ignores_obsolete_failure() {
+    let mut f = Fixture::new();
+    f.runner.handle(Command::Monitor(true));
+    let meter = (f.audio)().unwrap();
+    let request = f.press();
+    assert!(meter.cancelled.load(Ordering::Acquire));
+    f.key(UP);
+    assert!((f.audio)().is_none());
+    let resumed = (f.audio)().unwrap();
+    assert!(!resumed.collect);
+    f.deliver(meter, false);
+    f.deliver(request, false);
+    assert_eq!(f.view().message.as_deref(), Some("Cancelled"));
+    assert!(f.view().monitoring && f.view().error.is_none());
+    f.runner.handle(Command::Monitor(false));
+    assert!(resumed.cancelled.load(Ordering::Acquire));
+    assert!((f.audio)().is_none());
+}
+
+proptest! {
+    #[test]
+    fn late_callbacks_never_close_or_fault_a_new_session(
+        edges in prop::collection::vec((any::<bool>(), any::<bool>()), 1..12),
+        reverse in any::<bool>(),
+        ready_first in any::<bool>(),
+    ) {
+        let mut f = Fixture::new();
+        let mut late = Vec::new();
+        for (escape, success) in edges {
+            let request = f.press();
+            if escape { f.key(down(KEY_ESCAPE)); }
+            f.key(UP);
+            prop_assert!((f.audio)().is_none());
+            late.push((request, success));
+        }
+        if reverse { late.reverse(); }
+        let mut current = Some(f.press());
+        let session = f.view().session;
+        if ready_first { f.deliver(current.take().unwrap(), true); }
+        for (request, success) in late {
+            f.deliver(request, success);
+            prop_assert_eq!(f.view().phase, Phase::Recording);
+            prop_assert_eq!(f.view().session, session);
+            prop_assert_eq!(f.view().recording_started.is_some(), ready_first);
+            prop_assert!(f.view().error.is_none());
+        }
+        if let Some(request) = current { f.deliver(request, true); }
+        prop_assert!(f.view().recording_started.is_some());
+        prop_assert!(!f.runner.cancel.load(Ordering::Acquire));
+        f.key(down(KEY_ESCAPE));
+        prop_assert!((f.audio)().is_none());
+        f.key(UP);
+        let _next = f.press();
+    }
+}
