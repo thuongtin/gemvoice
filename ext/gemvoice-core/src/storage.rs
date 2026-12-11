@@ -1,0 +1,157 @@
+//! Persistence as JSON files written atomically (temporary file, fsync,
+//! rename) in the app's data directory: `settings.json`, `history.json` and
+//! `vocabulary.json`. A corrupt file is moved aside and replaced by defaults
+//! instead of failing the app.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::history::History;
+use crate::settings::Settings;
+use crate::vocab::Vocabulary;
+
+/// Writes `bytes` to `path` so readers see the old or the new file, never a
+/// partial one.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("data");
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Ok(dir_handle) = File::open(dir) {
+        let _ = dir_handle.sync_all();
+    }
+    Ok(())
+}
+
+/// Reads JSON from `path`; a missing file is the default, a corrupt one is
+/// renamed to `<name>.corrupt` and also the default.
+pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    let Ok(bytes) = fs::read(path) else {
+        return T::default();
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = fs::rename(path, path.with_extension("json.corrupt"));
+            T::default()
+        }
+    }
+}
+
+/// Writes `value` as pretty JSON, atomically.
+pub fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    write_atomic(path, &bytes)
+}
+
+/// The app's files in one directory.
+#[derive(Debug, Clone)]
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    /// A store in `dir` (created on first write).
+    pub fn new(dir: impl Into<PathBuf>) -> Store {
+        Store { dir: dir.into() }
+    }
+
+    /// The default directory outside the app (CLI):
+    /// `~/Library/Application Support/com.thuongtin.gemvoice`.
+    pub fn default_dir() -> PathBuf {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        home.join("Library/Application Support/com.thuongtin.gemvoice")
+    }
+
+    /// The directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    pub fn load_settings(&self) -> Settings {
+        read_json::<Settings>(&self.path("settings.json")).normalized()
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> std::io::Result<()> {
+        write_json(&self.path("settings.json"), &settings.clone().normalized())
+    }
+
+    pub fn load_history(&self) -> History {
+        read_json(&self.path("history.json"))
+    }
+
+    pub fn save_history(&self, history: &History) -> std::io::Result<()> {
+        write_json(&self.path("history.json"), history)
+    }
+
+    pub fn load_vocabulary(&self) -> Vocabulary {
+        read_json(&self.path("vocabulary.json"))
+    }
+
+    pub fn save_vocabulary(&self, vocabulary: &Vocabulary) -> std::io::Result<()> {
+        write_json(&self.path("vocabulary.json"), vocabulary)
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vocab::VocabSource;
+
+    #[test]
+    fn roundtrip_and_corruption_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("nested"));
+        let mut vocab = store.load_vocabulary();
+        assert!(vocab.entries.is_empty());
+        vocab.add("GemVoice", VocabSource::Manual, 1).unwrap();
+        store.save_vocabulary(&vocab).unwrap();
+        assert_eq!(store.load_vocabulary(), vocab);
+
+        fs::write(store.dir().join("history.json"), b"{not json").unwrap();
+        assert!(store.load_history().entries.is_empty());
+        assert!(store.dir().join("history.json.corrupt").exists());
+
+        let leftovers: Vec<_> = fs::read_dir(store.dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let mut settings = store.load_settings();
+        settings.restore_clipboard = false;
+        store.save_settings(&settings).unwrap();
+        assert!(!store.load_settings().restore_clipboard);
+    }
+}

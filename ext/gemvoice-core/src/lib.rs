@@ -1,0 +1,13 @@
+//! GemVoice core: everything the app and the `gemvoice` CLI share, free of
+//! any UI framework so it is tested with plain `cargo test`.
+
+pub mod gemini;
+pub mod hex_import;
+pub mod history;
+pub mod hotkey;
+pub mod keychain;
+pub mod settings;
+pub mod state_machine;
+pub mod storage;
+pub mod vocab;
+pub mod wav;
