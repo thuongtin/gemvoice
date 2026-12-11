@@ -12,6 +12,7 @@ import { Settings } from "./src/Settings";
 import { TranscribeFile } from "./src/TranscribeFile";
 import { Vocabulary } from "./src/Vocabulary";
 import { attempt, connect, isBusy, notice, page, phaseTitle, status, type Page } from "./src/state";
+import { checkNow, checkQuietly } from "./src/updates";
 
 const PAGES: readonly { id: Page; title: string; glyph: string }[] = [
   { id: "home", title: "Home", glyph: "⌂" },
@@ -23,6 +24,7 @@ const PAGES: readonly { id: Page; title: string; glyph: string }[] = [
 
 function App() {
   connect();
+  checkQuietly();
   const shown = signal(true);
   const show = (target?: Page) => {
     if (target) page.set(target);
@@ -49,6 +51,7 @@ function App() {
         { label: "Open GemVoice", onSelect: () => show() },
         { label: "Transcribe File...", onSelect: () => show("file") },
         { label: "Settings...", onSelect: () => show("settings") },
+        { label: "Check for Updates...", onSelect: () => checkNow() },
         { type: "separator" },
         { role: "quit" },
       ],

@@ -1,9 +1,13 @@
 {
   "name": "GemVoice",
   "id": "com.thuongtin.gemvoice",
-  "version": "0.1.0",
-  "build": 1,
+  "version": "0.2.0",
+  "build": 2,
   "icon": "assets/AppIcon.png",
+  "updater": {
+    "github": "thuongtin/gemvoice",
+    "publicKey": "7Md5wfszH5SNCequMflm8ZJqWkGrxRs4nRndCAvpsYE="
+  },
   "dependencies": {
     "gemvoice-native": {
       "path": "ext/gemvoice-native"
@@ -11,6 +15,17 @@
   },
   "capabilities": {
     "application": true,
-    "windows": { "kinds": ["normal", "overlay"], "levels": ["normal", "floating"], "max": 2, "overlay": true }
+    "windows": {
+      "kinds": [
+        "normal",
+        "overlay"
+      ],
+      "levels": [
+        "normal",
+        "floating"
+      ],
+      "max": 2,
+      "overlay": true
+    }
   }
 }

@@ -1,10 +1,11 @@
-// Settings: API key, microphone, hotkey, paste, ducking, HUD, languages, launch at login and diagnostics.
+// Settings: API key, microphone, hotkey, paste, ducking, HUD, languages, launch at login, diagnostics and updates.
 
 import { resource, Scroll, signal, Text, View } from "nsh";
 import { GemVoice } from "gemvoice-native";
 import { parseLanguages } from "./format";
 import { fail, inform, prefs, updatePrefs } from "./state";
 import { Badge, Btn, Card, Field, Heading, Segmented, Toggle } from "./ui";
+import { checkNow, installedVersion } from "./updates";
 import { HotkeyCard, MicrophoneCard } from "./widgets";
 
 export function Settings() {
@@ -22,6 +23,7 @@ export function Settings() {
           <PasteCard />
           <GeneralCard />
           <DiagnosticsCard />
+          <UpdatesCard />
         </View>
       </View>
     </Scroll>
@@ -235,6 +237,23 @@ function DiagnosticsCard() {
       <Text class="font-mono text-xs text-zinc-500 dark:text-zinc-400">{folder()}</Text>
       <View class="flex-row">
         <Btn label="Open Log Folder" onPress={() => GemVoice.openLogFolder().catch(fail)} />
+      </View>
+    </Card>
+  );
+}
+
+function UpdatesCard() {
+  const version = installedVersion();
+  return (
+    <Card title="Updates">
+      <Text class="text-sm text-zinc-900 dark:text-zinc-100">
+        {version ? `GemVoice ${version}` : "Development build (updates only apply to the installed app)"}
+      </Text>
+      <Text class="text-xs text-zinc-500 dark:text-zinc-400">
+        GemVoice checks GitHub Releases at startup. Updates are signed and verified before they install.
+      </Text>
+      <View class="flex-row">
+        <Btn label="Check for Updates..." onPress={checkNow} />
       </View>
     </Card>
   );

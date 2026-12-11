@@ -4,10 +4,18 @@
 #
 #   scripts/release-macos.sh            # sign + notarize + staple
 #   scripts/release-macos.sh --install  # ... and copy to /Applications
+#   scripts/release-macos.sh --publish  # ... and publish the update on GitHub
 #
 # GEMVOICE_SIGN_IDENTITY overrides the signing identity and
 # GEMVOICE_NOTARY_PROFILE the `notarytool` keychain profile. Credentials stay
 # in the keychain; nothing secret is passed on the command line.
+#
+# --publish archives the stapled app as GemVoice-<version>-macos-<arch>.tar.gz
+# (the layout `nsh package` uses for its own, unstapled, update archive),
+# signs a `latest.json` for it with the update key (GEMVOICE_UPDATE_KEY,
+# default ~/.config/gemvoice-release/update.secret, never committed) and
+# uploads all three to the GitHub release v<version>, whose notes come from
+# docs/releases/v<version>.md. Bump `version` and `build` in nsh.json first.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -15,8 +23,39 @@ cd "$(dirname "$0")/.."
 IDENTITY="${GEMVOICE_SIGN_IDENTITY:-Developer ID Application: Thuong Tin Ho (R2SL983X2A)}"
 PROFILE="${GEMVOICE_NOTARY_PROFILE:-crossdesk-notary}"
 APP=".nsh/out/GemVoice.app"
+REPO="thuongtin/gemvoice"
 INSTALL=0
-[ "${1:-}" = "--install" ] && INSTALL=1
+PUBLISH=0
+for arg in "$@"; do
+  case "$arg" in
+    --install) INSTALL=1 ;;
+    --publish) PUBLISH=1 ;;
+    *)
+      echo "usage: scripts/release-macos.sh [--install] [--publish]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+VERSION="$(plutil -extract version raw -o - nsh.json)"
+TAG="v$VERSION"
+NOTES="docs/releases/$TAG.md"
+KEY="${GEMVOICE_UPDATE_KEY:-$HOME/.config/gemvoice-release/update.secret}"
+if [ "$PUBLISH" = 1 ]; then
+  # Check everything a publish needs before spending a notarization on it.
+  [ -f "$NOTES" ] || { echo "release: write $NOTES first" >&2; exit 1; }
+  [ -f "$KEY" ] || { echo "release: update key $KEY is missing" >&2; exit 1; }
+  [ -z "$(git status --porcelain)" ] || { echo "release: commit your changes first" >&2; exit 1; }
+  git fetch --quiet origin
+  [ -n "$(git branch -r --contains HEAD)" ] || { echo "release: push HEAD first" >&2; exit 1; }
+  if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+    echo "release: $TAG already exists, bump the version in nsh.json" >&2
+    exit 1
+  fi
+fi
+
+# Keep the build machine's home folder out of the panic paths in the binary.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
 
 echo "== package and sign"
 nsh package --target macos --sign "$IDENTITY"
@@ -44,5 +83,20 @@ if [ "$INSTALL" = 1 ]; then
   rm -rf /Applications/GemVoice.app
   ditto "$APP" /Applications/GemVoice.app
   echo "installed /Applications/GemVoice.app"
+fi
+if [ "$PUBLISH" = 1 ]; then
+  echo "== publish $TAG"
+  ARCH="$(uname -m)"
+  [ "$ARCH" = arm64 ] && ARCH=aarch64
+  DIST="$WORK/dist"
+  mkdir -p "$DIST"
+  ARCHIVE="$DIST/GemVoice-$VERSION-macos-$ARCH.tar.gz"
+  COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" --uid 0 --gid 0 --uname root --gname wheel \
+    -C "$(dirname "$APP")" "$(basename "$APP")"
+  nsh update-manifest "$ARCHIVE" --key "$KEY" --notes "$NOTES" \
+    --base-url "https://github.com/$REPO/releases/download/$TAG" -o "$DIST"
+  gh release create "$TAG" --repo "$REPO" --target "$(git rev-parse HEAD)" \
+    --title "GemVoice $VERSION" --notes-file "$NOTES" \
+    "$ARCHIVE" "$DIST/latest.json" "$DIST/latest.json.sig"
 fi
 echo "release: ok"

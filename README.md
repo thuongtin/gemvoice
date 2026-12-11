@@ -14,7 +14,8 @@ custom vocabulary or with timestamps and speaker labels.
 
 - **Dictation**: global shortcut (any key combo, F18 by default) in Hold or
   Toggle mode, Esc cancels. A modifier-only shortcut in Toggle mode fires
-  on a clean tap, so Cmd+Tab and other chords leave it alone. A floating pill HUD (Top, Bottom or Off, as in
+  on a clean tap, so Cmd+Tab, Cmd+Shift+Tab and other chords leave it
+  alone; adding an extra modifier while it is held cancels instead. A floating pill HUD (Top, Bottom or Off, as in
   Hex) opens on the display under the pointer and shows a
   rolling waveform with a timer while recording, then a spinner while
   transcribing and pasting.
@@ -32,13 +33,17 @@ custom vocabulary or with timestamps and speaker labels.
   "sounds like" spellings (`ốc cà, o ca` for Orca) that are replaced by the
   term in every transcript, on word boundaries and case-insensitively. Hex's
   `sounds_like` lists are imported too; re-importing merges new spellings
-  into existing terms.
+  into existing terms. Corrections reach the timed words as well, so SRT and
+  timed TXT exports match the text.
 - **Transcribe File**: wav, m4a, mp3, flac, ogg, mp4, mov. Two modes,
   because the model ignores vocabulary when diarization is requested:
   *Vocabulary* and *Timestamps & Diarization*. Large files go through the
   Files API; video files have their audio track extracted first. Export to
   TXT, timed TXT, SRT or JSON.
-- **History** with search, copy, delete, per-entry latency and cost.
+- **History** with search, copy, delete, per-entry latency and cost; a
+  transcript cut short by the model's output limit keeps its Truncated badge.
+- **Self update**: checks the latest signed GitHub release at launch and from
+  "Check for Updates..." (menu bar and Settings > Updates).
 - **Settings**: API key in the Keychain (falls back to `GEMINI_API_KEY`),
   Test Connection, microphone picker and test, ducking, silence threshold,
   paste behaviour, launch at login, language hints, history size.
@@ -72,6 +77,7 @@ nsh build --release             # .nsh/out
 nsh package --target macos      # .nsh/out/GemVoice.app (ad hoc signed)
 scripts/verify.sh               # check, clippy, tests, build, package
 scripts/release-macos.sh --install  # Developer ID sign, notarize, staple, install
+scripts/release-macos.sh --publish  # ... and publish a signed update on GitHub
 ```
 
 Data lives in `~/Library/Application Support/com.thuongtin.gemvoice`
@@ -94,6 +100,11 @@ cargo run --release --bin gemvoice -- transcribe note.wav --vocab --hex-vocab
 cargo run --release --bin gemvoice -- test-connection
 cargo run --release --bin gemvoice -- import-hex
 ```
+
+`--hex-vocab` adds Hex's terms to an in-memory copy of the vocabulary and
+switches them on even if the saved copy has them disabled. `--term` values
+are sent as vocabulary and are never rewritten by another term's "sounds
+like" spelling.
 
 The key is read from the Keychain first, then from `GEMINI_API_KEY`. It is
 never printed or logged.
