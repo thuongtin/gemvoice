@@ -4,7 +4,8 @@
 //! (Stream Deck Neo) need key-up events from a tap. The tap is listen-only:
 //! it never drops or changes events. It needs Input Monitoring; until that
 //! is granted, creation is retried every two seconds. A tap disabled by a
-//! timeout is re-enabled.
+//! timeout is re-enabled. GemVoice's own Cmd+V (marked with
+//! `SYNTHETIC_EVENT_MARK`) is skipped, so a paste cannot spoil the shortcut.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +20,7 @@ use core_graphics::event::{
 
 use serde_json::json;
 
+use super::SYNTHETIC_EVENT_MARK;
 use crate::debug_log;
 use crate::hotkey::{KeyInput, Modifiers};
 
@@ -67,6 +69,9 @@ impl Drop for KeyTap {
 }
 
 fn to_input(kind: CGEventType, event: &CGEvent) -> Option<KeyInput> {
+    if event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) == SYNTHETIC_EVENT_MARK {
+        return None;
+    }
     let modifiers = Modifiers::from_cg_flags(event.get_flags().bits());
     let code = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
     match kind {

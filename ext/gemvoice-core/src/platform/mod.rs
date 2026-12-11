@@ -9,3 +9,8 @@ pub mod login;
 pub mod paste;
 pub mod permissions;
 pub mod pointer;
+
+/// Stamped into the `EVENT_SOURCE_USER_DATA` field of the keyboard events
+/// GemVoice posts itself (the Cmd+V of a paste), so the key tap can tell
+/// them from the user's keys ("GVPS" in ASCII).
+pub(crate) const SYNTHETIC_EVENT_MARK: i64 = 0x4756_5053;

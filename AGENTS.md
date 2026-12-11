@@ -32,7 +32,7 @@
 - Mixed Vietnamese-English TTS samples with the 114-term Hex vocabulary: about 6% WER, about 1 s latency for 5 s clips.
 
 ## nsh limitations and workarounds
-- `GlobalShortcut` reports only the press, not the release, so Hold mode and F18 use a listen-only `CGEventTap` in `platform/key_tap.rs` (needs Input Monitoring).
+- `GlobalShortcut` reports only the press, not the release, so Hold mode and F18 use a listen-only `CGEventTap` in `platform/key_tap.rs` (needs Input Monitoring). The paste's own Cmd+V carries `SYNTHETIC_EVENT_MARK` in `EVENT_SOURCE_USER_DATA` and the tap skips it, so an automatic paste never spoils a modifier-only shortcut.
 - Dropping a `Spawned` handle cancels its task. The status pump is kept alive in a `thread_local` in `gemvoice-native/src/lib.rs`.
 - Native calls run on the UI thread. Recording, uploads and file jobs live on engine threads; TSX only sees a status signal and `version` counter that triggers list and prefs reloads.
 - The overlay window kind is click-through and never takes focus, so the HUD is display only. Cancel with Esc, the menu bar item or the main window.

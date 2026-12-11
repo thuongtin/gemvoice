@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
+use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, EventField};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -17,6 +17,7 @@ use objc2_foundation::{NSArray, NSData, NSString};
 use serde::Serialize;
 use serde_json::json;
 
+use super::SYNTHETIC_EVENT_MARK;
 use super::focus::{self, Focus};
 use super::permissions::accessibility_trusted;
 use crate::debug_log;
@@ -84,7 +85,8 @@ pub fn copy(text: &str) -> bool {
     write_text(&NSPasteboard::generalPasteboard(), text).is_some()
 }
 
-/// Posts Cmd+V to the frontmost app.
+/// Posts Cmd+V to the frontmost app, marked as GemVoice's own so the key
+/// tap does not read it as part of the user's shortcut.
 fn post_command_v() -> bool {
     let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
         return false;
@@ -94,8 +96,10 @@ fn post_command_v() -> bool {
     else {
         return false;
     };
-    down.set_flags(CGEventFlags::CGEventFlagCommand);
-    up.set_flags(CGEventFlags::CGEventFlagCommand);
+    for event in [&down, &up] {
+        event.set_flags(CGEventFlags::CGEventFlagCommand);
+        event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, SYNTHETIC_EVENT_MARK);
+    }
     down.post(CGEventTapLocation::HID);
     up.post(CGEventTapLocation::HID);
     true
