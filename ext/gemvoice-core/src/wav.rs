@@ -85,16 +85,35 @@ fn sanitize_sample(sample: f32) -> f32 {
 /// Resamples mono audio with linear interpolation, averaging the covered
 /// input span when downsampling so high frequencies do not alias.
 pub fn resample(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if input.is_empty() || from_rate == 0 || to_rate == 0 {
-        return Vec::new();
+    let mut out = Vec::with_capacity(resampled_len(input.len(), from_rate, to_rate));
+    resample_each(input, from_rate, to_rate, |sample| out.push(sample));
+    out
+}
+
+/// Number of samples `resample` produces.
+fn resampled_len(input_len: usize, from_rate: u32, to_rate: u32) -> usize {
+    if input_len == 0 || from_rate == 0 || to_rate == 0 {
+        return 0;
     }
     if from_rate == to_rate {
-        return input.to_vec();
+        return input_len;
     }
     let ratio = f64::from(from_rate) / f64::from(to_rate);
-    let out_len = ((input.len() as f64) / ratio).floor() as usize;
+    ((input_len as f64) / ratio).floor() as usize
+}
+
+/// Streams the resampled samples to `emit` without building an intermediate buffer.
+fn resample_each(input: &[f32], from_rate: u32, to_rate: u32, mut emit: impl FnMut(f32)) {
+    if input.is_empty() || from_rate == 0 || to_rate == 0 {
+        return;
+    }
+    if from_rate == to_rate {
+        input.iter().for_each(|s| emit(*s));
+        return;
+    }
+    let ratio = f64::from(from_rate) / f64::from(to_rate);
+    let out_len = resampled_len(input.len(), from_rate, to_rate);
     let last = input.len() - 1;
-    let mut out = Vec::with_capacity(out_len);
     for index in 0..out_len {
         let position = index as f64 * ratio;
         let sample = if ratio > 1.0 {
@@ -109,14 +128,17 @@ pub fn resample(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
             let b = f64::from(input[(base + 1).min(last)]);
             a + (b - a) * frac
         };
-        out.push(sample as f32);
+        emit(sample as f32);
     }
-    out
 }
 
 /// Converts float samples to 16-bit PCM with clamping and rounding.
 pub fn to_i16(samples: &[f32]) -> Vec<i16> {
-    samples.iter().map(|s| (sanitize_sample(*s) * f32::from(i16::MAX)).round() as i16).collect()
+    samples.iter().map(|s| pcm16(*s)).collect()
+}
+
+fn pcm16(sample: f32) -> i16 {
+    (sanitize_sample(sample) * f32::from(i16::MAX)).round() as i16
 }
 
 /// RMS level of `samples` in dBFS, floored at [`FLOOR_DBFS`].
@@ -190,11 +212,21 @@ impl SilenceGate {
 
 /// Encodes 16-bit PCM samples as a canonical WAV file.
 pub fn encode_wav(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let mut out = wav_header(samples.len(), sample_rate, channels);
+    out.reserve(samples.len() * 2);
+    for sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+/// The 44-byte header for `sample_count` 16-bit samples, with room reserved for the data.
+fn wav_header(sample_count: usize, sample_rate: u32, channels: u16) -> Vec<u8> {
     let channels = channels.max(1);
-    let data_len = (samples.len() * 2) as u32;
+    let data_len = (sample_count * 2) as u32;
     let block_align = channels * 2;
     let byte_rate = sample_rate * u32::from(block_align);
-    let mut out = Vec::with_capacity(WAV_HEADER_LEN + samples.len() * 2);
+    let mut out = Vec::with_capacity(WAV_HEADER_LEN + sample_count * 2);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&(36 + data_len).to_le_bytes());
     out.extend_from_slice(b"WAVEfmt ");
@@ -207,17 +239,15 @@ pub fn encode_wav(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
-    for sample in samples {
-        out.extend_from_slice(&sample.to_le_bytes());
-    }
     out
 }
 
 /// Turns captured mono float audio at `rate` into the 16 kHz mono WAV that
 /// dictation uploads.
 pub fn dictation_wav(mono: &[f32], rate: u32) -> Vec<u8> {
-    let resampled = resample(mono, rate, TARGET_RATE);
-    encode_wav(&to_i16(&resampled), TARGET_RATE, 1)
+    let mut out = wav_header(resampled_len(mono.len(), rate, TARGET_RATE), TARGET_RATE, 1);
+    resample_each(mono, rate, TARGET_RATE, |sample| out.extend_from_slice(&pcm16(sample).to_le_bytes()));
+    out
 }
 
 /// Decodes a 16-bit PCM WAV file, skipping unknown chunks.
@@ -344,6 +374,15 @@ mod tests {
         #[test]
         fn decode_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
             let _ = decode_wav(&bytes);
+        }
+
+        #[test]
+        fn fused_dictation_wav_matches_the_staged_pipeline(
+            samples in proptest::collection::vec(-1.5f32..1.5, 0..4096),
+            rate in prop_oneof![Just(16_000u32), Just(44_100), Just(48_000), Just(8_000), 8_000u32..96_000],
+        ) {
+            let staged = encode_wav(&to_i16(&resample(&samples, rate, TARGET_RATE)), TARGET_RATE, 1);
+            prop_assert_eq!(dictation_wav(&samples, rate), staged);
         }
 
         #[test]
