@@ -10,6 +10,9 @@ custom vocabulary or with timestamps and speaker labels.
 
 ![Home](docs/screenshots/home.png)
 
+The UI uses a dark "Night Gem" theme: theme tokens in `nsh.json`, Space Grotesk
+headings, and a teal accent shared with the recording pill.
+
 ## Features
 
 - **Dictation**: global shortcut (any key combo, F18 by default) in Hold or
@@ -44,7 +47,7 @@ custom vocabulary or with timestamps and speaker labels.
 - **History** with search, copy, delete, per-entry latency and cost; a
   transcript cut short by the model's output limit keeps its Truncated badge.
 - **Self update**: checks the latest signed GitHub release at launch and from
-  "Check for Updates..." (menu bar and Settings > Updates).
+  "Check for Updates..." (menu bar and the About card at the bottom of Settings).
 - **Settings**: API key in the Keychain (falls back to `GEMINI_API_KEY`),
   Test Connection, microphone picker and test, ducking, silence threshold,
   paste behaviour, launch at login, language hints, history size.
