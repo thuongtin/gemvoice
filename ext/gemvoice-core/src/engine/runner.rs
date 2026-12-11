@@ -172,7 +172,8 @@ impl Runner {
             return;
         };
         let mode = self.shared.settings().hotkey_mode;
-        let action = action_for(mode, phase, event);
+        let modifier_only = self.matcher.hotkey().key_code.is_none();
+        let action = action_for(mode, phase, event, modifier_only);
         debug_log::event(
             "hotkey.event",
             json!({
