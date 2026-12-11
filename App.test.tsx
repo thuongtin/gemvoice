@@ -69,6 +69,8 @@ function fakes(calls: Calls) {
       }),
       "GemVoice.keyInfo": async () => ({ source: "environment", masked: "AIza...wxyz" }),
       "GemVoice.launchAtLogin": async () => false,
+      "GemVoice.launchedAtLogin": false,
+      "GemVoice.setDockIconVisible": record("setDockIconVisible"),
       "GemVoice.pointerLocation": { x: 100, y: 100 },
       "GemVoice.logFolder": "/Users/test/Library/Application Support/com.thuongtin.gemvoice/logs",
       "GemVoice.openLogFolder": record("openLogFolder"),
@@ -76,8 +78,10 @@ function fakes(calls: Calls) {
   };
 }
 
-async function launch(calls: Calls) {
-  return open("./App.tsx", { platform: "macos", width: 1100, height: 800, modules: fakes(calls) });
+async function launch(calls: Calls, native: Record<string, unknown> = {}) {
+  const modules = fakes(calls);
+  Object.assign(modules["gemvoice-native"], native);
+  return open("./App.tsx", { platform: "macos", width: 1100, height: 800, modules });
 }
 
 describe("GemVoice", () => {
@@ -178,6 +182,27 @@ describe("GemVoice", () => {
     expect(app.texts()).toContain("/Users/test/Library/Application Support/com.thuongtin.gemvoice/logs");
     await app.press("role:button[Open Log Folder]");
     await app.waitUntil(() => (calls.openLogFolder ?? []).length === 1);
+  });
+
+  test("Command-Q leaves GemVoice in the menu bar and reopening brings the window back", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.waitFor("text:Start dictation");
+    await app.quitRequest();
+    expect(app.quit()).toBe(false);
+    expect(app.windowIds()).not.toContain("main");
+    expect(calls.setDockIconVisible?.at(-1)).toEqual([false]);
+    await app.reopen();
+    expect(app.windowIds()).toContain("main");
+    expect(calls.setDockIconVisible?.at(-1)).toEqual([true]);
+  });
+
+  test("a login launch starts in the menu bar without a window", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls, { "GemVoice.launchedAtLogin": true });
+    await app.waitUntil(() => (calls.setDockIconVisible ?? []).length > 0);
+    expect(app.windowIds()).not.toContain("main");
+    expect(calls.setDockIconVisible?.at(-1)).toEqual([false]);
   });
 
   test("transcribe file offers both modes", async () => {
