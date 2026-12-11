@@ -10,8 +10,9 @@ custom vocabulary or with timestamps and speaker labels.
 
 ![Home](docs/screenshots/home.png)
 
-The UI uses a dark "Night Gem" theme: theme tokens in `nsh.json`, Space Grotesk
-headings, and a teal accent shared with the recording pill.
+The UI uses a quiet dark graphite theme: theme tokens in `nsh.json`, the system
+font, hairline borders and a single teal accent shared with the recording pill
+and the app icon.
 
 ## Features
 
