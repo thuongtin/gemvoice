@@ -140,7 +140,7 @@ function MicPanel() {
       <View class="flex-row items-center justify-between gap-2">
         <View class="flex-1 flex-row items-center gap-2">
           <Icon src={ICONS.mic} />
-          <Text class="flex-1 line-clamp-1 text-sm font-medium text-ink">{status().device ?? "System default microphone"}</Text>
+          <Text class="flex-1 line-clamp-1 text-sm font-medium text-ink">{status().device ?? (status().phase === "recording" ? "Starting microphone..." : "System default microphone")}</Text>
         </View>
         <Text class="text-xs text-ink-3">{live() ? decibels(status().rmsDbfs) : "idle"}</Text>
       </View>
@@ -152,9 +152,6 @@ function MicPanel() {
               style={{
                 height: panelBarHeight(level),
                 opacity: live() ? barOpacity(index, PANEL_BARS) : 0.3,
-                transitionProperty: "height",
-                transitionDuration: 70,
-                transitionTimingFunction: "ease-out",
               }}
             />
           </View>

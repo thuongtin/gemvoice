@@ -21,9 +21,11 @@ and the app icon.
   on a clean tap, so Cmd+Tab, Cmd+Shift+Tab and other chords leave it
   alone; adding an extra modifier while it is held cancels instead. A floating pill HUD (Top, Bottom, Pointer or
   Off, as in Hex; Pointer keeps it just below the mouse pointer and follows
-  it) opens on the display under the pointer and shows a
-  rolling waveform with a timer while recording, then a spinner while
-  transcribing and pasting.
+  it) opens on the display under the pointer. The hollow ring acknowledges
+  the press while the mic starts. Speak when it turns red. The waveform
+  and timer track recording; releasing before startup completes cancels
+  without sending audio. The mic stays closed while idle unless you
+  explicitly turn on the level meter.
 - **Smart paste**: pastes with Cmd+V into the focused field (checked through
   Accessibility), restores the previous clipboard afterwards only when a text
   field had focus (otherwise the transcript stays on the clipboard), falls
