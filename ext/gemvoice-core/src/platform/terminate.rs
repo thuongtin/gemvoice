@@ -23,11 +23,14 @@ extern "C" fn on_sigterm(_: libc::c_int) {
 
 /// Runs `cleanup` on a thread of its own when the process gets SIGTERM, then
 /// lets the signal end the process as it would have (killed by SIGTERM).
-/// Only the first call installs anything.
-pub fn on_terminate(cleanup: impl FnOnce() + Send + 'static) -> io::Result<()> {
-    let mut result = Ok(());
-    INSTALL.call_once(|| result = install(Box::new(cleanup)));
-    result
+/// Only the first call installs anything; a failure to install goes to the
+/// debug log, and SIGTERM then ends the process without the cleanup.
+pub fn on_terminate(cleanup: impl FnOnce() + Send + 'static) {
+    INSTALL.call_once(|| {
+        if let Err(error) = install(Box::new(cleanup)) {
+            crate::debug_log::event("app.sigterm_unavailable", serde_json::json!({ "error": error.to_string() }));
+        }
+    });
 }
 
 fn install(cleanup: Box<dyn FnOnce() + Send>) -> io::Result<()> {
@@ -101,7 +104,7 @@ mod tests {
         };
         let dir = Path::new(&dir).to_path_buf();
         let marker = dir.join("cleaned");
-        on_terminate(move || std::fs::write(marker, b"ok").expect("write marker")).expect("install");
+        on_terminate(move || std::fs::write(marker, b"ok").expect("write marker"));
         std::fs::write(dir.join("ready"), b"").expect("write ready");
         std::thread::sleep(Duration::from_secs(30));
         panic!("SIGTERM never ended the child");

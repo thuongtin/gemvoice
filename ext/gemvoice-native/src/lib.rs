@@ -57,9 +57,7 @@ fn engine() -> &'static Engine {
                 engine.shutdown(TERMINATE_LIMIT);
             }
         };
-        if let Err(error) = gemvoice_core::platform::terminate::on_terminate(stop) {
-            eprintln!("gemvoice: SIGTERM cleanup unavailable: {error}");
-        }
+        gemvoice_core::platform::terminate::on_terminate(stop);
         engine
     })
 }
