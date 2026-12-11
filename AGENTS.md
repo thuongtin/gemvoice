@@ -39,7 +39,12 @@
 - Launch at login uses `SMAppService.mainAppService`, which only works from the packaged `.app`; under `nsh run` the toggle reports the error.
 - `nsh package` here signs ad hoc. macOS ties TCC permissions to the signature, so a re-signed or rebuilt bundle may need Microphone, Accessibility and Input Monitoring granted again. Distribution needs a Developer ID signature and notarization.
 - The capability manifest allows two windows (`normal` main window, `overlay` HUD).
+- Accessibility automation: nsh `Input` ignores an AX `setValue` (the field shows the text but `onChange` never fires, so dependent buttons stay disabled), and the `Scroll` container exposes no AX scroll action, so headless agents can only reach controls that are on screen. Buttons, segmented controls and nav items work through AX press. Both were seen in the `work` VM smoke test.
 - Recording is capped at 7 minutes (`MAX_RECORDING_SECS`) to stay well within the inline request limit.
+
+## UI smoke test (VM `work`)
+- Stage the packaged app in the VM share folder, install it to `~/Applications` in the guest with a `.command` script opened by Terminal, register it with `lsregister`, and start it with `open --env GEMVOICE_DATA_DIR=/tmp/gemvoice-smoke`. The guest cannot write to the share folder, so read results from the Terminal window. Remove the app, data and share folder afterwards.
+- Screenshots from the last run: `docs/screenshots/home.png`, `docs/screenshots/settings.png`.
 
 ## Commands
 ```sh

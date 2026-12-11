@@ -8,6 +8,8 @@ Hold (or toggle) a global shortcut, speak, and the transcript is pasted into
 the focused app. Audio and video files can be transcribed too, either with your
 custom vocabulary or with timestamps and speaker labels.
 
+![Home](docs/screenshots/home.png)
+
 ## Features
 
 - **Dictation**: global shortcut (any key combo, F18 by default) in Hold or
