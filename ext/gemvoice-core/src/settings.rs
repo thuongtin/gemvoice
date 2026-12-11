@@ -35,6 +35,8 @@ pub enum HudPosition {
     /// Above the Dock or the bottom edge.
     #[default]
     Bottom,
+    /// Just below the mouse pointer, following it (Hex's `indicator_follows_mouse`).
+    Pointer,
     /// No HUD.
     Hidden,
 }
@@ -44,13 +46,16 @@ impl HudPosition {
         match self {
             HudPosition::Top => "top",
             HudPosition::Bottom => "bottom",
+            HudPosition::Pointer => "pointer",
             HudPosition::Hidden => "hidden",
         }
     }
 
     /// Parses [`HudPosition::as_str`].
     pub fn parse(text: &str) -> Option<HudPosition> {
-        [HudPosition::Top, HudPosition::Bottom, HudPosition::Hidden].into_iter().find(|p| p.as_str() == text)
+        [HudPosition::Top, HudPosition::Bottom, HudPosition::Pointer, HudPosition::Hidden]
+            .into_iter()
+            .find(|p| p.as_str() == text)
     }
 }
 
@@ -142,7 +147,7 @@ mod tests {
         assert!(!serde_json::to_string(&off).unwrap().contains("show_hud"));
         let on: Settings = serde_json::from_str(r#"{"show_hud":true,"hud_position":"top"}"#).unwrap();
         assert_eq!(on.normalized().hud_position, HudPosition::Top);
-        for p in [HudPosition::Top, HudPosition::Bottom, HudPosition::Hidden] {
+        for p in [HudPosition::Top, HudPosition::Bottom, HudPosition::Pointer, HudPosition::Hidden] {
             assert_eq!(HudPosition::parse(p.as_str()), Some(p));
         }
         assert_eq!(HudPosition::parse("left"), None);

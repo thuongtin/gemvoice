@@ -1,11 +1,11 @@
-// The floating HUD window: placed at the top or bottom of the display under the pointer, it shows
-// `HudPill` and keeps the rolling waveform the pill draws while recording.
+// The floating HUD window: placed at the top or bottom of the display under the pointer, or following
+// the pointer itself; it shows `HudPill` and keeps the rolling waveform the pill draws while recording.
 
 import { computed, effect, signal, untracked, View } from "nsh";
-import { displays, Window } from "nsh/desktop";
+import { displays, Window, type WindowRef } from "nsh/desktop";
 import { GemVoice } from "gemvoice-native";
 import { HudPill } from "./HudPill";
-import { flipPointer, type HudEdge, hudOrigin, pushLevel, screenAt, silentWave } from "./hudLayout";
+import { flipPointer, hudOrigin, type Point, pointerOrigin, pushLevel, type Screen, screenAt, silentWave } from "./hudLayout";
 import { status } from "./state";
 
 /** The window is larger than the pill so its shadow has room. */
@@ -13,6 +13,8 @@ const SIZE = { width: 360, height: 72 };
 /** Window gap inside the visible area's edge; with the pill centered in the window, the pill sits
  * 24 points above the Dock or below the menu bar, like Hex's HUD. */
 const GAP = 12;
+/** How often the pill catches up with the pointer, in milliseconds (about 30 frames a second). */
+const FOLLOW_MS = 33;
 
 /** Whether the pill should be on screen. */
 export function hudVisible(): boolean {
@@ -25,8 +27,8 @@ export function hudVisible(): boolean {
 /** Only changes when the pill appears or goes, not on every meter tick. */
 const shown = computed(() => hudVisible());
 
-/** The edge setting, without the meter ticks. */
-const edge = computed<HudEdge>(() => (status().hudPosition === "top" ? "top" : "bottom"));
+/** The position setting, without the meter ticks. */
+const mode = computed(() => status().hudPosition);
 
 /** The pointer in top-left screen coordinates, or `null` when the platform does not tell. */
 function pointer(): { x: number; y: number } | null {
@@ -37,16 +39,45 @@ function pointer(): { x: number; y: number } | null {
   }
 }
 
-/** Where the window opens: placed again each time the pill appears, on the display under the pointer. */
+/** Where the window goes for `position` with the pointer at `at`, on the display under it. */
+function originFor(position: string, screens: Screen[], at: Point | null): Point {
+  const screen = screenAt(screens, at);
+  if (position === "pointer") return pointerOrigin(screen, at, SIZE, GAP);
+  return hudOrigin(screen, SIZE, GAP, position === "top" ? "top" : "bottom");
+}
+
+/** Where the window opens: placed again each time the pill appears. */
 const placement = computed(() => {
   shown();
   const screens = displays();
-  const side = edge();
-  return untracked(() => hudOrigin(screenAt(screens, pointer()), SIZE, GAP, side));
+  const position = mode();
+  return untracked(() => originFor(position, screens, pointer()));
 });
 
 export function Hud() {
   const wave = signal<number[]>(silentWave());
+  const win = signal<WindowRef | null>(null);
+  // In pointer mode the window keeps moving with the pointer while the pill is on screen.
+  effect(() => {
+    const ref = win();
+    if (!ref || !shown() || mode() !== "pointer") return;
+    const screens = untracked(displays);
+    let last = "";
+    const timer = setInterval(() => {
+      const at = pointer();
+      if (!at) return;
+      const origin = pointerOrigin(screenAt(screens, at), at, SIZE, GAP);
+      const key = `${origin.x},${origin.y}`;
+      if (key === last) return;
+      last = key;
+      try {
+        ref.setBounds({ origin });
+      } catch {
+        // The window closed between ticks; the next opening hands over a new ref.
+      }
+    }, FOLLOW_MS);
+    return () => clearInterval(timer);
+  });
   let recording = false;
   effect(() => {
     const s = status();
@@ -69,6 +100,7 @@ export function Hud() {
       activate={false}
       defaultSize={SIZE}
       defaultPosition={placement()}
+      ref={(node: WindowRef) => win.set(node)}
     >
       <View class="flex-1 items-center justify-center">
         <HudPill phase={status().phase} wave={wave()} elapsedMs={status().elapsedMs} error={status().error ?? null} />

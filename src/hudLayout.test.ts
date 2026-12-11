@@ -6,6 +6,7 @@ import {
   barOpacity,
   flipPointer,
   hudOrigin,
+  pointerOrigin,
   processingHeight,
   pushLevel,
   screenAt,
@@ -38,6 +39,21 @@ describe("hud layout", () => {
     expect(hudOrigin(undefined, { width: 360, height: 72 }, 12)).toEqual({ x: 0, y: 0 });
     expect(hudOrigin(LAPTOP, { width: 360, height: 72 }, 12, "top")).toEqual({ x: 576, y: 45 });
     expect(hudOrigin(EXTERNAL, { width: 360, height: 72 }, 12, "top")).toEqual({ x: 2612, y: -163 });
+  });
+
+  test("the window follows the pointer and stays inside the visible area", () => {
+    const size = { width: 360, height: 72 };
+    expect(pointerOrigin(LAPTOP, { x: 700, y: 400 }, size, 12)).toEqual({ x: 520, y: 412 });
+    // Near the bottom it flips above the pointer.
+    expect(pointerOrigin(LAPTOP, { x: 700, y: 880 }, size, 12)).toEqual({ x: 520, y: 804 });
+    // Near the left and right edges it slides along, never off the display.
+    expect(pointerOrigin(LAPTOP, { x: 5, y: 400 }, size, 12)).toEqual({ x: 0, y: 412 });
+    expect(pointerOrigin(LAPTOP, { x: 1510, y: 400 }, size, 12)).toEqual({ x: 1152, y: 412 });
+    // Under the menu bar it stays below it.
+    expect(pointerOrigin(LAPTOP, { x: 700, y: 5 }, size, 12)).toEqual({ x: 520, y: 33 });
+    expect(pointerOrigin(EXTERNAL, { x: 2000, y: -118 }, size, 12)).toEqual({ x: 1820, y: -106 });
+    // No pointer: the bottom edge.
+    expect(pointerOrigin(LAPTOP, null, size, 12)).toEqual(hudOrigin(LAPTOP, size, 12));
   });
 
   test("the waveform rolls left and keeps its length", () => {

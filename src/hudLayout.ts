@@ -58,6 +58,31 @@ export function hudOrigin(
   return { x, y: Math.round(area.origin.y + area.size.height - size.height - gap) };
 }
 
+/** How far below the pointer's tip the window starts, clearing the arrow; with the pill 12 points
+ * inside the window, the pill's top sits 24 points under the tip. */
+export const POINTER_BELOW = 12;
+/** How far above the pointer's tip the window ends when it flips up near the bottom. */
+export const POINTER_ABOVE = 4;
+
+/** Where a window of `size` sits to follow the pointer, as Hex's "indicator follows mouse": centered
+ * under the pointer, above it when there is no room below, and kept inside the visible area. Without
+ * a pointer it falls back to the bottom edge. */
+export function pointerOrigin(
+  screen: Screen | undefined,
+  pointer: Point | null,
+  size: { width: number; height: number },
+  gap: number,
+): Point {
+  if (!screen || !pointer) return hudOrigin(screen, size, gap, "bottom");
+  const area = screen.visibleBounds;
+  const clamp = (value: number, low: number, high: number) => Math.min(Math.max(value, low), Math.max(low, high));
+  const x = clamp(pointer.x - size.width / 2, area.origin.x, area.origin.x + area.size.width - size.width);
+  const bottom = area.origin.y + area.size.height;
+  const below = pointer.y + POINTER_BELOW;
+  const y = below + size.height <= bottom ? below : pointer.y - POINTER_ABOVE - size.height;
+  return { x: Math.round(x), y: Math.round(clamp(y, area.origin.y, bottom - size.height)) };
+}
+
 /** A silent waveform. */
 export function silentWave(bars = WAVE_BARS): number[] {
   return new Array<number>(bars).fill(0);

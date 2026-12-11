@@ -154,6 +154,9 @@ describe("GemVoice", () => {
     await app.press("role:button[Top]");
     await app.waitUntil(() => (calls.savePrefs ?? []).length === 1);
     expect(calls.savePrefs[0]).toEqual([{ ...PREFS, hudPosition: "top" }]);
+    await app.press("role:button[Pointer]");
+    await app.waitUntil(() => (calls.savePrefs ?? []).length === 2);
+    expect(calls.savePrefs[1]).toEqual([{ ...PREFS, hudPosition: "pointer" }]);
   });
 
   test("settings mutes other audio with zero volume", async () => {

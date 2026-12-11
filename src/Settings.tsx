@@ -193,12 +193,13 @@ function GeneralCard() {
       />
       <Text class="text-sm text-zinc-900 dark:text-zinc-100">Recording pill</Text>
       <Text class="text-xs text-zinc-500 dark:text-zinc-400">
-        Floats on the display under the pointer while recording and transcribing.
+        Floats on the display under the pointer while recording and transcribing; Pointer keeps it just below the pointer.
       </Text>
       <Segmented
         options={[
           { value: "top", label: "Top" },
           { value: "bottom", label: "Bottom" },
+          { value: "pointer", label: "Pointer" },
           { value: "hidden", label: "Off" },
         ]}
         value={p()?.hudPosition}

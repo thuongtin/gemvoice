@@ -15,8 +15,9 @@ custom vocabulary or with timestamps and speaker labels.
 - **Dictation**: global shortcut (any key combo, F18 by default) in Hold or
   Toggle mode, Esc cancels. A modifier-only shortcut in Toggle mode fires
   on a clean tap, so Cmd+Tab, Cmd+Shift+Tab and other chords leave it
-  alone; adding an extra modifier while it is held cancels instead. A floating pill HUD (Top, Bottom or Off, as in
-  Hex) opens on the display under the pointer and shows a
+  alone; adding an extra modifier while it is held cancels instead. A floating pill HUD (Top, Bottom, Pointer or
+  Off, as in Hex; Pointer keeps it just below the mouse pointer and follows
+  it) opens on the display under the pointer and shows a
   rolling waveform with a timer while recording, then a spinner while
   transcribing and pasting.
 - **Smart paste**: pastes with Cmd+V into the focused field (checked through
