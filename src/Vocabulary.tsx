@@ -5,7 +5,7 @@ import { GemVoice, type Term } from "gemvoice-native";
 import { parseSpellings } from "./format";
 import { attempt, fail, inform, status, version } from "./state";
 import { ICONS } from "./icons";
-import { Badge, Btn, Field, Heading, Toggle } from "./ui";
+import { Badge, Btn, Field, Heading, OnOff } from "./ui";
 
 export function Vocabulary() {
   const query = signal("");
@@ -115,11 +115,7 @@ function TermRow(props: { term: Term }) {
       ) : (
         <View class="flex-row items-center gap-3">
           <View class="flex-1 gap-1">
-            <Toggle
-              label={props.term.term}
-              checked={props.term.enabled}
-              onChange={(on) => attempt(() => GemVoice.setTermEnabled(props.term.id, on))}
-            />
+            <Text class="text-sm font-medium text-ink">{props.term.term}</Text>
             {props.term.soundsLike.length > 0 ? (
               <Text class="text-xs text-ink-3 line-clamp-1">
                 {`Sounds like: ${props.term.soundsLike.join(", ")}`}
@@ -127,6 +123,11 @@ function TermRow(props: { term: Term }) {
             ) : null}
           </View>
           {props.term.source === "hex" ? <Badge label="Hex" tone="violet" /> : null}
+          <OnOff
+            label={props.term.term}
+            checked={props.term.enabled}
+            onChange={(on) => attempt(() => GemVoice.setTermEnabled(props.term.id, on))}
+          />
           <Btn testID={`vocab-edit-${props.term.id}`} label="Edit" tone="quiet" onPress={startEditing} />
           <Btn label="Remove" tone="danger" onPress={() => attempt(() => GemVoice.removeTerm(props.term.id))} />
         </View>

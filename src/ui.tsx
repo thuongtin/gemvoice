@@ -149,14 +149,21 @@ export function Toggle(props: { label: string; hint?: string; checked: boolean; 
         <Text class="text-sm font-medium text-ink">{props.label}</Text>
         {props.hint ? <Text class="text-xs leading-normal text-ink-3">{props.hint}</Text> : null}
       </View>
-      <Switch
-        accessibilityLabel={props.label}
-        checked={props.checked}
-        onChange={(e) => props.onChange(e.checked)}
-        class="h-[26px] w-11 flex-row items-center justify-start rounded-full bg-pick p-[3px] checked:justify-end checked:bg-gem"
-        thumbClass={props.checked ? "h-5 w-5 rounded-full bg-on-gem" : "h-5 w-5 rounded-full bg-ink-2"}
-      />
+      <OnOff label={props.label} checked={props.checked} onChange={props.onChange} />
     </View>
+  );
+}
+
+/** The bare 44x26 switch, for rows that lay out their own label. */
+export function OnOff(props: { label: string; checked: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <Switch
+      accessibilityLabel={props.label}
+      checked={props.checked}
+      onChange={(e) => props.onChange(e.checked)}
+      class="h-[26px] w-11 flex-row items-center justify-start rounded-full bg-pick p-[3px] checked:justify-end checked:bg-gem"
+      thumbClass={props.checked ? "h-5 w-5 rounded-full bg-on-gem" : "h-5 w-5 rounded-full bg-ink-2"}
+    />
   );
 }
 
