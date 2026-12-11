@@ -2,20 +2,12 @@
 
 import { Scroll, signal, Text, View } from "nsh";
 import { GemVoice, type FileOutput } from "gemvoice-native";
-import { baseName, duration, usd, withExtension } from "./format";
+import { baseName, duration, FILE_VIEWS, fileViews, type OutputTab, shownView, usd, withExtension } from "./format";
 import { ICONS } from "./icons";
 import { attempt, fail, inform, status } from "./state";
 import { Badge, Btn, Card, Heading, Segmented } from "./ui";
 
 type Mode = "vocabulary" | "diarization";
-type OutputTab = "text" | "timed" | "srt" | "json";
-
-const VIEWS: readonly { value: OutputTab; label: string; extension: string }[] = [
-  { value: "text", label: "Text", extension: "txt" },
-  { value: "timed", label: "Timestamps", extension: "txt" },
-  { value: "srt", label: "SRT", extension: "srt" },
-  { value: "json", label: "JSON", extension: "json" },
-];
 
 function body(output: FileOutput, view: OutputTab): string {
   switch (view) {
@@ -47,7 +39,8 @@ export function TranscribeFile() {
     if (file) attempt(() => GemVoice.transcribeFile(file, mode() === "diarization"));
   };
   const exportResult = (output: FileOutput) => {
-    const chosen = VIEWS.find((v) => v.value === view()) ?? VIEWS[0];
+    const shown = shownView(output.mode, view());
+    const chosen = FILE_VIEWS.find((v) => v.value === shown) ?? FILE_VIEWS[0];
     const suffix = chosen.value === "timed" ? "-timed" : "";
     const name = withExtension(output.sourceName, chosen.extension).replace(/\.(\w+)$/, `${suffix}.$1`);
     GemVoice.exportText(body(output, chosen.value), name)
@@ -107,7 +100,8 @@ function Result(props: {
   onView: (view: OutputTab) => void;
   onExport: (output: FileOutput) => void;
 }) {
-  const text = () => body(props.output, props.view);
+  const shown = () => shownView(props.output.mode, props.view);
+  const text = () => body(props.output, shown());
   return (
     <Card title={props.output.sourceName}>
       <View class="flex-row flex-wrap gap-2">
@@ -126,8 +120,8 @@ function Result(props: {
         </Text>
       ) : null}
       <Segmented
-        options={props.output.mode === "diarization" ? VIEWS : VIEWS.filter((v) => v.value === "text" || v.value === "json")}
-        value={props.view}
+        options={fileViews(props.output.mode)}
+        value={shown()}
         onChange={props.onView}
       />
       <View class="max-h-96 rounded-lg border border-line bg-well p-4">

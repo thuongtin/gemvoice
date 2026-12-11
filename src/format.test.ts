@@ -10,9 +10,11 @@ import {
   duration,
   errorText,
   groupBy,
+  fileViews,
   meterPercent,
   parseLanguages,
   parseSpellings,
+  shownView,
   timeOfDay,
   usd,
   withExtension,
@@ -96,5 +98,14 @@ describe("format", () => {
     expect(groups.map((g) => g.key)).toEqual([1, 2, 3, 1]);
     expect(groups[0].items).toEqual([1, 1]);
     expect(groupBy([], (n: number) => n)).toEqual([]);
+  });
+
+  test("file output tabs follow the result's mode", () => {
+    expect(fileViews("diarization").map((v) => v.value)).toEqual(["text", "timed", "srt", "json"]);
+    expect(fileViews("vocabulary").map((v) => v.value)).toEqual(["text", "json"]);
+    expect(shownView("vocabulary", "srt")).toBe("text");
+    expect(shownView("vocabulary", "timed")).toBe("text");
+    expect(shownView("vocabulary", "json")).toBe("json");
+    expect(shownView("diarization", "srt")).toBe("srt");
   });
 });

@@ -135,3 +135,24 @@ export function errorText(error: unknown): string {
   if (typeof error === "string") return error;
   return "Something went wrong";
 }
+
+/** A tab of a transcribed file's output. */
+export type OutputTab = "text" | "timed" | "srt" | "json";
+
+/** Every output tab, with the extension its export uses. */
+export const FILE_VIEWS: readonly { value: OutputTab; label: string; extension: string }[] = [
+  { value: "text", label: "Text", extension: "txt" },
+  { value: "timed", label: "Timestamps", extension: "txt" },
+  { value: "srt", label: "SRT", extension: "srt" },
+  { value: "json", label: "JSON", extension: "json" },
+];
+
+/** The tabs a result offers: timed views only exist with diarization. */
+export function fileViews(mode: string): readonly { value: OutputTab; label: string; extension: string }[] {
+  return mode === "diarization" ? FILE_VIEWS : FILE_VIEWS.filter((v) => v.value === "text" || v.value === "json");
+}
+
+/** The tab to show and export: a choice the result does not offer falls back to Text. */
+export function shownView(mode: string, view: OutputTab): OutputTab {
+  return fileViews(mode).some((v) => v.value === view) ? view : "text";
+}
