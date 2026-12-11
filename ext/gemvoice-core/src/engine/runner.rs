@@ -31,6 +31,21 @@ const ERROR_HOLD: Duration = Duration::from_secs(5);
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How often a live recording is checked for a dead microphone.
+const RECORDING_POLL: Duration = Duration::from_millis(100);
+
+/// The longest the runner may sleep before a timer needs service.
+fn wait_for(phase: Phase, opening: Option<Duration>, error: Option<Duration>) -> Option<Duration> {
+    match phase {
+        Phase::Recording => Some(match opening {
+            Some(elapsed) => OPEN_TIMEOUT.saturating_sub(elapsed).min(RECORDING_POLL),
+            None => RECORDING_POLL,
+        }),
+        Phase::Error => error.map(|elapsed| ERROR_HOLD.saturating_sub(elapsed)),
+        _ => None,
+    }
+}
+
 pub(super) struct Runner {
     shared: Arc<Shared>,
     tx: Sender<Command>,
@@ -74,7 +89,11 @@ impl Runner {
 
     pub(super) fn run(mut self, rx: &Receiver<Command>) {
         loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            let received = match self.next_wait() {
+                Some(wait) => rx.recv_timeout(wait),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match received {
                 Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 // A steady stream of commands (key events) must not starve the
                 // recording deadline and error timers, so they tick after each one.
@@ -89,6 +108,12 @@ impl Runner {
         self.monitor_cancel.store(true, Ordering::Release);
         self.duck.end();
         self.recorder.discard();
+    }
+
+    /// How long the loop may sleep: `None` means block until a command
+    /// arrives (idle, transcribing and pasting have nothing to time).
+    fn next_wait(&self) -> Option<Duration> {
+        wait_for(self.machine.phase(), self.opening.map(|t| t.elapsed()), self.error_at.map(|t| t.elapsed()))
     }
 
     fn handle(&mut self, command: Command) {

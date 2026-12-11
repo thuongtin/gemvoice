@@ -186,3 +186,25 @@ proptest! {
         let _next = f.press();
     }
 }
+
+#[test]
+fn an_idle_runner_blocks_instead_of_polling() {
+    for phase in [Phase::Idle, Phase::Transcribing, Phase::Pasting, Phase::Cancelling] {
+        assert_eq!(wait_for(phase, None, None), None, "{phase:?}");
+    }
+}
+
+#[test]
+fn recording_polls_and_never_sleeps_past_the_open_deadline() {
+    assert_eq!(wait_for(Phase::Recording, None, None), Some(RECORDING_POLL));
+    let near = OPEN_TIMEOUT - Duration::from_millis(30);
+    assert_eq!(wait_for(Phase::Recording, Some(near), None), Some(Duration::from_millis(30)));
+    assert_eq!(wait_for(Phase::Recording, Some(OPEN_TIMEOUT * 2), None), Some(Duration::ZERO));
+}
+
+#[test]
+fn the_error_hold_wakes_exactly_when_it_ends() {
+    assert_eq!(wait_for(Phase::Error, None, Some(Duration::from_secs(2))), Some(ERROR_HOLD - Duration::from_secs(2)));
+    assert_eq!(wait_for(Phase::Error, None, Some(ERROR_HOLD * 2)), Some(Duration::ZERO));
+    assert_eq!(wait_for(Phase::Error, None, None), None);
+}
