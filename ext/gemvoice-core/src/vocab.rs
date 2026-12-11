@@ -270,10 +270,36 @@ impl Vocabulary {
         summary
     }
 
+    /// Enables every entry whose term matches one of `terms`, returning how
+    /// many were switched on. Used when a caller names terms explicitly.
+    pub fn enable_terms<S: AsRef<str>>(&mut self, terms: &[S]) -> usize {
+        let keys: Vec<String> = terms.iter().filter_map(|t| normalize_term(t.as_ref())).map(|t| term_key(&t)).collect();
+        let mut switched = 0;
+        for entry in self.entries.iter_mut().filter(|e| !e.enabled) {
+            if keys.contains(&term_key(&entry.term)) {
+                entry.enabled = true;
+                switched += 1;
+            }
+        }
+        switched
+    }
+
     /// The "sounds like" corrections of the enabled entries.
     pub fn corrections(&self) -> crate::sounds_like::Corrections {
+        self.corrections_with::<&str>(&[])
+    }
+
+    /// Like `corrections`, plus `extra` terms that are kept exactly as
+    /// written: a spelling of another term never rewrites them.
+    pub fn corrections_with<S: AsRef<str>>(&self, extra: &[S]) -> crate::sounds_like::Corrections {
+        let extra = sanitize(extra.iter().map(AsRef::as_ref)).terms;
+        let protected = extra.iter().map(|t| (t.as_str(), &[] as &[String]));
         crate::sounds_like::Corrections::new(
-            self.entries.iter().filter(|e| e.enabled).map(|e| (e.term.as_str(), e.sounds_like.as_slice())),
+            self.entries
+                .iter()
+                .filter(|e| e.enabled)
+                .map(|e| (e.term.as_str(), e.sounds_like.as_slice()))
+                .chain(protected),
         )
     }
 
@@ -315,6 +341,23 @@ mod tests {
         assert_eq!(vocab.search("voice").len(), 1);
         vocab.remove(&id).unwrap();
         assert_eq!(vocab.remove(&id), Err(VocabError::NotFound));
+    }
+
+    #[test]
+    fn explicit_terms_are_enabled_and_protected() {
+        let mut vocab = Vocabulary::default();
+        let acme = vocab.add("Acme", VocabSource::Manual, 1).unwrap();
+        vocab.set_sounds_like(&acme, &["Ack Me"]).unwrap();
+        let orca = vocab.add("Orca", VocabSource::Hex, 2).unwrap();
+        vocab.set_sounds_like(&orca, &["Orka"]).unwrap();
+        vocab.set_enabled(&orca, false).unwrap();
+
+        assert_eq!(vocab.enable_terms(&["orca", "Missing"]), 1);
+        assert_eq!(vocab.active_terms(), vec!["Acme", "Orca"]);
+        assert_eq!(vocab.corrections().apply("Orka and Ack Me").text, "Orca and Acme");
+
+        let kept = vocab.corrections_with(&["Ack Me"]);
+        assert_eq!(kept.apply("Orka and Ack Me").text, "Orca and Ack Me");
     }
 
     #[test]

@@ -101,11 +101,16 @@ fn run_transcribe(store: &Store, args: TranscribeArgs) -> Result<(), String> {
     let mode = if args.diarize { Mode::Diarization } else { Mode::Vocabulary };
     // Hex terms join an in-memory copy only, so their sounds-like spellings
     // correct this transcript without touching the saved vocabulary.
+    // Asking for them explicitly also re-enables any copies the saved
+    // vocabulary has switched off, and `--term` values are kept as written.
     let mut profile = store.load_vocabulary();
     if args.hex_vocab {
-        profile.import(hex_terms()?, VocabSource::Hex, now_ms());
+        let hex = hex_terms()?;
+        let names: Vec<String> = hex.iter().map(|t| t.term.clone()).collect();
+        profile.import(hex, VocabSource::Hex, now_ms());
+        profile.enable_terms(&names);
     }
-    let corrections = profile.corrections();
+    let corrections = profile.corrections_with(&args.terms);
     let mut terms = profile.active_terms();
     terms.extend(args.terms);
     let vocabulary = if mode == Mode::Vocabulary { vocab::sanitize(terms).terms } else { Vec::new() };
