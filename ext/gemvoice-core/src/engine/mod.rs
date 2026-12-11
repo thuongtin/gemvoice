@@ -32,6 +32,7 @@ use crate::platform::key_tap::KeyTap;
 use crate::platform::paste::{self, PasteOutcome};
 use crate::platform::{login, permissions};
 use crate::settings::Settings;
+use crate::sounds_like::Corrections;
 use crate::state_machine::Phase;
 use crate::storage::{Store, now_ms};
 use crate::transcribe::Outcome;
@@ -117,6 +118,10 @@ impl Shared {
 
     fn active_terms(&self) -> Vec<String> {
         lock(&self.data).vocabulary.active_terms()
+    }
+
+    fn corrections(&self) -> Corrections {
+        lock(&self.data).vocabulary.corrections()
     }
 
     fn change_settings(&self, f: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
@@ -405,9 +410,15 @@ impl Engine {
                 "duplicates": summary.duplicates,
                 "invalid": summary.invalid,
                 "over_limit": summary.over_limit,
+                "spellings_added": summary.spellings_added,
             }),
         );
         Ok(summary)
+    }
+
+    /// Replaces a term's "sounds like" spellings; returns the kept ones.
+    pub fn set_term_sounds_like(&self, id: &str, spellings: &[String]) -> Result<Vec<String>, String> {
+        self.shared.change_vocabulary(|v| v.set_sounds_like(id, spellings))?.map_err(|e| e.to_string())
     }
 
     /// Transcribes a file in the background; progress and result land in

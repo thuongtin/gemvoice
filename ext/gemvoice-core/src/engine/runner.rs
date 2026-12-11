@@ -304,6 +304,7 @@ impl Runner {
         let tx = self.tx.clone();
         let settings = self.shared.settings();
         let vocabulary = self.shared.active_terms();
+        let corrections = self.shared.corrections();
         std::thread::spawn(move || {
             let duration = duration_ms(recording.mono.len(), recording.sample_rate);
             let wav = dictation_wav(&recording.mono, recording.sample_rate);
@@ -332,7 +333,12 @@ impl Runner {
                     let started = Instant::now();
                     let transcript = client.transcribe_inline("audio/wav", wav, &options, &cancel)?;
                     let latency = started.elapsed().as_millis() as u64;
-                    Ok(Outcome::new(transcript, Mode::Vocabulary, Some(duration), latency))
+                    let mut outcome = Outcome::new(transcript, Mode::Vocabulary, Some(duration), latency);
+                    let replaced = outcome.correct(&corrections);
+                    if replaced > 0 {
+                        debug_log::event("dictation.sounds_like", json!({ "session": session, "replaced": replaced }));
+                    }
+                    Ok(outcome)
                 });
             log_result(session, &result);
             let _ = tx.send(Command::Transcribed { session, result: Box::new(result) });

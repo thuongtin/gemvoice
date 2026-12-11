@@ -13,6 +13,7 @@ use crate::gemini::cost::{AUDIO_TOKENS_PER_SECOND, PRICING};
 use crate::gemini::response::format_timestamp;
 use crate::gemini::{Client, GeminiError, MODEL, Mode, Progress, Segment, TranscribeOptions, Transcript};
 use crate::history::{EntryKind, HistoryEntry};
+use crate::sounds_like::Corrections;
 
 /// Extensions the file picker offers.
 pub const FILE_EXTENSIONS: [&str; 7] = ["wav", "m4a", "mp3", "flac", "ogg", "mp4", "mov"];
@@ -50,6 +51,20 @@ impl Outcome {
             cost_usd: PRICING.cost_usd(&usage),
             segments: transcript.segments,
         }
+    }
+
+    /// Applies "sounds like" corrections to the text and every segment;
+    /// returns how many spellings were replaced in the text.
+    pub fn correct(&mut self, corrections: &Corrections) -> usize {
+        if corrections.is_empty() {
+            return 0;
+        }
+        for segment in &mut self.segments {
+            segment.text = corrections.apply(&segment.text).text;
+        }
+        let corrected = corrections.apply(&self.text);
+        self.text = corrected.text;
+        corrected.replaced
     }
 
     /// The history record of this outcome.

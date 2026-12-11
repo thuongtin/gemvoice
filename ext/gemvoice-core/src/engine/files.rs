@@ -111,6 +111,7 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
             "languages": options.language_codes,
         }),
     );
+    let corrections = shared.corrections();
     let shared = shared.clone();
     std::thread::spawn(move || {
         let progress_shared = shared.clone();
@@ -124,7 +125,8 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
             .and_then(|key| Client::new(key.secret, ClientConfig::default()))
             .and_then(|client| transcribe_path(&client, &path, &options, &cancel, &progress));
         match result {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                let replaced = outcome.correct(&corrections);
                 debug_log::event(
                     "file.result",
                     json!({
@@ -137,6 +139,7 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
                         "audio_tokens": outcome.audio_tokens,
                         "output_tokens": outcome.output_tokens,
                         "cost_usd": outcome.cost_usd,
+                        "sounds_like_replaced": replaced,
                     }),
                 );
                 shared.record(outcome.history_entry(EntryKind::File, now_ms(), Some(name.clone())));
