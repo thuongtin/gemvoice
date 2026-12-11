@@ -5,6 +5,7 @@ import { computed, resource, Scroll, Text, View } from "nsh";
 import { GemVoice, type Entry } from "gemvoice-native";
 import { ago, clock, decibels, duration, timeOfDay, usd } from "./format";
 import { wave } from "./Hud";
+import { barOpacity, PANEL_BARS, panelBarHeight } from "./hudLayout";
 import { ICONS } from "./icons";
 import { attempt, isBusy, page, phaseTitle, prefs, status, version } from "./state";
 import { Badge, Btn, Card, Dot, Eyebrow, Heading, Icon, Keycap, Stat } from "./ui";
@@ -143,15 +144,20 @@ function MicPanel() {
         </View>
         <Text class="text-xs text-ink-3">{live() ? decibels(status().rmsDbfs) : "idle"}</Text>
       </View>
-      <View class="h-16 flex-row items-center gap-[3px]">
-        {wave().map((level) => (
-          <View
-            class="flex-1 rounded-sm bg-gem"
-            style={{
-              height: Math.round(6 + Math.min(1, level) * 58),
-              opacity: 0.35 + Math.min(1, level) * 0.6,
-            }}
-          />
+      <View class="h-16 flex-row items-center">
+        {wave().map((level, index) => (
+          <View class="flex-1 items-center">
+            <View
+              class="w-[3px] rounded-full bg-gem"
+              style={{
+                height: panelBarHeight(level),
+                opacity: live() ? barOpacity(index, PANEL_BARS) : 0.3,
+                transitionProperty: "height",
+                transitionDuration: 70,
+                transitionTimingFunction: "ease-out",
+              }}
+            />
+          </View>
         ))}
       </View>
       <View class="flex-row flex-wrap gap-1.5">

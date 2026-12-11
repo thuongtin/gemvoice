@@ -24,6 +24,10 @@ export const WAVE_BARS = 20;
 /** Shortest and tallest bar, in points. */
 export const BAR_MIN = 2;
 export const BAR_MAX = 18;
+/** Home's microphone panel keeps a longer strip (about 3 s) of thin bars, up to 52 points tall. */
+export const PANEL_BARS = 64;
+export const PANEL_BAR_MIN = 3;
+export const PANEL_BAR_MAX = 52;
 
 /** Converts Cocoa's pointer (from the primary display's bottom left, y up) to top-left screen coordinates. */
 export function flipPointer(pointer: Point, screens: Screen[]): Point | null {
@@ -102,10 +106,19 @@ export function pushLevel(history: number[], level: number, bars = WAVE_BARS): n
  * most of the height; the bars taper toward both ends of the pill.
  */
 export function barHeight(level: number, index: number, bars = WAVE_BARS): number {
-  const clean = Number.isFinite(level) ? level : 0;
-  const voiced = Math.min(1, Math.max(0, (clean - 0.2) / 0.6));
   const taper = 0.6 + 0.4 * Math.sin((Math.PI * (index + 0.5)) / bars);
-  return Math.round(BAR_MIN + (BAR_MAX - BAR_MIN) * Math.pow(voiced, 0.85) * taper);
+  return Math.round(BAR_MIN + (BAR_MAX - BAR_MIN) * voiced(level) * taper);
+}
+
+/** A bar's height in Home's microphone panel: the same noise floor as the pill, without the taper. */
+export function panelBarHeight(level: number): number {
+  return Math.round(PANEL_BAR_MIN + (PANEL_BAR_MAX - PANEL_BAR_MIN) * voiced(level));
+}
+
+/** How much of a meter level (0..1) is speech rather than room noise, eased so quiet syllables still show. */
+function voiced(level: number): number {
+  const clean = Number.isFinite(level) ? level : 0;
+  return Math.pow(Math.min(1, Math.max(0, (clean - 0.2) / 0.6)), 0.85);
 }
 
 /** Older bars fade out toward the left. */

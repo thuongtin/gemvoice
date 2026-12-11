@@ -5,7 +5,18 @@ import { computed, effect, signal, untracked, View } from "nsh";
 import { displays, Window, type WindowRef } from "nsh/desktop";
 import { GemVoice } from "gemvoice-native";
 import { HudPill } from "./HudPill";
-import { flipPointer, hudOrigin, type Point, pointerOrigin, pushLevel, type Screen, screenAt, silentWave } from "./hudLayout";
+import {
+  flipPointer,
+  hudOrigin,
+  PANEL_BARS,
+  type Point,
+  pointerOrigin,
+  pushLevel,
+  type Screen,
+  screenAt,
+  silentWave,
+  WAVE_BARS,
+} from "./hudLayout";
 import { status } from "./state";
 
 /** The window is larger than the pill so its shadow has room. */
@@ -54,9 +65,9 @@ const placement = computed(() => {
   return untracked(() => originFor(position, screens, pointer()));
 });
 
-/** The rolling input levels, oldest first: kept while recording or testing the microphone, for the
- * pill and Home's microphone panel. */
-export const wave = signal<number[]>(silentWave());
+/** The rolling input levels, oldest first: kept while recording or testing the microphone, for
+ * Home's microphone panel (all of them) and the pill (the newest `WAVE_BARS`). Flat while idle. */
+export const wave = signal<number[]>(silentWave(PANEL_BARS));
 
 export function Hud() {
   const win = signal<WindowRef | null>(null);
@@ -85,9 +96,9 @@ export function Hud() {
   effect(() => {
     const s = status();
     const now = s.phase === "recording" || s.monitoring;
-    if (now && !listening) wave.set(silentWave());
+    if (now !== listening) wave.set(silentWave(PANEL_BARS));
     listening = now;
-    if (now) wave.set(pushLevel(untracked(wave), s.level));
+    if (now) wave.set(pushLevel(untracked(wave), s.level, PANEL_BARS));
   });
 
   return (
@@ -106,7 +117,7 @@ export function Hud() {
       ref={(node: WindowRef) => win.set(node)}
     >
       <View class="flex-1 items-center justify-center">
-        <HudPill phase={status().phase} wave={wave()} elapsedMs={status().elapsedMs} error={status().error ?? null} />
+        <HudPill phase={status().phase} wave={wave().slice(-WAVE_BARS)} elapsedMs={status().elapsedMs} error={status().error ?? null} />
       </View>
     </Window>
   );

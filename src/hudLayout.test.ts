@@ -6,6 +6,9 @@ import {
   barOpacity,
   flipPointer,
   hudOrigin,
+  PANEL_BAR_MAX,
+  PANEL_BAR_MIN,
+  panelBarHeight,
   pointerOrigin,
   processingHeight,
   pushLevel,
@@ -77,6 +80,14 @@ describe("hud layout", () => {
     expect(barHeight(0.75, middle)).toBeGreaterThan(barHeight(0.45, middle));
     expect(barHeight(1, 0)).toBeLessThan(barHeight(1, middle));
     expect(barHeight(Number.NaN, middle)).toBe(BAR_MIN);
+  });
+
+  test("the panel's bars share the noise floor and use their own range", () => {
+    expect(panelBarHeight(0)).toBe(PANEL_BAR_MIN);
+    expect(panelBarHeight(0.15)).toBe(PANEL_BAR_MIN);
+    expect(panelBarHeight(1)).toBe(PANEL_BAR_MAX);
+    expect(panelBarHeight(0.75)).toBeGreaterThan(panelBarHeight(0.45));
+    expect(panelBarHeight(Number.NaN)).toBe(PANEL_BAR_MIN);
   });
 
   test("older bars fade and the resting shape stays in range", () => {
