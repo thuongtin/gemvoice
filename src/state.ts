@@ -1,0 +1,114 @@
+// App-wide reactive state: the engine's status signal, the prefs and a transient notice line.
+
+import { computed, signal } from "nsh";
+import { GemVoice, type Prefs, type Status } from "gemvoice-native";
+import { errorText } from "./format";
+
+/** The status shown until the engine's signal arrives. */
+export const EMPTY_STATUS: Status = {
+  version: -1,
+  phase: "idle",
+  elapsedMs: 0,
+  rmsDbfs: -100,
+  peakDbfs: -100,
+  level: 0,
+  capturingHotkey: false,
+  monitoring: false,
+  device: null,
+  error: null,
+  message: null,
+  hotkeyLabel: "F18",
+  keyTapActive: false,
+  showHud: true,
+  latest: null,
+  historyCount: 0,
+  totalCostUsd: 0,
+  vocabularyActive: 0,
+  vocabularyTotal: 0,
+  file: { running: false, sourceName: null, progress: null, error: null, result: null },
+};
+
+const live = signal<{ read: () => Status } | null>(null);
+
+/** The engine's live status (reactive). */
+export const status = computed(() => live()?.read() ?? EMPTY_STATUS);
+
+/** The engine's change counter: lists and prefs reload when it moves, not on every meter tick. */
+export const version = computed(() => status().version);
+
+/** The pages of the sidebar. */
+export type Page = "home" | "history" | "vocabulary" | "file" | "settings";
+
+/** The page the main window shows. */
+export const page = signal<Page>("home");
+
+/** A one-line message from the UI itself (a failed save, a finished import). */
+export const notice = signal<{ text: string; error: boolean } | null>(null);
+
+/** Shows `text` in the notice line. */
+export function inform(text: string): void {
+  notice.set({ text, error: false });
+}
+
+/** Shows what a failed native call threw in the notice line. */
+export function fail(error: unknown): void {
+  notice.set({ text: errorText(error), error: true });
+}
+
+/** Runs a native call, sending what it throws to the notice line; `undefined` when it threw. */
+export function attempt<T>(call: () => T): T | undefined {
+  try {
+    return call();
+  } catch (error) {
+    fail(error);
+    return undefined;
+  }
+}
+
+/** Connects to the engine's status signal once. */
+export function connect(): void {
+  if (live() !== null) return;
+  GemVoice.status()
+    .then((read) => live.set({ read }))
+    .catch(fail);
+}
+
+/** The saved preferences, reloaded whenever the engine changes. */
+export const prefs = computed<Prefs | null>(() => {
+  version();
+  try {
+    return GemVoice.prefs();
+  } catch {
+    return null;
+  }
+});
+
+/** Saves `patch` over the current preferences; the engine normalizes and returns them. */
+export function updatePrefs(patch: Partial<Prefs>): void {
+  const current = prefs();
+  if (current === null) return;
+  attempt(() => GemVoice.savePrefs({ ...current, ...patch }));
+}
+
+/** Whether the main dictation button should read Stop. */
+export function isBusy(phase: string): boolean {
+  return phase === "recording" || phase === "transcribing" || phase === "pasting";
+}
+
+/** A short title for a dictation phase. */
+export function phaseTitle(phase: string): string {
+  switch (phase) {
+    case "recording":
+      return "Recording";
+    case "transcribing":
+      return "Transcribing";
+    case "pasting":
+      return "Pasting";
+    case "cancelling":
+      return "Cancelling";
+    case "error":
+      return "Error";
+    default:
+      return "Ready";
+  }
+}
