@@ -13,7 +13,9 @@ custom vocabulary or with timestamps and speaker labels.
 ## Features
 
 - **Dictation**: global shortcut (any key combo, F18 by default) in Hold or
-  Toggle mode, Esc cancels. A floating pill HUD shows the live level and timer.
+  Toggle mode, Esc cancels. A floating pill HUD opens on the display under the pointer and shows a
+  rolling waveform with a timer while recording, then a spinner while
+  transcribing and pasting.
 - **Smart paste**: pastes with Cmd+V into the focused field (checked through
   Accessibility), restores the previous clipboard afterwards, falls back to
   copy only, and offers "Paste last" from the app, menu bar and history.
