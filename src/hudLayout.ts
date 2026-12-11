@@ -1,0 +1,88 @@
+// Pure geometry and waveform math for the floating HUD (no native calls, so they are unit tested headless).
+
+/** A rectangle in top-left screen coordinates, as `displays()` reports them. */
+export interface Rect {
+  origin: { x: number; y: number };
+  size: { width: number; height: number };
+}
+
+/** The parts of a display the HUD needs. */
+export interface Screen {
+  bounds: Rect;
+  visibleBounds: Rect;
+  primary: boolean;
+}
+
+/** A point on the screen. */
+export interface Point {
+  x: number;
+  y: number;
+}
+
+/** Bars in the waveform; at the 50 ms status pump they hold about 1.3 s of sound. */
+export const WAVE_BARS = 26;
+/** Shortest and tallest bar, in points. */
+export const BAR_MIN = 3;
+export const BAR_MAX = 26;
+
+/** Converts Cocoa's pointer (from the primary display's bottom left, y up) to top-left screen coordinates. */
+export function flipPointer(pointer: Point, screens: Screen[]): Point | null {
+  const primary = screens.find((s) => s.primary) ?? screens[0];
+  if (!primary || !Number.isFinite(pointer.x) || !Number.isFinite(pointer.y)) return null;
+  return { x: pointer.x, y: primary.bounds.origin.y + primary.bounds.size.height - pointer.y };
+}
+
+/** The display under `point`, else the primary one, else the first. */
+export function screenAt(screens: Screen[], point: Point | null): Screen | undefined {
+  const inside = (r: Rect, p: Point) =>
+    p.x >= r.origin.x && p.x < r.origin.x + r.size.width && p.y >= r.origin.y && p.y < r.origin.y + r.size.height;
+  const hit = point ? screens.find((s) => inside(s.bounds, point)) : undefined;
+  return hit ?? screens.find((s) => s.primary) ?? screens[0];
+}
+
+/** Where a window of `size` sits: centered, `gap` above the bottom of the display's visible area. */
+export function hudOrigin(screen: Screen | undefined, size: { width: number; height: number }, gap: number): Point {
+  if (!screen) return { x: 0, y: 0 };
+  const area = screen.visibleBounds;
+  return {
+    x: Math.round(area.origin.x + (area.size.width - size.width) / 2),
+    y: Math.round(area.origin.y + area.size.height - size.height - gap),
+  };
+}
+
+/** A silent waveform. */
+export function silentWave(bars = WAVE_BARS): number[] {
+  return new Array<number>(bars).fill(0);
+}
+
+/** The waveform after one more reading: the newest level enters on the right and the oldest leaves on the left. */
+export function pushLevel(history: number[], level: number, bars = WAVE_BARS): number[] {
+  const clean = Number.isFinite(level) ? Math.min(1, Math.max(0, level)) : 0;
+  const next = [...history, clean];
+  if (next.length >= bars) return next.slice(next.length - bars);
+  return [...silentWave(bars - next.length), ...next];
+}
+
+/**
+ * A bar's height for a meter level (0..1 over -60..0 dBFS). Room noise
+ * (below about -48 dBFS) stays flat and speech (-35 to -12 dBFS) fills
+ * most of the height; the bars taper toward both ends of the pill.
+ */
+export function barHeight(level: number, index: number, bars = WAVE_BARS): number {
+  const clean = Number.isFinite(level) ? level : 0;
+  const voiced = Math.min(1, Math.max(0, (clean - 0.2) / 0.6));
+  const taper = 0.6 + 0.4 * Math.sin((Math.PI * (index + 0.5)) / bars);
+  return Math.round(BAR_MIN + (BAR_MAX - BAR_MIN) * Math.pow(voiced, 0.85) * taper);
+}
+
+/** Older bars fade out toward the left. */
+export function barOpacity(index: number, bars = WAVE_BARS): number {
+  if (bars <= 1) return 1;
+  return Math.round((0.3 + (0.7 * index) / (bars - 1)) * 100) / 100;
+}
+
+/** The resting shape the bars take while the transcript is on its way: a gentle double hump. */
+export function processingHeight(index: number, bars = WAVE_BARS): number {
+  const wave = 0.5 + 0.5 * Math.sin((2 * Math.PI * 2 * index) / bars - Math.PI / 2);
+  return Math.round(BAR_MIN + (BAR_MAX * 0.45 - BAR_MIN) * wave);
+}
