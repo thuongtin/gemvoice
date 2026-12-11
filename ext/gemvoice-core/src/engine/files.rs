@@ -1,0 +1,134 @@
+//! Background file transcription for the Transcribe File screen.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::Serialize;
+
+use super::{Shared, lock};
+use crate::gemini::{Client, ClientConfig, GeminiError, Mode, TranscribeOptions};
+use crate::history::EntryKind;
+use crate::keychain;
+use crate::storage::now_ms;
+use crate::transcribe::{FILE_EXTENSIONS, Outcome, to_srt, to_text, transcribe_path};
+
+/// A finished file transcription in every export format.
+#[derive(Debug, Clone, Serialize)]
+pub struct FileResult {
+    pub source_name: String,
+    pub mode: &'static str,
+    pub text: String,
+    /// Timestamped plain text (equal to `text` without timings).
+    pub timed_text: String,
+    pub srt: String,
+    pub json: String,
+    pub language_code: Option<String>,
+    pub duration_ms: u64,
+    pub latency_ms: u64,
+    pub audio_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub segments: usize,
+}
+
+impl FileResult {
+    fn new(source_name: String, outcome: &Outcome) -> FileResult {
+        FileResult {
+            source_name,
+            mode: outcome.mode.as_str(),
+            text: outcome.text.clone(),
+            timed_text: to_text(outcome),
+            srt: to_srt(outcome),
+            json: serde_json::to_string_pretty(outcome).unwrap_or_default(),
+            language_code: outcome.language_code.clone(),
+            duration_ms: outcome.duration_ms,
+            latency_ms: outcome.latency_ms,
+            audio_tokens: outcome.audio_tokens,
+            output_tokens: outcome.output_tokens,
+            cost_usd: outcome.cost_usd,
+            segments: outcome.segments.len(),
+        }
+    }
+}
+
+/// State of the file job.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FileView {
+    pub running: bool,
+    pub source_name: Option<String>,
+    pub progress: Option<String>,
+    pub error: Option<String>,
+    pub result: Option<FileResult>,
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| "audio".to_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Checks `path` and starts the job on its own thread.
+pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(), String> {
+    let path = PathBuf::from(path);
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if !FILE_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!("Unsupported file type. Use one of: {}", FILE_EXTENSIONS.join(", ")));
+    }
+    if !path.is_file() {
+        return Err("The file does not exist".into());
+    }
+    if lock(&shared.view).file.running {
+        return Err("A file is already being transcribed".into());
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    *lock(&shared.file_cancel) = cancel.clone();
+    let name = file_name(&path);
+    shared.update_view(|v| {
+        v.file = FileView {
+            running: true,
+            source_name: Some(name.clone()),
+            progress: Some("Starting".into()),
+            error: None,
+            result: None,
+        };
+    });
+    let mode = if diarize { Mode::Diarization } else { Mode::Vocabulary };
+    let settings = shared.settings();
+    let options = TranscribeOptions {
+        mode,
+        vocabulary: if diarize { Vec::new() } else { shared.active_terms() },
+        language_codes: settings.language_codes,
+        smart: settings.smart_formatting && !diarize,
+    };
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let progress_shared = shared.clone();
+        let progress = move |step: &str| {
+            let step = step.to_owned();
+            progress_shared.update_view(|v| v.file.progress = Some(step));
+        };
+        let result = keychain::resolve()
+            .ok_or(GeminiError::MissingKey)
+            .and_then(|key| Client::new(key.secret, ClientConfig::default()))
+            .and_then(|client| transcribe_path(&client, &path, &options, &cancel, &progress));
+        match result {
+            Ok(outcome) => {
+                shared.record(outcome.history_entry(EntryKind::File, now_ms(), Some(name.clone())));
+                let result = FileResult::new(name, &outcome);
+                shared.update_view(|v| {
+                    v.file.running = false;
+                    v.file.progress = None;
+                    v.file.result = Some(result);
+                });
+            }
+            Err(e) => {
+                let message = if cancel.load(Ordering::SeqCst) { "Cancelled".to_owned() } else { e.to_string() };
+                shared.update_view(|v| {
+                    v.file.running = false;
+                    v.file.progress = None;
+                    v.file.error = Some(message);
+                });
+            }
+        }
+    });
+    Ok(())
+}

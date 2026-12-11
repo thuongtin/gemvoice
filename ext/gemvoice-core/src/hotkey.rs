@@ -216,14 +216,43 @@ impl Matcher {
     }
 }
 
-/// The hotkey a key press would record (capture mode); `None` for Escape
-/// (cancels capture) and lone modifier keys.
-pub fn capture(input: KeyInput) -> Option<Hotkey> {
-    match input {
-        KeyInput::Down { code, modifiers, .. } if code != KEY_ESCAPE && !is_modifier_key(code) => {
-            Some(Hotkey { key_code: Some(code), modifiers })
+/// Result of one event while recording a new hotkey.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureStep {
+    Pending,
+    Done(Hotkey),
+    Cancelled,
+}
+
+/// Records a new hotkey from the next key press. A key with modifiers is
+/// taken on key down; pressing and releasing modifiers alone records a
+/// modifiers-only hotkey (Hex style `Option`); Escape cancels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capture {
+    peak: Modifiers,
+}
+
+impl Capture {
+    pub fn feed(&mut self, input: KeyInput) -> CaptureStep {
+        match input {
+            KeyInput::Down { code: KEY_ESCAPE, .. } => CaptureStep::Cancelled,
+            KeyInput::Down { code, modifiers, .. } if !is_modifier_key(code) => {
+                CaptureStep::Done(Hotkey { key_code: Some(code), modifiers })
+            }
+            KeyInput::Flags { modifiers } if modifiers.is_empty() && !self.peak.is_empty() => {
+                CaptureStep::Done(Hotkey { key_code: None, modifiers: std::mem::take(&mut self.peak) })
+            }
+            KeyInput::Flags { modifiers } => {
+                self.peak = Modifiers {
+                    command: self.peak.command || modifiers.command,
+                    option: self.peak.option || modifiers.option,
+                    control: self.peak.control || modifiers.control,
+                    shift: self.peak.shift || modifiers.shift,
+                };
+                CaptureStep::Pending
+            }
+            _ => CaptureStep::Pending,
         }
-        _ => None,
     }
 }
 
@@ -265,8 +294,13 @@ mod tests {
     fn labels_and_capture() {
         assert_eq!(Hotkey::f18().label(), "F18");
         assert_eq!(Hotkey { key_code: Some(49), modifiers: OPT }.label(), "Option+Space");
-        assert_eq!(capture(KeyInput::Down { code: KEY_ESCAPE, modifiers: OPT, repeat: false }), None);
-        assert_eq!(capture(KeyInput::Down { code: KEY_F18, modifiers: Modifiers::NONE, repeat: false }), Some(Hotkey::f18()));
+        let mut c = Capture::default();
+        assert_eq!(c.feed(KeyInput::Down { code: KEY_ESCAPE, modifiers: OPT, repeat: false }), CaptureStep::Cancelled);
+        assert_eq!(c.feed(KeyInput::Down { code: KEY_F18, modifiers: Modifiers::NONE, repeat: false }), CaptureStep::Done(Hotkey::f18()));
+        let both = Modifiers { command: true, ..OPT };
+        assert_eq!(c.feed(KeyInput::Flags { modifiers: OPT }), CaptureStep::Pending);
+        assert_eq!(c.feed(KeyInput::Flags { modifiers: both }), CaptureStep::Pending);
+        assert_eq!(c.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), CaptureStep::Done(Hotkey { key_code: None, modifiers: both }));
         assert!(!Hotkey { key_code: None, modifiers: Modifiers::NONE }.is_valid());
     }
 

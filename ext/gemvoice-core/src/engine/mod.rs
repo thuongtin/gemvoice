@@ -1,0 +1,491 @@
+//! The app engine: dictation (hotkey, recorder, Gemini, paste), file
+//! transcription and the persisted data, behind a synchronous API the
+//! native bridge exposes to the UI.
+//!
+//! One dictation thread ([`runner`]) owns the state machine; every other
+//! call only reads or edits shared data. Each change bumps [`Engine::version`]
+//! so the UI knows when to take a new [`Snapshot`].
+
+mod files;
+mod runner;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use serde::Serialize;
+
+pub use files::{FileResult, FileView};
+
+use crate::gemini::{Client, ClientConfig, GeminiError};
+use crate::hex_import;
+use crate::history::{History, HistoryEntry};
+use crate::hotkey::KeyInput;
+use crate::keychain::{self, KeySource};
+use crate::platform::audio::{Levels, MicInfo, Recorder, list_inputs};
+use crate::platform::key_tap::KeyTap;
+use crate::platform::paste::{self, PasteOutcome};
+use crate::platform::{login, permissions};
+use crate::settings::Settings;
+use crate::state_machine::Phase;
+use crate::storage::{Store, now_ms};
+use crate::transcribe::Outcome;
+use crate::vocab::{ImportSummary, MAX_TERMS, VocabEntry, VocabSource, Vocabulary};
+
+/// Messages for the dictation thread.
+enum Command {
+    Key(KeyInput),
+    Start,
+    Stop,
+    Toggle,
+    Cancel,
+    Transcribed { session: u64, result: Box<Result<Outcome, GeminiError>> },
+    Pasted { session: u64, outcome: PasteOutcome },
+    SettingsChanged,
+    CaptureHotkey(bool),
+    Monitor(bool),
+    Shutdown,
+}
+
+/// Live dictation state.
+#[derive(Debug, Clone)]
+struct View {
+    phase: Phase,
+    session: u64,
+    recording_started: Option<Instant>,
+    capturing_hotkey: bool,
+    monitoring: bool,
+    device: Option<String>,
+    error: Option<String>,
+    message: Option<String>,
+    file: FileView,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        View {
+            phase: Phase::Idle,
+            session: 0,
+            recording_started: None,
+            capturing_hotkey: false,
+            monitoring: false,
+            device: None,
+            error: None,
+            message: None,
+            file: FileView::default(),
+        }
+    }
+}
+
+struct Data {
+    settings: Settings,
+    history: History,
+    vocabulary: Vocabulary,
+}
+
+struct Shared {
+    store: Store,
+    data: Mutex<Data>,
+    view: Mutex<View>,
+    version: AtomicU64,
+    levels: Arc<Levels>,
+    file_cancel: Mutex<Arc<AtomicBool>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Shared {
+    fn bump(&self) {
+        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn update_view(&self, f: impl FnOnce(&mut View)) {
+        f(&mut lock(&self.view));
+        self.bump();
+    }
+
+    fn settings(&self) -> Settings {
+        lock(&self.data).settings.clone()
+    }
+
+    fn active_terms(&self) -> Vec<String> {
+        lock(&self.data).vocabulary.active_terms()
+    }
+
+    fn change_settings(&self, f: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+        let mut data = lock(&self.data);
+        let mut next = data.settings.clone();
+        f(&mut next);
+        let next = next.normalized();
+        self.store.save_settings(&next).map_err(|e| format!("Could not save settings: {e}"))?;
+        data.settings = next.clone();
+        drop(data);
+        self.bump();
+        Ok(next)
+    }
+
+    fn change_vocabulary<T>(&self, f: impl FnOnce(&mut Vocabulary) -> T) -> Result<T, String> {
+        let mut data = lock(&self.data);
+        let mut next = data.vocabulary.clone();
+        let out = f(&mut next);
+        self.store.save_vocabulary(&next).map_err(|e| format!("Could not save the vocabulary: {e}"))?;
+        data.vocabulary = next;
+        drop(data);
+        self.bump();
+        Ok(out)
+    }
+
+    fn change_history<T>(&self, f: impl FnOnce(&mut History, usize) -> T) -> Result<T, String> {
+        let mut data = lock(&self.data);
+        let limit = data.settings.history_limit;
+        let mut next = data.history.clone();
+        let out = f(&mut next, limit);
+        self.store.save_history(&next).map_err(|e| format!("Could not save history: {e}"))?;
+        data.history = next;
+        drop(data);
+        self.bump();
+        Ok(out)
+    }
+
+    fn record(&self, entry: HistoryEntry) {
+        if let Err(e) = self.change_history(|h, limit| h.push(entry, limit)) {
+            self.update_view(|v| v.message = Some(e));
+        }
+    }
+}
+
+/// What the UI renders.
+#[derive(Debug, Clone, Serialize)]
+pub struct Snapshot {
+    pub version: u64,
+    pub phase: &'static str,
+    pub elapsed_ms: u64,
+    pub rms_dbfs: f32,
+    pub peak_dbfs: f32,
+    pub capturing_hotkey: bool,
+    pub monitoring: bool,
+    pub device: Option<String>,
+    pub error: Option<String>,
+    pub message: Option<String>,
+    pub hotkey_label: String,
+    pub key_tap_active: bool,
+    pub show_hud: bool,
+    pub latest: Option<HistoryEntry>,
+    pub history_count: usize,
+    pub total_cost_usd: f64,
+    pub vocabulary_active: usize,
+    pub vocabulary_total: usize,
+    pub file: FileView,
+}
+
+/// Where the API key comes from, masked.
+#[derive(Debug, Clone, Serialize)]
+pub struct KeyStatus {
+    pub source: Option<&'static str>,
+    pub masked: Option<String>,
+}
+
+/// The running engine; dropping it stops the threads.
+pub struct Engine {
+    shared: Arc<Shared>,
+    commands: Sender<Command>,
+    tap: KeyTap,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine").field("tap", &self.tap).finish_non_exhaustive()
+    }
+}
+
+impl Engine {
+    /// Loads the data in `store` and starts the dictation and key threads.
+    pub fn start(store: Store) -> Engine {
+        let recorder = Recorder::new();
+        let data = Data {
+            settings: store.load_settings(),
+            history: store.load_history(),
+            vocabulary: store.load_vocabulary(),
+        };
+        let shared = Arc::new(Shared {
+            store,
+            data: Mutex::new(data),
+            view: Mutex::new(View::default()),
+            version: AtomicU64::new(1),
+            levels: recorder.levels().clone(),
+            file_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+        });
+        let (tx, rx) = mpsc::channel();
+        let runner = runner::Runner::new(shared.clone(), tx.clone(), recorder);
+        let thread = std::thread::Builder::new()
+            .name("gemvoice-dictation".into())
+            .spawn(move || runner.run(&rx))
+            .ok();
+        let key_tx = Mutex::new(tx.clone());
+        let tap = KeyTap::start(Arc::new(move |input| {
+            let _ = lock(&key_tx).send(Command::Key(input));
+        }));
+        Engine { shared, commands: tx, tap, thread }
+    }
+
+    fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    /// Increases on every change.
+    pub fn version(&self) -> u64 {
+        self.shared.version.load(Ordering::SeqCst)
+    }
+
+    /// The current state with live levels.
+    pub fn snapshot(&self) -> Snapshot {
+        let view = lock(&self.shared.view).clone();
+        let data = lock(&self.shared.data);
+        let levels = &self.shared.levels;
+        let live = view.phase == Phase::Recording || view.monitoring;
+        Snapshot {
+            version: self.version(),
+            phase: view.phase.as_str(),
+            elapsed_ms: view.recording_started.map_or(0, |t| t.elapsed().as_millis() as u64),
+            rms_dbfs: if live { levels.rms_dbfs() } else { crate::wav::FLOOR_DBFS },
+            peak_dbfs: if live { levels.peak_dbfs() } else { crate::wav::FLOOR_DBFS },
+            capturing_hotkey: view.capturing_hotkey,
+            monitoring: view.monitoring,
+            device: view.device,
+            error: view.error,
+            message: view.message,
+            hotkey_label: data.settings.hotkey.label(),
+            key_tap_active: self.tap.is_active(),
+            show_hud: data.settings.show_hud,
+            latest: data.history.entries.first().cloned(),
+            history_count: data.history.entries.len(),
+            total_cost_usd: data.history.total_cost(),
+            vocabulary_active: data.vocabulary.entries.iter().filter(|e| e.enabled).count(),
+            vocabulary_total: data.vocabulary.entries.len(),
+            file: view.file,
+        }
+    }
+
+    /// Starts recording (as the hotkey would).
+    pub fn start_dictation(&self) {
+        self.send(Command::Start);
+    }
+
+    /// Stops recording and transcribes.
+    pub fn stop_dictation(&self) {
+        self.send(Command::Stop);
+    }
+
+    /// Starts or stops.
+    pub fn toggle_dictation(&self) {
+        self.send(Command::Toggle);
+    }
+
+    /// Cancels recording or transcription, or dismisses an error.
+    pub fn cancel_dictation(&self) {
+        self.send(Command::Cancel);
+    }
+
+    /// Clears the status message.
+    pub fn dismiss_message(&self) {
+        self.shared.update_view(|v| v.message = None);
+    }
+
+    /// The saved settings.
+    pub fn settings(&self) -> Settings {
+        self.shared.settings()
+    }
+
+    /// Saves `settings` (normalized); returns what was stored.
+    pub fn update_settings(&self, settings: Settings) -> Result<Settings, String> {
+        let saved = self.shared.change_settings(|s| *s = settings)?;
+        self.send(Command::SettingsChanged);
+        Ok(saved)
+    }
+
+    /// The next key combination pressed becomes the hotkey (Esc aborts).
+    pub fn capture_hotkey(&self, on: bool) {
+        self.send(Command::CaptureHotkey(on));
+    }
+
+    /// Keeps the microphone open for the level meter while idle.
+    pub fn set_monitor(&self, on: bool) {
+        self.send(Command::Monitor(on));
+    }
+
+    /// History entries matching `query`, newest first.
+    pub fn history(&self, query: &str) -> Vec<HistoryEntry> {
+        lock(&self.shared.data).history.search(query).into_iter().cloned().collect()
+    }
+
+    /// Deletes one history entry.
+    pub fn delete_history(&self, id: &str) -> Result<bool, String> {
+        self.shared.change_history(|h, _| h.remove(id))
+    }
+
+    /// Deletes every history entry.
+    pub fn clear_history(&self) -> Result<(), String> {
+        self.shared.change_history(|h, _| h.entries.clear())
+    }
+
+    /// Puts `text` on the clipboard.
+    pub fn copy_text(&self, text: &str) -> bool {
+        paste::copy(text)
+    }
+
+    /// Pastes the most recent transcript into the focused app.
+    pub fn paste_last(&self) -> Result<(), String> {
+        let text = lock(&self.shared.data)
+            .history
+            .last_transcript()
+            .map(str::to_owned)
+            .ok_or_else(|| "There is no transcript yet".to_owned())?;
+        let settings = self.settings();
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let outcome = paste::deliver(&text, true, settings.restore_clipboard);
+            let message = match outcome {
+                PasteOutcome::Pasted => "Pasted the last transcript",
+                PasteOutcome::Copied => "Copied the last transcript; allow Accessibility to paste",
+                PasteOutcome::Failed => "Could not use the clipboard",
+            };
+            shared.update_view(|v| v.message = Some(message.into()));
+        });
+        Ok(())
+    }
+
+    /// Vocabulary entries matching `query`.
+    pub fn vocabulary(&self, query: &str) -> Vec<VocabEntry> {
+        lock(&self.shared.data).vocabulary.search(query).into_iter().cloned().collect()
+    }
+
+    /// The vocabulary limit of the API.
+    pub fn vocabulary_limit(&self) -> usize {
+        MAX_TERMS
+    }
+
+    /// Adds a term; returns its id.
+    pub fn add_term(&self, term: &str) -> Result<String, String> {
+        self.shared
+            .change_vocabulary(|v| v.add(term, VocabSource::Manual, now_ms()))?
+            .map_err(|e| e.to_string())
+    }
+
+    /// Renames a term.
+    pub fn rename_term(&self, id: &str, term: &str) -> Result<(), String> {
+        self.shared.change_vocabulary(|v| v.rename(id, term))?.map_err(|e| e.to_string())
+    }
+
+    /// Enables or disables a term.
+    pub fn set_term_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        self.shared.change_vocabulary(|v| v.set_enabled(id, enabled))?.map_err(|e| e.to_string())
+    }
+
+    /// Removes a term.
+    pub fn remove_term(&self, id: &str) -> Result<(), String> {
+        self.shared.change_vocabulary(|v| v.remove(id))?.map_err(|e| e.to_string())
+    }
+
+    /// Imports the vocabulary of Hex (read-only access to its settings file).
+    pub fn import_hex(&self) -> Result<ImportSummary, String> {
+        let path = hex_import::default_path().ok_or_else(|| "No home directory".to_owned())?;
+        let hex = hex_import::read(&path).map_err(|e| e.to_string())?;
+        self.shared.change_vocabulary(|v| v.import(hex.terms, VocabSource::Hex, now_ms()))
+    }
+
+    /// Transcribes a file in the background; progress and result land in
+    /// [`Snapshot::file`].
+    pub fn transcribe_file(&self, path: &str, diarize: bool) -> Result<(), String> {
+        files::start(&self.shared, path, diarize)
+    }
+
+    /// Cancels the running file transcription.
+    pub fn cancel_file(&self) {
+        lock(&self.shared.file_cancel).store(true, Ordering::SeqCst);
+    }
+
+    /// Checks the API key against the model endpoint.
+    pub fn test_connection(&self) -> Result<String, String> {
+        let key = keychain::resolve().ok_or_else(|| GeminiError::MissingKey.to_string())?;
+        let client = Client::new(key.secret, ClientConfig::default()).map_err(|e| e.to_string())?;
+        client.test_connection().map(|name| format!("Connected: {name}")).map_err(|e| e.to_string())
+    }
+
+    /// Where the key comes from (never the key itself).
+    pub fn key_status(&self) -> KeyStatus {
+        match keychain::resolve() {
+            Some(key) => KeyStatus {
+                source: Some(match key.source {
+                    KeySource::Keychain => "keychain",
+                    KeySource::Environment => "environment",
+                }),
+                masked: Some(keychain::mask(&key.secret)),
+            },
+            None => KeyStatus { source: None, masked: None },
+        }
+    }
+
+    /// Validates and stores the key in the Keychain; returns it masked.
+    pub fn save_key(&self, raw: &str) -> Result<String, String> {
+        let masked = keychain::save(raw).map_err(|e| e.to_string())?;
+        self.shared.bump();
+        Ok(masked)
+    }
+
+    /// Removes the key from the Keychain.
+    pub fn clear_key(&self) -> Result<(), String> {
+        keychain::clear().map_err(|e| e.to_string())?;
+        self.shared.bump();
+        Ok(())
+    }
+
+    /// Current privacy permissions.
+    pub fn permissions(&self) -> permissions::Permissions {
+        permissions::check()
+    }
+
+    /// Opens a System Settings pane (`microphone`, `accessibility`,
+    /// `input_monitoring`), first asking macOS where a prompt exists.
+    pub fn open_permission(&self, pane: &str) -> Result<(), String> {
+        let pane = permissions::Pane::parse(pane).ok_or_else(|| format!("Unknown pane {pane}"))?;
+        match pane {
+            permissions::Pane::Microphone => permissions::request_microphone(),
+            permissions::Pane::InputMonitoring => {
+                permissions::request_input_monitoring();
+            }
+            permissions::Pane::Accessibility => {}
+        }
+        permissions::open(pane).map_err(|e| e.to_string())
+    }
+
+    /// Input devices, default first.
+    pub fn microphones(&self) -> Vec<MicInfo> {
+        list_inputs()
+    }
+
+    /// Whether the app starts at login.
+    pub fn launch_at_login(&self) -> bool {
+        login::enabled()
+    }
+
+    /// Registers or unregisters the login item and saves the choice.
+    pub fn set_launch_at_login(&self, enable: bool) -> Result<(), String> {
+        login::set_enabled(enable)?;
+        self.shared.change_settings(|s| s.launch_at_login = enable).map(|_| ())
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.cancel_file();
+        self.send(Command::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}

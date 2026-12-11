@@ -4,5 +4,6 @@
 pub mod audio;
 pub mod ducking;
 pub mod key_tap;
+pub mod login;
 pub mod paste;
 pub mod permissions;

@@ -32,7 +32,7 @@ pub enum PasteMethod {
 pub struct Settings {
     pub hotkey: Hotkey,
     pub hotkey_mode: HotkeyMode,
-    /// Input device name; `None` is the system default.
+    /// Input device id (from the microphone list); `None` is the system default.
     pub microphone: Option<String>,
     pub paste_method: PasteMethod,
     pub restore_clipboard: bool,
