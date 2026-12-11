@@ -28,7 +28,7 @@ extern "C" fn on_sigterm(_: libc::c_int) {
 pub fn on_terminate(cleanup: impl FnOnce() + Send + 'static) {
     INSTALL.call_once(|| {
         if let Err(error) = install(Box::new(cleanup)) {
-            crate::debug_log::event("app.sigterm_unavailable", serde_json::json!({ "error": error.to_string() }));
+            crate::debug_log::event("app.sigterm_unavailable", serde_json::json!({ "errno": error.raw_os_error() }));
         }
     });
 }
