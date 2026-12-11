@@ -102,6 +102,10 @@ impl Ducker {
         let worker = std::thread::Builder::new().name("gemvoice-volume".into()).spawn(move || {
             journal.recover(output_volume, set_output_volume);
             for (percent, lease) in rx {
+                // An interrupted duck that is still unresolved is retried first.
+                if journal.pending() {
+                    journal.recover(output_volume, set_output_volume);
+                }
                 run_lease(percent, lease, &journal, output_volume, set_output_volume);
             }
         });
@@ -143,7 +147,9 @@ fn run_lease(
     mut set: impl FnMut(u8) -> bool,
 ) {
     let active = || lease.try_recv() == Err(TryRecvError::Empty);
-    if active()
+    // Never overwrite the note of an interrupted duck: it holds the volume to restore.
+    if !journal.pending()
+        && active()
         && let Some(saved) = read()
         && active()
     {
@@ -271,6 +277,17 @@ mod tests {
         assert!(journal.pending());
         journal.recover(|| Some(24), |_| true);
         assert!(!journal.pending());
+    }
+
+    #[test]
+    fn a_lease_never_overwrites_an_unresolved_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::at(dir.path().join("duck.txt"));
+        journal.write(80, 24);
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        run_lease(30, rx, &journal, || panic!("never read"), |_| panic!("never set"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("duck.txt")).unwrap(), "80 24");
     }
 
     #[test]
