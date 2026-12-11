@@ -52,11 +52,17 @@ and the app icon.
 - **Settings**: API key in the Keychain (falls back to `GEMINI_API_KEY`),
   Test Connection, microphone picker and test, ducking, silence threshold,
   paste behaviour, launch at login, language hints, history size.
-- **Menu bar item** with start/stop, cancel, paste last and quick navigation.
+- **Menu bar item** with start/stop, cancel, paste last, quick navigation, launch at login
+  and Quit GemVoice.
+- **Stays in the menu bar:** Cmd+Q and closing the window hide it along with the Dock icon,
+  and the hotkey keeps working; reopening the app brings the window back. Quit for real from
+  the menu bar item.
+- **Launch at login** (Settings > General or the menu bar item) starts GemVoice in the menu
+  bar without opening the window.
 
 ## Requirements
 
-- macOS 13 or later (the login item uses `SMAppService`).
+- macOS 14 or later (the bundle's `LSMinimumSystemVersion`).
 - `nsh` 0.9.0 and a Rust toolchain (edition 2024).
 - A Gemini API key with access to `gemini-transcribe-1`.
 - Permissions: Microphone, Accessibility (paste), Input Monitoring (shortcut).

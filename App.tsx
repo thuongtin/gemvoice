@@ -12,7 +12,20 @@ import { Settings } from "./src/Settings";
 import { TranscribeFile } from "./src/TranscribeFile";
 import { Vocabulary } from "./src/Vocabulary";
 import { ICONS, NAV_ICONS } from "./src/icons";
-import { attempt, connect, isBusy, keyRevision, notice, page, phaseTitle, status, type Page } from "./src/state";
+import {
+  attempt,
+  connect,
+  isBusy,
+  keyRevision,
+  launchAtLogin,
+  notice,
+  page,
+  phaseTitle,
+  refreshLaunchAtLogin,
+  status,
+  toggleLaunchAtLogin,
+  type Page,
+} from "./src/state";
 import { Dot, Icon } from "./src/ui";
 import { checkNow, checkQuietly, installedVersion } from "./src/updates";
 
@@ -27,12 +40,33 @@ const PAGES: readonly { id: Page; title: string }[] = [
 function App() {
   connect();
   checkQuietly();
-  const shown = signal(true);
+  refreshLaunchAtLogin();
+  // Opened as a login item, GemVoice starts in the menu bar alone.
+  const shown = signal(!GemVoice.launchedAtLogin());
   const show = (target?: Page) => {
     if (target) page.set(target);
     shown.set(true);
     Window.get("main")?.focus();
+    refreshLaunchAtLogin();
   };
+  // Closing the window also ends a microphone test and a shortcut capture,
+  // which would otherwise go on with no control left to stop them.
+  const hide = () => {
+    shown.set(false);
+    GemVoice.captureHotkey(false);
+    GemVoice.setMonitor(false);
+  };
+  // The Dock icon goes with the window: without it GemVoice lives in the
+  // menu bar, as it does after Command-Q.
+  effect(() => {
+    GemVoice.setDockIconVisible(shown()).catch(() => {});
+  });
+  // Command-Q (and the app menu's Quit) closes the window instead of
+  // quitting, so the hotkey keeps working; Quit GemVoice in the menu bar
+  // item quits for real. Logging out and shutting down still quit.
+  Application.on("quitRequest", hide);
+  // Opening the app again (Dock, Finder, Spotlight) brings the window back.
+  Application.on("reopen", () => show());
   const phase = computed(() => status().phase);
   effect(() => {
     const current = phase();
@@ -55,7 +89,8 @@ function App() {
         { label: "Settings...", onSelect: () => show("settings") },
         { label: "Check for Updates...", onSelect: () => checkNow() },
         { type: "separator" },
-        { role: "quit" },
+        { label: "Launch at Login", checked: launchAtLogin(), onSelect: toggleLaunchAtLogin },
+        { label: "Quit GemVoice", onSelect: () => Application.quit() },
       ],
     });
   });
@@ -69,7 +104,7 @@ function App() {
         minSize={{ width: 760, height: 520 }}
         titleBar={{ style: "hidden", height: 44 }}
         closeOnPress={false}
-        onClosePress={() => shown.set(false)}
+        onClosePress={hide}
       >
         <View class="flex-1 flex-row bg-ground">
           <Sidebar />

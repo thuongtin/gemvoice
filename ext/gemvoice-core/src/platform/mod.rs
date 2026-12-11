@@ -1,6 +1,8 @@
 //! macOS integrations: microphone capture, the global key tap, pasting,
-//! the focused text field, privacy permissions, output-volume ducking and the pointer position.
+//! the focused text field, privacy permissions, output-volume ducking, the pointer position
+//! and the Dock icon.
 
+pub mod app;
 pub mod audio;
 pub mod ducking;
 pub mod focus;

@@ -90,6 +90,40 @@ export function updatePrefs(patch: Partial<Prefs>): void {
   attempt(() => GemVoice.savePrefs({ ...current, ...patch }));
 }
 
+/** Whether macOS opens GemVoice at login, as the system last reported it. */
+export const launchAtLogin = signal(false);
+
+/** Asks the system again: the user may change it in System Settings. */
+export function refreshLaunchAtLogin(): void {
+  GemVoice.launchAtLogin()
+    .then(launchAtLogin.set)
+    .catch(() => {});
+}
+
+/** Turns launch at login on or off (Settings and the menu bar item). */
+export function setLaunchAtLogin(on: boolean): void {
+  GemVoice.setLaunchAtLogin(on)
+    .then(() => {
+      updatePrefs({ launchAtLogin: on });
+      refreshLaunchAtLogin();
+    })
+    .catch((error) => {
+      refreshLaunchAtLogin();
+      fail(error);
+    });
+}
+
+/**
+ * Flips launch at login from what the system reports now, not from the
+ * shared signal: the menu bar item opens without refreshing it, and the
+ * user may have approved or removed the item in System Settings meanwhile.
+ */
+export function toggleLaunchAtLogin(): void {
+  GemVoice.launchAtLogin()
+    .then((on) => setLaunchAtLogin(!on))
+    .catch(fail);
+}
+
 /** Whether the main dictation button should read Stop. */
 export function isBusy(phase: string): boolean {
   return phase === "recording" || phase === "transcribing" || phase === "pasting";

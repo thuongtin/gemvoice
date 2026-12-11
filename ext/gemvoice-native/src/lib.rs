@@ -26,6 +26,17 @@ const SHUTDOWN_LIMIT: Duration = Duration::from_millis(150);
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
+/// Whether macOS opened the app as a login item, read once as the app starts.
+static LAUNCHED_AT_LOGIN: OnceLock<bool> = OnceLock::new();
+
+/// A start counts as the login item when launch at login is on and the
+/// user's session began moments ago.
+fn read_launched_at_login() -> bool {
+    use gemvoice_core::platform::{app, login};
+    let started = std::time::SystemTime::now();
+    login::enabled() && app::console_login_time().is_some_and(|at| app::soon_after_login(at, started))
+}
+
 thread_local! {
     /// The pump's task: dropping it would cancel it, so it is kept here
     /// for the life of the app.
@@ -295,6 +306,20 @@ impl GemVoice {
         off_main(move || engine().set_launch_at_login(enable)).await?
     }
 
+    /// Whether macOS opened the app as a login item, so it can start in the
+    /// menu bar without a window.
+    pub fn launched_at_login() -> bool {
+        *LAUNCHED_AT_LOGIN.get_or_init(read_launched_at_login)
+    }
+
+    /// Shows or hides the Dock icon: hidden while only the menu bar item
+    /// is left. AppKit's activation policy is set on the main thread.
+    pub async fn set_dock_icon_visible(visible: bool) -> Result<(), String> {
+        run_on_main_thread(move || gemvoice_core::platform::app::set_dock_icon_visible(visible))
+            .await
+            .map_err(|e| format!("Could not change the Dock icon: {e}"))
+    }
+
     /// The mouse pointer in Cocoa screen coordinates (from the primary
     /// display's bottom left corner, y up), to place the HUD.
     pub fn pointer_location() -> ScreenPoint {
@@ -333,5 +358,6 @@ fn write_text(path: PathBuf, text: &str) -> Result<(), String> {
 
 #[native_module("gemvoice-native")]
 fn native(registry: &mut Registry) {
+    LAUNCHED_AT_LOGIN.get_or_init(read_launched_at_login);
     registry.module::<GemVoice>();
 }
