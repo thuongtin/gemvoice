@@ -5,7 +5,17 @@ import { resource, Scroll, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { GemVoice, type Prefs } from "gemvoice-native";
 import { parseLanguages } from "./format";
-import { fail, inform, keyChanged, keyRevision, prefs, updatePrefs } from "./state";
+import {
+  fail,
+  inform,
+  keyChanged,
+  keyRevision,
+  launchAtLogin,
+  prefs,
+  refreshLaunchAtLogin,
+  setLaunchAtLogin,
+  updatePrefs,
+} from "./state";
 import { Badge, Btn, Card, Field, Heading, Segmented, Toggle } from "./ui";
 import { checkNow, installedVersion } from "./updates";
 import { HotkeyCard, MicrophoneCard } from "./widgets";
@@ -229,7 +239,7 @@ function PasteCard() {
 
 function GeneralCard() {
   const p = () => prefs();
-  const login = resource(() => GemVoice.launchAtLogin(), { initialValue: false });
+  refreshLaunchAtLogin();
   const languages = signal((prefs()?.languageCodes ?? []).join(", "));
   const saveLanguages = () => {
     updatePrefs({ languageCodes: parseLanguages(languages()) });
@@ -255,15 +265,8 @@ function GeneralCard() {
       />
       <Toggle
         label="Launch at login"
-        checked={login()}
-        onChange={(on) =>
-          GemVoice.setLaunchAtLogin(on)
-            .then(() => {
-              updatePrefs({ launchAtLogin: on });
-              login.refetch();
-            })
-            .catch(fail)
-        }
+        checked={launchAtLogin()}
+        onChange={setLaunchAtLogin}
       />
     </Card>
   );
