@@ -220,7 +220,12 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 // Close any previous stream on this thread before opening.
                 drop(active.take());
                 levels.reset();
-                let result = open_stream(device.as_deref(), collect, levels);
+                // Start the stream before answering, so a device that opens but will not
+                // play fails the recording instead of capturing silence.
+                let result = open_stream(device.as_deref(), collect, levels).and_then(|a| match a.stream.play() {
+                    Ok(()) => Ok(a),
+                    Err(e) => Err(format!("could not start the microphone: {e}")),
+                });
                 match &result {
                     Ok(a) => debug_log::event(
                         "audio.open",
@@ -236,11 +241,6 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 }
                 let _ = reply.send(result.as_ref().map(|a| a.device.clone()).map_err(Clone::clone));
                 active = result.ok();
-                if let Some(a) = active.as_ref()
-                    && let Err(e) = a.stream.play()
-                {
-                    debug_log::event("audio.play_failed", json!({ "error": e.to_string() }));
-                }
             }
             Some(Command::Stop { reply }) => {
                 let failed = levels.failed();
