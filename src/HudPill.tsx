@@ -1,4 +1,4 @@
-// The HUD's pill, in the Night Gem look: a live gem waveform while recording, a spinner while the
+// The HUD's pill, in the Quiet Graphite look: a live teal waveform while recording, a spinner while the
 // transcript is on its way, a check while pasting and short failure notices. It takes plain props (no native calls), so previews and tests can draw it.
 
 import { Text, View } from "nsh";
@@ -73,7 +73,7 @@ function Spinner() {
     <View
       class="h-[18px] w-[18px] rounded-full border-[3px] border-pick"
       style={{
-        borderTopColor: "#3EE6C1",
+        borderTopColor: "#3CC8B4",
         animationName: "spin",
         animationDuration: 800,
         animationTimingFunction: "linear",

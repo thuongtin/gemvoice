@@ -7,7 +7,7 @@ import { ago, clock, decibels, duration, timeOfDay, usd } from "./format";
 import { wave } from "./Hud";
 import { ICONS } from "./icons";
 import { attempt, isBusy, page, phaseTitle, prefs, status, version } from "./state";
-import { Badge, Btn, Card, DISPLAY, Dot, Eyebrow, Heading, Icon, Keycap, Stat } from "./ui";
+import { Badge, Btn, Card, Dot, Eyebrow, Heading, Icon, Keycap, Stat } from "./ui";
 import { PermissionsCard, permissionsMissing } from "./widgets";
 
 export function Home() {
@@ -22,9 +22,9 @@ export function Home() {
       <View class="flex-row flex-wrap gap-5">
         <LatestCard />
         <View class="gap-3" style={{ flexGrow: 1, flexShrink: 1, flexBasis: 240 }}>
-          <Stat label="Transcripts kept" value={`${status().historyCount}`} />
-          <Stat label="Spent so far" value={usd(status().totalCostUsd)} />
-          <Stat label="Vocabulary in use" value={`${status().vocabularyActive} terms`} />
+          <Stat label="Transcripts kept" value={`${status().historyCount}`} icon={ICONS.statTranscripts} />
+          <Stat label="Spent so far" value={usd(status().totalCostUsd)} icon={ICONS.statCost} />
+          <Stat label="Vocabulary in use" value={`${status().vocabularyActive} terms`} icon={ICONS.statVocabulary} />
         </View>
       </View>
       <RecentCard />
@@ -67,14 +67,14 @@ function Banners() {
   return (
     <>
       {status().error ? (
-        <View class="flex-row items-center gap-3 rounded-2xl border border-amber-line bg-amber-bg px-4 py-2">
+        <View class="flex-row items-center gap-3 rounded-xl border border-amber-line bg-amber-bg px-4 py-2">
           <Icon src={ICONS.warn} />
           <Text class="flex-1 text-sm text-amber-ink">{status().error ?? ""}</Text>
           <Btn label="Dismiss" tone="quiet" onPress={() => GemVoice.cancelDictation()} />
         </View>
       ) : null}
       {status().message ? (
-        <View class="flex-row items-center gap-3 rounded-2xl border border-line bg-teal-bg px-4 py-2">
+        <View class="flex-row items-center gap-3 rounded-xl border border-line bg-teal-bg px-4 py-2">
           <Text class="flex-1 text-sm text-teal-ink">{status().message ?? ""}</Text>
           <Btn label="OK" tone="quiet" onPress={() => GemVoice.dismissMessage()} />
         </View>
@@ -88,15 +88,15 @@ function Hero() {
   const phase = () => status().phase;
   const toggle = () => prefs()?.hotkeyMode === "toggle";
   return (
-    <View class="flex-row flex-wrap gap-7 rounded-[20px] border border-panel-line bg-panel p-7">
+    <View class="flex-row flex-wrap gap-7 rounded-xl border border-panel-line bg-panel p-7">
       <View class="gap-3.5" style={{ flexGrow: 3, flexShrink: 1, flexBasis: 340 }}>
         <Eyebrow label="Dictation" />
         <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1">
-          <Text class="text-[32px] font-semibold tracking-tight text-ink" style={DISPLAY}>
+          <Text class="text-[30px] font-semibold tracking-tight text-ink">
             {toggle() ? "Press" : "Hold"}
           </Text>
           <Keycap label={status().capturingHotkey ? "..." : status().hotkeyLabel} large />
-          <Text class="text-[32px] font-semibold tracking-tight text-ink" style={DISPLAY}>
+          <Text class="text-[30px] font-semibold tracking-tight text-ink">
             {toggle() ? "to start dictating" : "anywhere to dictate"}
           </Text>
         </View>
@@ -133,7 +133,7 @@ function MicPanel() {
   const languages = () => prefs()?.languageCodes ?? [];
   return (
     <View
-      class="gap-3.5 rounded-2xl border border-line bg-well p-[18px]"
+      class="gap-3.5 rounded-[10px] border border-line bg-well p-[18px]"
       style={{ flexGrow: 2, flexShrink: 1, flexBasis: 280 }}
     >
       <View class="flex-row items-center justify-between gap-2">
@@ -168,11 +168,11 @@ function LatestCard() {
   const latest = () => status().latest ?? null;
   return (
     <View
-      class="gap-4 rounded-[20px] border border-panel-line bg-panel p-6"
+      class="gap-4 rounded-xl border border-panel-line bg-panel p-6"
       style={{ flexGrow: 2, flexShrink: 1, flexBasis: 420 }}
     >
       <View class="flex-row items-center justify-between gap-2">
-        <Text class="text-lg font-semibold text-ink" style={DISPLAY}>
+        <Text class="text-[17px] font-semibold text-ink">
           Latest transcript
         </Text>
         {latest() ? <Text class="text-xs text-ink-3">{ago(latest()?.timestampMs ?? 0, Date.now())}</Text> : null}

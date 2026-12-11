@@ -5,7 +5,7 @@ import { GemVoice, type Term } from "gemvoice-native";
 import { parseSpellings } from "./format";
 import { attempt, fail, inform, status, version } from "./state";
 import { ICONS } from "./icons";
-import { Badge, Btn, DISPLAY, Field, Heading, Toggle } from "./ui";
+import { Badge, Btn, Field, Heading, Toggle } from "./ui";
 
 export function Vocabulary() {
   const query = signal("");
@@ -43,7 +43,7 @@ export function Vocabulary() {
         subtitle="Names, jargon and spellings that dictation should get right. Terms guide Vocabulary mode; sounds-like spellings are replaced in every transcript."
       />
       <View class="flex-row items-center gap-3">
-        <Text testID="vocab-count" class="text-lg font-semibold text-ink" style={DISPLAY}>
+        <Text testID="vocab-count" class="text-[17px] font-semibold text-ink">
           {`${status().vocabularyTotal}/${limit}`}
         </Text>
         <Text class="text-sm text-ink-3">{`${status().vocabularyActive} on`}</Text>
@@ -94,7 +94,7 @@ function TermRow(props: { term: Term }) {
     editing.set(true);
   };
   return (
-    <View class="gap-2 rounded-2xl border border-panel-line bg-panel px-5 py-3">
+    <View class="gap-2 rounded-xl border border-panel-line bg-panel px-5 py-3">
       {editing() ? (
         <View class="gap-2">
           <View class="flex-row items-center gap-2">

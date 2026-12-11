@@ -13,7 +13,7 @@ import { TranscribeFile } from "./src/TranscribeFile";
 import { Vocabulary } from "./src/Vocabulary";
 import { ICONS, NAV_ICONS } from "./src/icons";
 import { attempt, connect, isBusy, keyRevision, notice, page, phaseTitle, status, type Page } from "./src/state";
-import { DISPLAY, Dot, Icon } from "./src/ui";
+import { Dot, Icon } from "./src/ui";
 import { checkNow, checkQuietly, installedVersion } from "./src/updates";
 
 const PAGES: readonly { id: Page; title: string }[] = [
@@ -93,7 +93,7 @@ function Sidebar() {
     <View class="w-[220px] gap-7 border-r border-line bg-rail px-4 pt-14 pb-6" desktop={{ windowDrag: true }}>
       <View class="flex-row items-center gap-2.5 px-2">
         <Icon src={ICONS.logo} />
-        <Text class="text-[19px] font-semibold tracking-tight text-ink" style={DISPLAY}>
+        <Text class="text-lg font-semibold tracking-tight text-ink">
           GemVoice
         </Text>
       </View>
@@ -103,7 +103,7 @@ function Sidebar() {
             testID={`nav-${item.id}`}
             selected={page() === item.id}
             onPress={() => page.set(item.id)}
-            class="h-10 flex-row items-center gap-3 rounded-[10px] px-3 hover:bg-chip/60 selected:bg-chip"
+            class="h-10 flex-row items-center gap-3 rounded-lg px-3 hover:bg-chip/60 selected:bg-teal-bg"
           >
             <Icon src={page() === item.id ? NAV_ICONS[item.id].on : NAV_ICONS[item.id].idle} />
             <Text class={page() === item.id ? "text-sm font-medium text-white" : "text-sm text-chip-ink"}>
@@ -113,7 +113,7 @@ function Sidebar() {
         ))}
       </View>
       <View class="flex-1" />
-      <View class="gap-2.5 rounded-xl border border-line bg-rail-box p-3.5">
+      <View class="gap-2.5 rounded-[10px] border border-line bg-rail-box p-3.5">
         <StatusLine
           ok={listening()}
           text={

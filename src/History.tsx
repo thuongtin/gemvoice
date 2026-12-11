@@ -95,7 +95,7 @@ export function History() {
 function EntryRow(props: { entry: Entry }) {
   const entry = () => props.entry;
   return (
-    <View class="flex-row gap-[18px] rounded-2xl border border-panel-line bg-panel px-5 py-[18px]">
+    <View class="flex-row gap-[18px] rounded-xl border border-panel-line bg-panel px-5 py-[18px]">
       <View class="w-14 gap-1 pt-0.5">
         <Text class="text-[13px] font-medium text-ink-soft">{timeOfDay(entry().timestampMs)}</Text>
         <Text class="text-xs text-ink-3">{duration(entry().durationMs)}</Text>

@@ -1,13 +1,9 @@
-// Small styled building blocks over nsh's unstyled base components, in the Night Gem look:
-// the colors are the theme tokens of `nsh.json` (`bg-panel`, `text-ink-2`, `bg-gem`, ...).
+// Small styled building blocks over nsh's unstyled base components, in the Quiet Graphite look:
+// the colors are the theme tokens of `nsh.json` (`bg-panel`, `text-ink-2`, `bg-gem`, ...). Text uses
+// the system font; corners stay small and borders are hairlines.
 
 import { Image, Text, View, type ImageAsset, type JSX } from "nsh";
 import { Button, Input, Switch } from "nsh/base";
-import displayFont from "../assets/fonts/SpaceGrotesk.ttf";
-
-/** Space Grotesk, for titles and big numbers. */
-export const DISPLAY = { fontFamily: displayFont };
-
 /** An SVG icon at its own size. */
 export function Icon(props: { src: ImageAsset; size?: number }) {
   const size = props.size ?? props.src.size.width;
@@ -19,7 +15,7 @@ export function Heading(props: { title: string; subtitle?: string; children?: JS
   return (
     <View class="flex-row flex-wrap items-center justify-between gap-4">
       <View class="min-w-[260px] flex-1 gap-1">
-        <Text class="text-3xl font-semibold tracking-tight text-ink" style={DISPLAY}>
+        <Text class="text-[28px] font-semibold tracking-tight text-ink">
           {props.title}
         </Text>
         {props.subtitle ? <Text class="text-sm text-ink-2">{props.subtitle}</Text> : null}
@@ -37,10 +33,10 @@ export function Eyebrow(props: { label: string }) {
 /** A rounded panel grouping one topic. */
 export function Card(props: { title?: string; aside?: JSX.Element; children?: JSX.Element; class?: string }) {
   return (
-    <View class={`gap-3.5 rounded-[20px] border border-panel-line bg-panel p-6 ${props.class ?? ""}`}>
+    <View class={`gap-3.5 rounded-xl border border-panel-line bg-panel p-6 ${props.class ?? ""}`}>
       {props.title ? (
         <View class="flex-row flex-wrap items-center justify-between gap-2">
-          <Text class="text-lg font-semibold text-ink" style={DISPLAY}>
+          <Text class="text-[17px] font-semibold text-ink">
             {props.title}
           </Text>
           {props.aside ?? null}
@@ -51,7 +47,7 @@ export function Card(props: { title?: string; aside?: JSX.Element; children?: JS
   );
 }
 
-/** Button looks: the gem call to action, a filled secondary, an outline, a quiet outline and a red outline. */
+/** Button looks: the teal call to action, a filled secondary, an outline, a quiet outline and a red outline. */
 export type Tone = "primary" | "plain" | "outline" | "quiet" | "danger";
 
 const TONES: Record<Tone, { box: string; text: string }> = {
@@ -79,7 +75,7 @@ export function Btn(props: {
       disabled={props.disabled}
       onPress={props.onPress}
       class={`flex-row items-center justify-center gap-2 disabled:opacity-40 ${
-        props.large ? "h-11 rounded-xl px-5" : "h-10 rounded-[10px] px-4"
+        props.large ? "h-11 rounded-[10px] px-5" : "h-10 rounded-lg px-4"
       } ${tone().box}`}
     >
       {props.icon ? <Icon src={props.icon} /> : null}
@@ -96,8 +92,8 @@ export function IconBtn(props: { label: string; icon: ImageAsset; onPress: () =>
       onPress={props.onPress}
       class={
         props.tone === "danger"
-          ? "h-11 w-11 items-center justify-center rounded-[10px] border border-pick hover:bg-danger-bg"
-          : "h-11 w-11 items-center justify-center rounded-[10px] border border-pick bg-chip hover:bg-pick"
+          ? "h-11 w-11 items-center justify-center rounded-lg border border-pick hover:bg-danger-bg"
+          : "h-11 w-11 items-center justify-center rounded-lg border border-pick bg-chip hover:bg-pick"
       }
     >
       <Icon src={props.icon} />
@@ -136,9 +132,9 @@ export function Dot(props: { tone: "gem" | "amber" | "rec" }) {
 export function Keycap(props: { label: string; large?: boolean }) {
   return (
     <View
-      class={`rounded-[10px] border border-b-[3px] border-edge bg-line ${props.large ? "px-3 py-0.5" : "px-4 py-1.5"}`}
+      class={`rounded-lg border border-b-2 border-edge bg-chip ${props.large ? "px-3 py-0.5" : "px-4 py-1.5"}`}
     >
-      <Text class={`font-semibold text-gem ${props.large ? "text-[26px]" : "text-lg"}`} style={DISPLAY}>
+      <Text class={`font-semibold text-ink ${props.large ? "text-[26px]" : "text-lg"}`}>
         {props.label}
       </Text>
     </View>
@@ -213,12 +209,12 @@ export function Field(props: {
     />
   );
   return props.icon ? (
-    <View class="h-11 flex-1 flex-row items-center gap-2.5 rounded-xl border border-pick bg-well px-3.5">
+    <View class="h-11 flex-1 flex-row items-center gap-2.5 rounded-[10px] border border-pick bg-well px-3.5">
       <Icon src={props.icon} />
       {input("h-10 flex-1")}
     </View>
   ) : (
-    input("h-11 flex-1 rounded-xl border border-pick bg-well px-3.5")
+    input("h-11 flex-1 rounded-[10px] border border-pick bg-well px-3.5")
   );
 }
 
@@ -234,14 +230,15 @@ export function Meter(props: { percent: number; tone?: "gem" | "rec" }) {
   );
 }
 
-/** A label over a big number, as Home's totals show. */
-export function Stat(props: { label: string; value: string }) {
+/** A label over a big number, with an optional icon on the left, as Home's totals show. */
+export function Stat(props: { label: string; value: string; icon?: ImageAsset }) {
   return (
-    <View class="flex-1 justify-center gap-1 rounded-2xl border border-panel-line bg-panel px-5 py-4">
-      <Text class="text-xs text-ink-3">{props.label}</Text>
-      <Text class="text-[26px] font-semibold text-ink" style={DISPLAY}>
-        {props.value}
-      </Text>
+    <View class="flex-1 flex-row items-center gap-4 rounded-xl border border-panel-line bg-panel px-5 py-4">
+      {props.icon ? <Icon src={props.icon} /> : null}
+      <View class="flex-1 gap-0.5">
+        <Text class="text-xs text-ink-3">{props.label}</Text>
+        <Text class="text-2xl font-semibold tracking-tight text-ink">{props.value}</Text>
+      </View>
     </View>
   );
 }

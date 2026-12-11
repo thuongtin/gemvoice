@@ -6,7 +6,7 @@ import { Button } from "nsh/base";
 import { GemVoice, type Prefs } from "gemvoice-native";
 import { parseLanguages } from "./format";
 import { fail, inform, keyChanged, keyRevision, prefs, updatePrefs } from "./state";
-import { Badge, Btn, Card, DISPLAY, Field, Heading, Segmented, Toggle } from "./ui";
+import { Badge, Btn, Card, Field, Heading, Segmented, Toggle } from "./ui";
 import { checkNow, installedVersion } from "./updates";
 import { HotkeyCard, MicrophoneCard } from "./widgets";
 
@@ -278,7 +278,7 @@ function AboutCard() {
     <Card>
       <View class="flex-row flex-wrap items-center gap-5">
         <View class="gap-1.5" style={{ flexGrow: 1, flexShrink: 1, flexBasis: 360 }}>
-          <Text class="text-lg font-semibold text-ink" style={DISPLAY}>
+          <Text class="text-[17px] font-semibold text-ink">
             {version ? `GemVoice ${version}` : "GemVoice development build"}
           </Text>
           <Text class="text-xs leading-normal text-ink-3">
