@@ -15,7 +15,7 @@ use clap::{Args, Parser, Subcommand};
 use gemvoice_core::gemini::cost::format_usd;
 use gemvoice_core::gemini::{Client, ClientConfig, Mode, TranscribeOptions};
 use gemvoice_core::storage::{Store, now_ms};
-use gemvoice_core::vocab::{self, VocabSource};
+use gemvoice_core::vocab::{self, NewTerm, VocabSource};
 use gemvoice_core::{hex_import, keychain, transcribe};
 
 #[derive(Parser)]
@@ -92,17 +92,21 @@ fn client() -> Result<Client, String> {
     Client::new(key.secret, ClientConfig::default()).map_err(|e| e.to_string())
 }
 
-fn hex_terms() -> Result<Vec<String>, String> {
+fn hex_terms() -> Result<Vec<NewTerm>, String> {
     let path = hex_import::default_path().ok_or("HOME is not set")?;
-    Ok(hex_import::read(&path).map_err(|e| e.to_string())?.terms.into_iter().map(|t| t.term).collect())
+    Ok(hex_import::read(&path).map_err(|e| e.to_string())?.terms)
 }
 
 fn run_transcribe(store: &Store, args: TranscribeArgs) -> Result<(), String> {
     let mode = if args.diarize { Mode::Diarization } else { Mode::Vocabulary };
-    let mut terms = store.load_vocabulary().active_terms();
+    // Hex terms join an in-memory copy only, so their sounds-like spellings
+    // correct this transcript without touching the saved vocabulary.
+    let mut profile = store.load_vocabulary();
     if args.hex_vocab {
-        terms.extend(hex_terms()?);
+        profile.import(hex_terms()?, VocabSource::Hex, now_ms());
     }
+    let corrections = profile.corrections();
+    let mut terms = profile.active_terms();
     terms.extend(args.terms);
     let vocabulary = if mode == Mode::Vocabulary { vocab::sanitize(terms).terms } else { Vec::new() };
     let options = TranscribeOptions { mode, vocabulary, language_codes: args.languages, smart: args.smart };
@@ -114,17 +118,19 @@ fn run_transcribe(store: &Store, args: TranscribeArgs) -> Result<(), String> {
             eprintln!("{step}...");
         }
     };
-    let outcome =
+    let mut outcome =
         transcribe::transcribe_path(&client, &args.file, &options, &cancel, &progress).map_err(|e| e.to_string())?;
+    let replaced = outcome.correct(&corrections);
     if args.json {
         let mut value = serde_json::to_value(&outcome).map_err(|e| e.to_string())?;
         value["vocabulary_terms"] = options.vocabulary.len().into();
+        value["sounds_like_replaced"] = replaced.into();
         println!("{}", serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?);
     } else {
         let body = if args.format == "srt" { transcribe::to_srt(&outcome) } else { transcribe::to_text(&outcome) };
         println!("{body}");
         eprintln!(
-            "{} | {} ms audio | {} ms latency | {} audio + {} output tokens | {} | {} vocabulary terms",
+            "{} | {} ms audio | {} ms latency | {} audio + {} output tokens | {} | {} vocabulary terms | {} sounds-like replacements",
             outcome.mode.as_str(),
             outcome.duration_ms,
             outcome.latency_ms,
@@ -132,6 +138,7 @@ fn run_transcribe(store: &Store, args: TranscribeArgs) -> Result<(), String> {
             outcome.output_tokens,
             format_usd(outcome.cost_usd),
             options.vocabulary.len(),
+            replaced,
         );
     }
     Ok(())
