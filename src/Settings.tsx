@@ -108,16 +108,16 @@ function AudioCard() {
     <Card title="Recording">
       <Toggle
         label="Lower other audio while recording"
-        hint="Ducks music and videos so they do not leak into the microphone."
+        hint="Ducks music and videos so they do not leak into the microphone. Pick how loud they stay."
         checked={p()?.ducking ?? false}
         onChange={(on) => updatePrefs({ ducking: on })}
       />
       <Segmented
         options={[
-          { value: 25, label: "25%" },
-          { value: 50, label: "50%" },
           { value: 75, label: "75%" },
-          { value: 100, label: "Mute" },
+          { value: 50, label: "50%" },
+          { value: 25, label: "25%" },
+          { value: 0, label: "Mute" },
         ]}
         value={p()?.duckPercent}
         onChange={(percent) => updatePrefs({ duckPercent: percent })}

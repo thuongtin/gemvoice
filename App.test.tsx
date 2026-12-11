@@ -155,6 +155,16 @@ describe("GemVoice", () => {
     expect(calls.savePrefs[0]).toEqual([{ ...PREFS, hudPosition: "top" }]);
   });
 
+  test("settings mutes other audio with zero volume", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-settings");
+    await app.waitFor("text:Lower other audio while recording");
+    await app.press("role:button[Mute]");
+    await app.waitUntil(() => (calls.savePrefs ?? []).length === 1);
+    expect(calls.savePrefs[0]).toEqual([{ ...PREFS, duckPercent: 0 }]);
+  });
+
   test("settings shows the diagnostics folder and opens it", async () => {
     const calls: Calls = {};
     const app = await launch(calls);
