@@ -100,7 +100,8 @@ fn transport_error(error: ureq::Error) -> GeminiError {
     }
 }
 
-/// MIME type Gemini expects for a file extension.
+/// MIME type Gemini expects for an audio file extension. Video containers
+/// are not listed: the model ignores their audio, so callers extract it first.
 pub fn mime_for_extension(ext: &str) -> Option<&'static str> {
     Some(match ext.to_ascii_lowercase().as_str() {
         "wav" => "audio/wav",
@@ -109,8 +110,6 @@ pub fn mime_for_extension(ext: &str) -> Option<&'static str> {
         "ogg" | "oga" | "opus" => "audio/ogg",
         "m4a" | "aac" => "audio/aac",
         "aif" | "aiff" => "audio/aiff",
-        "mp4" | "m4v" => "video/mp4",
-        "mov" => "video/quicktime",
         _ => return None,
     })
 }

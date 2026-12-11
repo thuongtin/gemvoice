@@ -22,15 +22,6 @@ pub enum HexError {
     Parse(String),
 }
 
-/// A vocabulary entry as Hex stores it: a plain string or `{term, sounds_like}`.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-enum RawTerm {
-    Plain(String),
-    Detailed { term: String },
-    Other(serde_json::Value),
-}
-
 #[derive(Debug, Clone, Deserialize)]
 struct RawModifier {
     modifier: String,
@@ -47,7 +38,8 @@ struct RawHotkey {
 #[derive(Debug, Clone, Deserialize, Default)]
 struct RawSettings {
     #[serde(default)]
-    vocabulary: Vec<RawTerm>,
+    /// Plain strings or `{term, sounds_like}` objects.
+    vocabulary: Vec<serde_json::Value>,
     #[serde(default)]
     dictation_hotkey: Option<RawHotkey>,
     #[serde(default)]
@@ -81,10 +73,10 @@ impl RawModifier {
 pub fn parse(json: &str) -> Result<HexSettings, HexError> {
     let raw: RawSettings = serde_json::from_str(json).map_err(|e| HexError::Parse(e.to_string()))?;
     let mut out = HexSettings::default();
-    for term in raw.vocabulary {
-        match term {
-            RawTerm::Plain(t) | RawTerm::Detailed { term: t } => out.terms.push(t),
-            RawTerm::Other(_) => out.skipped += 1,
+    for entry in &raw.vocabulary {
+        match entry.as_str().or_else(|| entry.get("term").and_then(serde_json::Value::as_str)) {
+            Some(term) => out.terms.push(term.to_owned()),
+            None => out.skipped += 1,
         }
     }
     if let Some(hotkey) = raw.dictation_hotkey.filter(|h| h.key.as_ref().is_none_or(serde_json::Value::is_null)) {

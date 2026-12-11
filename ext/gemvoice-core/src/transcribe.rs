@@ -1,0 +1,262 @@
+//! File transcription shared by the CLI and the app: picks the MIME type,
+//! measures latency, prices the call, and renders TXT, SRT and JSON exports.
+
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use serde::Serialize;
+
+use crate::gemini::client::mime_for_extension;
+use crate::gemini::cost::{AUDIO_TOKENS_PER_SECOND, PRICING};
+use crate::gemini::response::format_timestamp;
+use crate::gemini::{Client, GeminiError, MODEL, Mode, Progress, Segment, TranscribeOptions, Transcript};
+use crate::history::{EntryKind, HistoryEntry};
+
+/// Extensions the file picker offers.
+pub const FILE_EXTENSIONS: [&str; 7] = ["wav", "m4a", "mp3", "flac", "ogg", "mp4", "mov"];
+
+/// A finished transcription with its measurements.
+#[derive(Debug, Clone, Serialize)]
+pub struct Outcome {
+    pub text: String,
+    pub mode: Mode,
+    pub model: String,
+    pub language_code: Option<String>,
+    pub duration_ms: u64,
+    pub latency_ms: u64,
+    pub audio_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub segments: Vec<Segment>,
+}
+
+impl Outcome {
+    /// Builds an outcome; `duration_ms` falls back to the audio token count.
+    pub fn new(transcript: Transcript, mode: Mode, duration_ms: Option<u64>, latency_ms: u64) -> Outcome {
+        let usage = transcript.usage;
+        let audio_tokens = if usage.audio_tokens > 0 { usage.audio_tokens } else { usage.prompt_tokens };
+        let estimated = (audio_tokens as f64 / AUDIO_TOKENS_PER_SECOND * 1000.0).round() as u64;
+        Outcome {
+            text: transcript.text,
+            mode,
+            model: transcript.model_version.unwrap_or_else(|| MODEL.to_owned()),
+            language_code: transcript.language_code,
+            duration_ms: duration_ms.unwrap_or(estimated),
+            latency_ms,
+            audio_tokens,
+            output_tokens: usage.output_tokens,
+            cost_usd: PRICING.cost_usd(&usage),
+            segments: transcript.segments,
+        }
+    }
+
+    /// The history record of this outcome.
+    pub fn history_entry(&self, kind: EntryKind, timestamp_ms: i64, source_name: Option<String>) -> HistoryEntry {
+        HistoryEntry {
+            id: String::new(),
+            timestamp_ms,
+            kind,
+            mode: self.mode.as_str().to_owned(),
+            model: self.model.clone(),
+            duration_ms: self.duration_ms,
+            latency_ms: self.latency_ms,
+            audio_tokens: self.audio_tokens,
+            output_tokens: self.output_tokens,
+            cost_usd: self.cost_usd,
+            transcript: self.text.clone(),
+            language_code: self.language_code.clone(),
+            source_name,
+        }
+    }
+}
+
+/// Video containers whose audio track is extracted before upload: the model
+/// returns an empty transcript for `video/*` input.
+pub const VIDEO_EXTENSIONS: [&str; 3] = ["mp4", "m4v", "mov"];
+
+/// MIME type of an audio path by extension.
+pub fn mime_for_path(path: &Path) -> Result<&'static str, GeminiError> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .and_then(mime_for_extension)
+        .ok_or_else(|| GeminiError::InvalidRequest("unsupported file type; use wav, m4a, mp3, flac, ogg, mp4 or mov".into()))
+}
+
+fn is_video(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// A temporary file removed on drop.
+struct TempAudio(std::path::PathBuf);
+
+impl Drop for TempAudio {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Extracts the audio track of a video into mono AAC with `afconvert`.
+fn extract_audio(video: &Path) -> Result<TempAudio, GeminiError> {
+    let name = format!("gemvoice-{}-{}.m4a", std::process::id(), crate::storage::now_ms());
+    let out = TempAudio(std::env::temp_dir().join(name));
+    let status = std::process::Command::new("/usr/bin/afconvert")
+        .args(["-f", "m4af", "-d", "aac", "-c", "1", "-b", "64000"])
+        .arg(video)
+        .arg(&out.0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| GeminiError::Io(format!("afconvert: {e}")))?;
+    if !status.success() {
+        return Err(GeminiError::InvalidRequest("the video has no readable audio track".into()));
+    }
+    Ok(out)
+}
+
+/// Duration of a PCM WAV file from its header only.
+pub fn wav_header_duration_ms(path: &Path) -> Option<u64> {
+    let mut head = Vec::with_capacity(4096);
+    std::fs::File::open(path).ok()?.take(4096).read_to_end(&mut head).ok()?;
+    if head.len() < 12 || &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12;
+    let mut byte_rate = None;
+    while pos + 8 <= head.len() {
+        let id = &head[pos..pos + 4];
+        let size = u32::from_le_bytes(head[pos + 4..pos + 8].try_into().ok()?) as u64;
+        if id == b"fmt " && pos + 20 <= head.len() {
+            byte_rate = Some(u32::from_le_bytes(head[pos + 16..pos + 20].try_into().ok()?) as u64);
+        } else if id == b"data" {
+            let file_len = std::fs::metadata(path).ok()?.len();
+            let available = file_len.saturating_sub(pos as u64 + 8);
+            let rate = byte_rate.filter(|r| *r > 0)?;
+            return Some(size.min(available) * 1000 / rate);
+        }
+        pos += 8 + size as usize + (size as usize & 1);
+    }
+    None
+}
+
+/// Transcribes a file on disk.
+pub fn transcribe_path(
+    client: &Client,
+    path: &Path,
+    options: &TranscribeOptions,
+    cancel: &AtomicBool,
+    progress: Progress<'_>,
+) -> Result<Outcome, GeminiError> {
+    let started = Instant::now();
+    let extracted = if is_video(path) {
+        progress("Extracting audio");
+        Some(extract_audio(path)?)
+    } else {
+        None
+    };
+    let audio = extracted.as_ref().map_or(path, |t| t.0.as_path());
+    let mime = mime_for_path(audio)?;
+    let transcript = client.transcribe_file(audio, mime, options, cancel, progress)?;
+    let latency = started.elapsed().as_millis() as u64;
+    let duration = if mime == "audio/wav" { wav_header_duration_ms(path) } else { None };
+    Ok(Outcome::new(transcript, options.mode, duration, latency))
+}
+
+/// SubRip subtitles: one cue per segment, timed by its words. Segments
+/// without word timings (vocabulary mode) become one cue for the whole file.
+pub fn to_srt(outcome: &Outcome) -> String {
+    let mut cues = Vec::new();
+    for segment in &outcome.segments {
+        let (start, end) = match (segment.words.first(), segment.words.last()) {
+            (Some(first), Some(last)) => (first.start_ms, last.end_ms.max(first.start_ms)),
+            _ => (0, outcome.duration_ms),
+        };
+        let text = match &segment.speaker {
+            Some(speaker) => format!("{speaker}: {}", segment.text.trim()),
+            None => segment.text.trim().to_owned(),
+        };
+        if !text.is_empty() {
+            cues.push((start, end, text));
+        }
+    }
+    cues.iter()
+        .enumerate()
+        .map(|(i, (start, end, text))| format!("{}\n{} --> {}\n{}\n", i + 1, srt_time(*start), srt_time(*end), text))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn srt_time(ms: u64) -> String {
+    format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+
+/// Plain text with `[mm:ss]` stamps per speaker turn when timings exist.
+pub fn to_text(outcome: &Outcome) -> String {
+    let timed = outcome.segments.iter().any(|s| !s.words.is_empty());
+    if !timed {
+        return outcome.text.clone();
+    }
+    outcome
+        .segments
+        .iter()
+        .map(|s| {
+            let stamp = s.words.first().map(|w| format!("[{}] ", format_timestamp(w.start_ms))).unwrap_or_default();
+            match &s.speaker {
+                Some(speaker) => format!("{stamp}{speaker}: {}", s.text.trim()),
+                None => format!("{stamp}{}", s.text.trim()),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gemini::{Usage, Word};
+
+    fn outcome(segments: Vec<Segment>) -> Outcome {
+        let transcript = Transcript {
+            text: "hello world".into(),
+            segments,
+            language_code: Some("en".into()),
+            usage: Usage { prompt_tokens: 51, audio_tokens: 50, output_tokens: 4 },
+            finish_reason: None,
+            model_version: None,
+        };
+        Outcome::new(transcript, Mode::Diarization, None, 900)
+    }
+
+    #[test]
+    fn duration_falls_back_to_tokens() {
+        let o = outcome(vec![]);
+        assert_eq!(o.duration_ms, 2000);
+        assert_eq!(o.model, MODEL);
+        assert!(o.cost_usd > 0.0);
+    }
+
+    #[test]
+    fn srt_and_text() {
+        let words = vec![
+            Word { word: "hello".into(), start_ms: 120, end_ms: 500 },
+            Word { word: "world".into(), start_ms: 600, end_ms: 1_250 },
+        ];
+        let o = outcome(vec![Segment { speaker: Some("Speaker 1".into()), text: "hello world".into(), words }]);
+        assert_eq!(to_srt(&o), "1\n00:00:00,120 --> 00:00:01,250\nSpeaker 1: hello world\n");
+        assert!(to_text(&o).starts_with("[00:00.120] Speaker 1: hello world"));
+    }
+
+    #[test]
+    fn wav_header_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, crate::wav::encode_wav(&vec![0i16; 16_000 * 3], 16_000, 1)).unwrap();
+        assert_eq!(wav_header_duration_ms(&path), Some(3000));
+        assert_eq!(mime_for_path(&path).unwrap(), "audio/wav");
+        assert!(mime_for_path(Path::new("x.txt")).is_err());
+        assert!(is_video(Path::new("clip.MOV")) && !is_video(&path));
+    }
+}

@@ -9,5 +9,6 @@ pub mod keychain;
 pub mod settings;
 pub mod state_machine;
 pub mod storage;
+pub mod transcribe;
 pub mod vocab;
 pub mod wav;
