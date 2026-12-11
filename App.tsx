@@ -22,8 +22,8 @@ import {
   page,
   phaseTitle,
   refreshLaunchAtLogin,
-  setLaunchAtLogin,
   status,
+  toggleLaunchAtLogin,
   type Page,
 } from "./src/state";
 import { Dot, Icon } from "./src/ui";
@@ -49,6 +49,13 @@ function App() {
     Window.get("main")?.focus();
     refreshLaunchAtLogin();
   };
+  // Closing the window also ends a microphone test and a shortcut capture,
+  // which would otherwise go on with no control left to stop them.
+  const hide = () => {
+    shown.set(false);
+    GemVoice.captureHotkey(false);
+    GemVoice.setMonitor(false);
+  };
   // The Dock icon goes with the window: without it GemVoice lives in the
   // menu bar, as it does after Command-Q.
   effect(() => {
@@ -57,7 +64,7 @@ function App() {
   // Command-Q (and the app menu's Quit) closes the window instead of
   // quitting, so the hotkey keeps working; Quit GemVoice in the menu bar
   // item quits for real. Logging out and shutting down still quit.
-  Application.on("quitRequest", () => shown.set(false));
+  Application.on("quitRequest", hide);
   // Opening the app again (Dock, Finder, Spotlight) brings the window back.
   Application.on("reopen", () => show());
   const phase = computed(() => status().phase);
@@ -82,7 +89,7 @@ function App() {
         { label: "Settings...", onSelect: () => show("settings") },
         { label: "Check for Updates...", onSelect: () => checkNow() },
         { type: "separator" },
-        { label: "Launch at Login", checked: launchAtLogin(), onSelect: () => setLaunchAtLogin(!launchAtLogin()) },
+        { label: "Launch at Login", checked: launchAtLogin(), onSelect: toggleLaunchAtLogin },
         { label: "Quit GemVoice", onSelect: () => Application.quit() },
       ],
     });
@@ -97,7 +104,7 @@ function App() {
         minSize={{ width: 760, height: 520 }}
         titleBar={{ style: "hidden", height: 44 }}
         closeOnPress={false}
-        onClosePress={() => shown.set(false)}
+        onClosePress={hide}
       >
         <View class="flex-1 flex-row bg-ground">
           <Sidebar />

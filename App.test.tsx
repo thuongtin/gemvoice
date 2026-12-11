@@ -71,6 +71,8 @@ function fakes(calls: Calls) {
       "GemVoice.launchAtLogin": async () => false,
       "GemVoice.launchedAtLogin": false,
       "GemVoice.setDockIconVisible": record("setDockIconVisible"),
+      "GemVoice.captureHotkey": record("captureHotkey"),
+      "GemVoice.setMonitor": record("setMonitor"),
       "GemVoice.pointerLocation": { x: 100, y: 100 },
       "GemVoice.logFolder": "/Users/test/Library/Application Support/com.thuongtin.gemvoice/logs",
       "GemVoice.openLogFolder": record("openLogFolder"),
@@ -192,6 +194,9 @@ describe("GemVoice", () => {
     expect(app.quit()).toBe(false);
     expect(app.windowIds()).not.toContain("main");
     expect(calls.setDockIconVisible?.at(-1)).toEqual([false]);
+    // A microphone test or shortcut capture must not outlive the window.
+    expect(calls.setMonitor?.at(-1)).toEqual([false]);
+    expect(calls.captureHotkey?.at(-1)).toEqual([false]);
     await app.reopen();
     expect(app.windowIds()).toContain("main");
     expect(calls.setDockIconVisible?.at(-1)).toEqual([true]);
