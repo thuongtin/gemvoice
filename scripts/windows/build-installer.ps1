@@ -34,8 +34,8 @@ Compress-Archive -Path $app -DestinationPath $zip
 & $makensis /V2 "/DVERSION=$version" "/DSRC=$app" "/DOUTFILE=$setup" (Join-Path $PSScriptRoot "gemvoice.nsi")
 if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 if ($TestSetup) {
-  $testSetup = Join-Path $Out "GemVoice-$version-windows-x86_64-setup-INSTALLTEST.exe"
-  & $makensis /V2 "/DVERSION=$version" "/DSRC=$app" "/DOUTFILE=$testSetup" "/DTEST_ID=1" (Join-Path $PSScriptRoot "gemvoice.nsi")
+  $installTest = Join-Path $Out "GemVoice-$version-windows-x86_64-setup-INSTALLTEST.exe"
+  & $makensis /V2 "/DVERSION=$version" "/DSRC=$app" "/DOUTFILE=$installTest" "/DTEST_ID=1" (Join-Path $PSScriptRoot "gemvoice.nsi")
   if ($LASTEXITCODE -ne 0) { throw "makensis (test setup) failed" }
 }
 
