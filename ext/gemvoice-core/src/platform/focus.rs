@@ -35,7 +35,12 @@ unsafe extern "C" {
     fn AXUIElementCreateSystemWide() -> AxElement;
     fn AXUIElementCopyAttributeValue(element: AxElement, attribute: CFStringRef, value: *mut CFTypeRef) -> i32;
     fn AXUIElementIsAttributeSettable(element: AxElement, attribute: CFStringRef, settable: *mut u8) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: AxElement, seconds: f32) -> i32;
 }
+
+/// The default Accessibility messaging timeout is 6 s per call, which an
+/// unresponsive app could spend on every attribute read before a paste.
+const AX_TIMEOUT_SECS: f32 = 0.5;
 
 /// Reads `attribute` of `element`; `None` when it has no value.
 fn copy_attribute(element: AxElement, attribute: &str) -> Option<CFType> {
@@ -63,6 +68,8 @@ pub fn focused() -> Focus {
     if system.is_null() {
         return Focus::Unknown;
     }
+    // SAFETY: `system` is the live system-wide element; on it the timeout is process-wide.
+    unsafe { AXUIElementSetMessagingTimeout(system, AX_TIMEOUT_SECS) };
     // SAFETY: we own `system`; the wrapper releases it.
     let system = unsafe { CFType::wrap_under_create_rule(system) };
     let Some(element) = copy_attribute(system.as_CFTypeRef(), "AXFocusedUIElement") else {

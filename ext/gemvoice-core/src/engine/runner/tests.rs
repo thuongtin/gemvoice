@@ -1,11 +1,11 @@
 //! Exercise the real matcher, runner and published view with a manually
 //! completed audio mailbox. No sleeping, device, Keychain or network.
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::mpsc;
 
 use proptest::prelude::*;
 
 use super::*;
-use crate::engine::{Data, View, lock};
+use crate::engine::{View, lock};
 use crate::hotkey::{KEY_F18, Modifiers};
 use crate::storage::Store;
 
@@ -21,19 +21,7 @@ impl Fixture {
         let (recorder, audio) = Recorder::deferred();
         let (tx, commands) = mpsc::channel();
         let (wake, wakes) = mpsc::channel();
-        let shared = Arc::new(Shared {
-            store: Store::new("unused"),
-            data: Mutex::new(Data {
-                settings: Default::default(),
-                history: Default::default(),
-                vocabulary: Default::default(),
-            }),
-            view: Mutex::new(View::default()),
-            version: 1.into(),
-            levels: recorder.levels().clone(),
-            file_cancel: Mutex::new(Arc::new(false.into())),
-            wake: OnceLock::new(),
-        });
+        let shared = super::super::test_shared(&recorder);
         assert!(shared.wake.set(Box::new(move || wake.send(()).unwrap())).is_ok());
         Self { runner: Runner::new(shared, tx, recorder), commands, audio: Box::new(audio), wakes }
     }
@@ -183,5 +171,193 @@ proptest! {
         prop_assert!((f.audio)().is_none());
         f.key(UP);
         let _next = f.press();
+    }
+}
+
+#[test]
+fn an_idle_runner_blocks_instead_of_polling() {
+    for phase in [Phase::Idle, Phase::Transcribing, Phase::Pasting, Phase::Cancelling] {
+        assert_eq!(wait_for(phase, None, None), None, "{phase:?}");
+    }
+}
+
+#[test]
+fn recording_polls_and_never_sleeps_past_the_open_deadline() {
+    assert_eq!(wait_for(Phase::Recording, None, None), Some(RECORDING_POLL));
+    let near = OPEN_TIMEOUT - Duration::from_millis(30);
+    assert_eq!(wait_for(Phase::Recording, Some(near), None), Some(Duration::from_millis(30)));
+    assert_eq!(wait_for(Phase::Recording, Some(OPEN_TIMEOUT * 2), None), Some(Duration::ZERO));
+}
+
+#[test]
+fn the_error_hold_wakes_exactly_when_it_ends() {
+    assert_eq!(wait_for(Phase::Error, None, Some(Duration::from_secs(2))), Some(ERROR_HOLD - Duration::from_secs(2)));
+    assert_eq!(wait_for(Phase::Error, None, Some(ERROR_HOLD * 2)), Some(Duration::ZERO));
+    assert_eq!(wait_for(Phase::Error, None, None), None);
+}
+
+#[test]
+fn a_panicking_transcription_becomes_an_error() {
+    let result = guard_transcription(|| panic!("boom"));
+    assert!(matches!(result, Err(GeminiError::Decode(_))));
+    let result = guard_transcription(|| Err(GeminiError::Timeout));
+    assert!(matches!(result, Err(GeminiError::Timeout)));
+}
+
+#[test]
+fn tap_gap_revokes_only_hold_and_allows_a_new_press_without_a_release() {
+    for opened in [true, false] {
+        let mut f = Fixture::new();
+        let req = f.press();
+        let cancelled = req.cancelled.clone();
+        if opened {
+            f.deliver(req, true);
+        }
+        f.runner.handle(Command::TapInterrupted(Modifiers::NONE));
+        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(f.view().phase, Phase::Idle);
+        assert!((f.audio)().is_none());
+        let _next = f.press();
+    }
+    for toggle in [true, false] {
+        let mut f = Fixture::new();
+        if toggle {
+            lock(&f.runner.shared.data).settings.hotkey_mode = HotkeyMode::Toggle;
+            let _request = f.press();
+        } else {
+            f.runner.handle(Command::Start);
+        }
+        f.runner.handle(Command::TapInterrupted(Modifiers::NONE));
+        assert_eq!(f.view().phase, Phase::Recording);
+        assert!(!f.runner.matcher.is_held());
+    }
+}
+
+#[test]
+fn rejection_never_discards_a_rotated_client() {
+    let f = Fixture::new();
+    let shared = &f.runner.shared;
+    let rotate = |key: &str| {
+        let client = Arc::new(crate::gemini::Client::new(key, Default::default()).unwrap());
+        *lock(&shared.client) =
+            Some(super::super::CachedClient { client, secret: key.into(), checked: Instant::now() });
+    };
+    for rotated in [true, false] {
+        rotate("old");
+        let result = shared.with_client::<()>(|_| {
+            if rotated {
+                rotate("new");
+            }
+            Err(GeminiError::InvalidKey("fixture".into()))
+        });
+        assert!(result.is_err());
+        assert_eq!(lock(&shared.client).is_some(), rotated);
+    }
+}
+
+#[test]
+fn monitor_failure_stops_the_meter_and_late_loss_cannot_close_a_new_stream() {
+    for stale in [true, false] {
+        for lost in [true, false] {
+            let mut f = Fixture::new();
+            f.runner.handle(Command::Monitor(true));
+            let request = (f.audio)().unwrap();
+            if stale {
+                f.runner.handle(Command::Monitor(true));
+                let _new = (f.audio)().unwrap();
+            }
+            if lost {
+                request.monitor_lost.unwrap()();
+                f.runner.handle(f.commands.try_recv().unwrap());
+            } else {
+                f.deliver(request, false);
+            }
+            assert_eq!(f.view().monitoring, stale);
+            assert_eq!(f.view().message.is_none(), stale);
+            if !stale {
+                assert!((f.audio)().is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn history_save_does_not_block_settings_and_failure_preserves_the_previous_state() {
+    let mut f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("not-a-directory");
+    std::fs::write(&path, "fixture").unwrap();
+    let shared = Arc::get_mut(&mut f.runner.shared).unwrap();
+    shared.store = Store::new(path);
+    let result = shared.change_history(|history, _| {
+        assert!(shared.data.try_lock().is_ok());
+        history.next_id = 42;
+    });
+    assert!(result.is_err());
+    assert_eq!(lock(&shared.data).history.next_id, 0);
+}
+
+#[test]
+fn cancelled_key_prompt_frees_the_audio_owner_before_the_read_finishes() {
+    let f = Fixture::new();
+    let shared = f.runner.shared.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (began, ready) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let (done, ended) = mpsc::channel();
+    let token = cancel.clone();
+    let resolver = shared.clone();
+    let audio = std::thread::spawn(move || {
+        let result = shared.preflight_with(&token, move || {
+            let _lock = lock(&resolver.client);
+            began.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+            None
+        });
+        done.send(result.is_none()).unwrap();
+    });
+    ready.recv_timeout(Duration::from_secs(1)).unwrap();
+    cancel.store(true, Ordering::Release);
+    assert!(ended.recv_timeout(Duration::from_secs(1)).unwrap());
+    assert!(f.runner.shared.client.try_lock().is_err());
+    release.send(()).unwrap();
+    audio.join().unwrap();
+}
+
+#[test]
+fn a_fresh_preflight_needs_no_worker_and_a_cold_one_reports_missing_key() {
+    let f = Fixture::new();
+    let shared = &f.runner.shared;
+    let token = AtomicBool::new(false);
+    assert!(shared.preflight_with(&token, || None).is_none());
+    let client = Arc::new(crate::gemini::Client::new("test", Default::default()).unwrap());
+    *lock(&shared.client) =
+        Some(super::super::CachedClient { client: client.clone(), secret: "test".into(), checked: Instant::now() });
+    let cached = shared.preflight_with(&token, || panic!("no read")).unwrap();
+    assert!(Arc::ptr_eq(&client, &cached));
+}
+
+#[test]
+fn interrupted_modifier_chord_must_fully_release_before_a_real_tap() {
+    let option = Modifiers { option: true, ..Modifiers::NONE };
+    let chord = Modifiers { shift: true, ..option };
+    for mode in [HotkeyMode::Toggle, HotkeyMode::Hold] {
+        for interrupted in [chord, option] {
+            let mut f = Fixture::new();
+            lock(&f.runner.shared.data).settings.hotkey_mode = mode;
+            f.runner.matcher = Matcher::new(crate::hotkey::Hotkey { key_code: None, modifiers: option });
+            let flags = |modifiers| KeyInput::Flags { modifiers };
+            f.key(flags(chord));
+            f.runner.handle(Command::TapInterrupted(interrupted));
+            f.key(flags(option));
+            assert_eq!(f.view().phase, Phase::Idle);
+            f.key(flags(Modifiers::NONE));
+            assert_eq!(f.view().phase, Phase::Idle);
+            f.key(flags(option));
+            if mode == HotkeyMode::Toggle {
+                f.key(flags(Modifiers::NONE));
+            }
+            assert_eq!(f.view().phase, Phase::Recording);
+        }
     }
 }

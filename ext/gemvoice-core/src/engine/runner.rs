@@ -14,14 +14,13 @@ use serde_json::json;
 use super::{Command, Shared};
 use crate::debug_log;
 use crate::dictation::{Action, action_for, escape_cancels};
-use crate::gemini::{Client, ClientConfig, GeminiError, Mode, TranscribeOptions};
+use crate::gemini::{GeminiError, Mode, TranscribeOptions};
 use crate::history::EntryKind;
 use crate::hotkey::{Capture, CaptureStep, KEY_ESCAPE, KeyInput, Matcher};
-use crate::keychain;
 use crate::platform::audio::{MAX_RECORDING_SECS, Open, Opened, Recorder, Recording};
-use crate::platform::ducking::Ducker;
+use crate::platform::ducking::{Ducker, Journal};
 use crate::platform::paste::{self, PasteOutcome};
-use crate::settings::PasteMethod;
+use crate::settings::{HotkeyMode, PasteMethod};
 use crate::state_machine::{Event, Machine, Phase};
 use crate::storage::now_ms;
 use crate::transcribe::Outcome;
@@ -32,11 +31,36 @@ const ERROR_HOLD: Duration = Duration::from_secs(5);
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Runs the transcription body; a panic becomes an error so the phase can
+/// never stay stuck in Transcribing waiting for a result that will not come.
+fn guard_transcription(work: impl FnOnce() -> Result<Outcome, GeminiError>) -> Result<Outcome, GeminiError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        debug_log::event("dictation.worker_panicked", serde_json::Value::Null);
+        Err(GeminiError::Decode("internal error".into()))
+    })
+}
+
+/// How often a live recording is checked for a dead microphone.
+const RECORDING_POLL: Duration = Duration::from_millis(100);
+
+/// The longest the runner may sleep before a timer needs service.
+fn wait_for(phase: Phase, opening: Option<Duration>, error: Option<Duration>) -> Option<Duration> {
+    match phase {
+        Phase::Recording => Some(match opening {
+            Some(elapsed) => OPEN_TIMEOUT.saturating_sub(elapsed).min(RECORDING_POLL),
+            None => RECORDING_POLL,
+        }),
+        Phase::Error => error.map(|elapsed| ERROR_HOLD.saturating_sub(elapsed)),
+        _ => None,
+    }
+}
+
 pub(super) struct Runner {
     shared: Arc<Shared>,
     tx: Sender<Command>,
     machine: Machine,
     matcher: Matcher,
+    held_session: Option<u64>,
     recorder: Recorder,
     duck: Ducker,
     monitor_cancel: Arc<AtomicBool>,
@@ -55,13 +79,15 @@ impl Runner {
         let settings = shared.settings();
         let hotkey = settings.hotkey;
         let microphone = settings.microphone;
+        let duck = Ducker::with_journal(Journal::at(shared.store.dir().join("ducked-volume.txt")));
         Runner {
             shared,
             tx,
             machine: Machine::default(),
             matcher: Matcher::new(hotkey),
+            held_session: None,
             recorder,
-            duck: Ducker::default(),
+            duck,
             monitor_cancel: Arc::new(AtomicBool::new(false)),
             opening: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -75,7 +101,11 @@ impl Runner {
 
     pub(super) fn run(mut self, rx: &Receiver<Command>) {
         loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            let received = match self.next_wait() {
+                Some(wait) => rx.recv_timeout(wait),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match received {
                 Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 // A steady stream of commands (key events) must not starve the
                 // recording deadline and error timers, so they tick after each one.
@@ -92,9 +122,25 @@ impl Runner {
         self.recorder.discard();
     }
 
+    /// How long the loop may sleep: `None` means block until a command
+    /// arrives (idle, transcribing and pasting have nothing to time).
+    fn next_wait(&self) -> Option<Duration> {
+        wait_for(self.machine.phase(), self.opening.map(|t| t.elapsed()), self.error_at.map(|t| t.elapsed()))
+    }
+
     fn handle(&mut self, command: Command) {
         match command {
             Command::Key(input, at) => self.key(input, at),
+            Command::TapInterrupted(flags) => {
+                self.matcher.interrupt(flags);
+                if self.capture.is_some() {
+                    self.capture = Some(Capture::default());
+                }
+                if self.held_session.take() == Some(self.machine.session()) && self.machine.phase() == Phase::Recording
+                {
+                    self.cancel();
+                }
+            }
             Command::Opened { session, result } => self.opened(session, result),
             Command::MissingKey(session) => {
                 if self.is_opening(session) {
@@ -103,7 +149,9 @@ impl Runner {
             }
             Command::MonitorFailed(token, error) => {
                 if !token.load(Ordering::Acquire) {
-                    self.shared.update_view(|v| v.message = Some(error));
+                    self.monitor = false;
+                    self.apply_monitor();
+                    self.publish_with(|v| v.message = Some(error));
                 }
             }
             Command::Start => self.start(Instant::now()),
@@ -197,7 +245,12 @@ impl Runner {
         let modifier_only = self.matcher.hotkey().key_code.is_none();
         let action = action_for(mode, phase, event, modifier_only);
         match action {
-            Some(Action::Start) => self.start(at),
+            Some(Action::Start) => {
+                self.start(at);
+                if mode == HotkeyMode::Hold {
+                    self.held_session = Some(self.machine.session());
+                }
+            }
             Some(Action::Stop) => self.stop(),
             Some(Action::Cancel) => self.cancel(),
             None => {}
@@ -238,9 +291,14 @@ impl Runner {
             let tx = self.tx.clone();
             let token = Arc::new(AtomicBool::new(false));
             self.monitor_cancel = token.clone();
+            let lost_tx = tx.clone();
+            let lost_token = token.clone();
             self.recorder.open(Open {
                 device: self.shared.settings().microphone,
                 collect: false,
+                monitor_lost: Some(Box::new(move || {
+                    let _ = lost_tx.send(Command::MonitorFailed(lost_token, "The microphone stopped working".into()));
+                })),
                 requested: Instant::now(),
                 cancelled: token.clone(),
                 preflight: Box::new(|| true),
@@ -272,6 +330,7 @@ impl Runner {
             return;
         }
         self.error_at = None;
+        self.held_session = None;
         self.started = None;
         self.opening = Some(at);
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -287,17 +346,28 @@ impl Runner {
         let session = self.machine.session();
         let tx = self.tx.clone();
         let preflight_tx = tx.clone();
+        let cancelled = self.cancel.clone();
+        let shared = self.shared.clone();
         self.recorder.open(Open {
             device: self.shared.settings().microphone,
             collect: true,
+            monitor_lost: None,
             requested: at,
             cancelled: self.cancel.clone(),
             preflight: Box::new(move || {
-                if keychain::resolve().is_none() {
-                    let _ = preflight_tx.send(Command::MissingKey(session));
-                    return false;
+                match shared.preflight_client(&cancelled) {
+                    Some(client) => {
+                        // Refresh the pooled connection while the user is still speaking.
+                        client.warm_in_background();
+                        true
+                    }
+                    None => {
+                        if !cancelled.load(Ordering::Acquire) {
+                            let _ = preflight_tx.send(Command::MissingKey(session));
+                        }
+                        false
+                    }
                 }
-                true
             }),
             reply: Box::new(move |result| {
                 let _ = tx.send(Command::Opened { session, result });
@@ -384,40 +454,39 @@ impl Runner {
         self.spawn_transcription(recording);
     }
 
-    fn spawn_transcription(&self, recording: Recording) {
+    fn spawn_transcription(&mut self, recording: Recording) {
         let session = self.machine.session();
         let cancel = self.cancel.clone();
         let tx = self.tx.clone();
-        let settings = self.shared.settings();
-        let vocabulary = self.shared.active_terms();
-        let corrections = self.shared.corrections();
-        std::thread::spawn(move || {
-            let duration = duration_ms(recording.mono.len(), recording.sample_rate);
-            let wav = dictation_wav(&recording.mono, recording.sample_rate);
-            drop(recording);
-            let options = TranscribeOptions {
-                mode: Mode::Vocabulary,
-                vocabulary,
-                language_codes: settings.language_codes.clone(),
-                smart: settings.smart_formatting,
-            };
-            debug_log::event(
-                "dictation.request",
-                json!({
-                    "session": session,
-                    "wav_bytes": wav.len(),
-                    "audio_ms": duration,
-                    "vocabulary_terms": options.vocabulary.len(),
-                    "languages": options.language_codes,
-                    "smart": options.smart,
-                }),
-            );
-            let result = keychain::resolve()
-                .ok_or(GeminiError::MissingKey)
-                .and_then(|key| Client::new(key.secret, ClientConfig::default()))
-                .and_then(|client| {
+        let shared = self.shared.clone();
+        let spawned = std::thread::Builder::new().name("gemvoice-transcribe".into()).spawn(move || {
+            let result = guard_transcription(move || {
+                let settings = shared.settings();
+                let vocabulary = shared.active_terms();
+                let corrections = shared.corrections();
+                let duration = duration_ms(recording.mono.len(), recording.sample_rate);
+                let wav = dictation_wav(&recording.mono, recording.sample_rate);
+                drop(recording);
+                let options = TranscribeOptions {
+                    mode: Mode::Vocabulary,
+                    vocabulary,
+                    language_codes: settings.language_codes.clone(),
+                    smart: settings.smart_formatting,
+                };
+                debug_log::event(
+                    "dictation.request",
+                    json!({
+                        "session": session,
+                        "wav_bytes": wav.len(),
+                        "audio_ms": duration,
+                        "vocabulary_terms": options.vocabulary.len(),
+                        "languages": options.language_codes,
+                        "smart": options.smart,
+                    }),
+                );
+                shared.with_client(|client| {
                     let started = Instant::now();
-                    let transcript = client.transcribe_inline("audio/wav", wav, &options, &cancel)?;
+                    let transcript = client.transcribe_inline("audio/wav", &wav, &options, &cancel)?;
                     let latency = started.elapsed().as_millis() as u64;
                     let mut outcome = Outcome::new(transcript, Mode::Vocabulary, Some(duration), latency);
                     let replaced = outcome.correct(&corrections);
@@ -425,10 +494,14 @@ impl Runner {
                         debug_log::event("dictation.sounds_like", json!({ "session": session, "replaced": replaced }));
                     }
                     Ok(outcome)
-                });
+                })
+            });
             log_result(session, &result);
             let _ = tx.send(Command::Transcribed { session, result: Box::new(result) });
         });
+        if spawned.is_err() {
+            self.fault("worker_start", "Could not start transcription".into());
+        }
     }
 
     fn transcribed(&mut self, session: u64, result: Result<Outcome, GeminiError>) {
@@ -458,11 +531,24 @@ impl Runner {
         self.publish();
         let tx = self.tx.clone();
         let text = outcome.text;
-        std::thread::spawn(move || {
-            let outcome =
-                paste::deliver(&text, settings.paste_method == PasteMethod::Paste, settings.restore_clipboard);
-            let _ = tx.send(Command::Pasted { session, outcome });
+        let spawned = std::thread::Builder::new().name("gemvoice-paste".into()).spawn(move || {
+            let sent = std::cell::Cell::new(false);
+            let done = |outcome| {
+                sent.set(true);
+                let _ = tx.send(Command::Pasted { session, outcome });
+            };
+            let paste_now = settings.paste_method == PasteMethod::Paste;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                paste::deliver(&text, paste_now, settings.restore_clipboard, done);
+            }));
+            if result.is_err() && !sent.get() {
+                debug_log::event("paste.panicked", json!({ "session": session }));
+                let _ = tx.send(Command::Pasted { session, outcome: PasteOutcome::Failed });
+            }
         });
+        if spawned.is_err() {
+            self.pasted(session, PasteOutcome::Failed);
+        }
     }
 
     fn pasted(&mut self, session: u64, outcome: PasteOutcome) {

@@ -75,6 +75,11 @@ impl History {
             .collect()
     }
 
+    pub(crate) fn earlier(&self) -> &[HistoryEntry] {
+        let entries = self.entries.get(1..).unwrap_or_default();
+        &entries[..entries.len().min(3)]
+    }
+
     /// The newest dictation, for paste-last.
     pub fn last_transcript(&self) -> Option<&str> {
         self.entries.first().map(|e| e.transcript.as_str()).filter(|t| !t.is_empty())
@@ -89,6 +94,19 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_skips_latest_and_never_asks_for_more_than_three_entries() {
+        let mut history = History::default();
+        for n in 0usize..10 {
+            let earlier = history.earlier();
+            assert_eq!(earlier.len(), n.saturating_sub(1).min(3));
+            for (i, item) in earlier.iter().enumerate() {
+                assert_eq!(item.id, format!("h{}", n - i - 1));
+            }
+            history.push(HistoryEntry::default(), 10);
+        }
+    }
 
     #[test]
     fn push_limits_and_searches() {

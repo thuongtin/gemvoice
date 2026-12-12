@@ -20,7 +20,7 @@ use nsh_core::prelude::*;
 
 pub use types::{Entry, FileJob, FileOutput, ImportReport, KeyInfo, Mic, Perms, Prefs, ScreenPoint, Status, Term};
 
-/// Continuous levels, the recording clock and tap health only.
+/// Continuous levels and the recording clock, only while one is moving.
 const PUMP_PERIOD: Duration = Duration::from_millis(50);
 
 /// How long quitting waits for the engine to restore volume.
@@ -43,9 +43,11 @@ fn read_launched_at_login() -> bool {
 }
 
 thread_local! {
-    /// The pump's task: dropping it would cancel it, so it is kept here
-    /// for the life of the app.
-    static PUMP: RefCell<Option<[Spawned<()>; 2]>> = const { RefCell::new(None) };
+    /// Keep the change listener handle as a once-per-thread registration guard.
+    static PUMP: RefCell<Option<Spawned<()>>> = const { RefCell::new(None) };
+    /// The meter timer; it exists only while recording or monitoring, so an
+    /// idle app has no timer at all.
+    static METER: RefCell<Option<Spawned<()>>> = const { RefCell::new(None) };
 }
 
 /// The engine shared by every window, started on first use with the data
@@ -69,9 +71,10 @@ async fn off_main<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> 
     blocking(f).await.map_err(|e| format!("Background task failed: {e}"))
 }
 
-/// Keeps the `Status` global in step with the engine: on every change, when
-/// the key listener comes up or goes down, and continuously while the meter
-/// or the recording clock moves.
+/// Keeps the `Status` global in step with the engine: on every change
+/// (the key listener coming up or going down included) and, through a timer
+/// that runs only meanwhile, continuously while the meter or the recording
+/// clock moves.
 fn start_pump(state: Signal<Status>) {
     if PUMP.with(|p| p.borrow().is_some()) {
         return;
@@ -84,28 +87,68 @@ fn start_pump(state: Signal<Status>) {
         hud::notify();
         let _ = wake.try_send(());
     });
-    let tasks = Owner::detached().run(|| {
-        let edges = spawn(async move {
+    let edges = Owner::detached().run(|| {
+        spawn(async move {
             while changes.recv().await.is_ok() {
                 refresh(state, false);
+                sync_meter(state);
             }
-        });
-        let meter = set_interval(PUMP_PERIOD, move || refresh(state, true));
-        [edges, meter]
+        })
     });
-    PUMP.with(|p| *p.borrow_mut() = Some(tasks));
+    PUMP.with(|p| *p.borrow_mut() = Some(edges));
+}
+
+/// Whether the status moves on its own, so the meter timer must run.
+fn meter_needed(phase: &str, monitoring: bool, opened: bool) -> bool {
+    if phase == "recording" { opened } else { monitoring }
+}
+
+/// Starts or stops the meter timer to match the status. Called from the
+/// change listener, never from inside the tick itself.
+fn sync_meter(state: Signal<Status>) {
+    let needed = state.with(|s| meter_needed(&s.phase, s.monitoring, s.device.is_some()));
+    METER.with(|m| {
+        sync_interval(
+            &mut m.borrow_mut(),
+            needed,
+            || Owner::detached().run(|| set_interval(PUMP_PERIOD, move || refresh(state, true))),
+            Spawned::cancel,
+        );
+    });
+}
+
+/// nsh 0.9 spawn_future detaches its tasks. Dropping the handle alone
+/// leaves another 20 Hz interval running after every microphone session.
+fn sync_interval<T>(slot: &mut Option<T>, needed: bool, start: impl FnOnce() -> T, cancel: impl FnOnce(T)) {
+    if needed {
+        slot.get_or_insert_with(start);
+    } else if let Some(handle) = slot.take() {
+        cancel(handle);
+    }
 }
 
 fn refresh(state: Signal<Status>, tick: bool) {
     let engine = engine();
-    let changed = state.with(|s| {
-        s.version != engine.version() as f64
-            || s.key_tap_active != engine.key_tap_active()
-            || (tick && (s.phase == "recording" || s.monitoring))
-    });
-    if changed {
-        state.set(Status::from(&engine.snapshot()));
+    let (version, active, moving) =
+        state.with(|s| (s.version as u64, s.key_tap_active, meter_needed(&s.phase, s.monitoring, s.device.is_some())));
+    if version == engine.version() && active == engine.key_tap_active() {
+        if !tick || !moving {
+            return;
+        }
+        if let Some(meter) = engine.meter(version) {
+            // Equal samples still advance the rolling waveform.
+            state.update(|s| apply_meter(s, meter));
+            return;
+        }
     }
+    state.set(Status::from(&engine.snapshot()));
+}
+
+fn apply_meter(status: &mut Status, meter: gemvoice_core::engine::Meter) {
+    status.elapsed_ms = meter.elapsed_ms as f64;
+    status.rms_dbfs = meter.rms_dbfs;
+    status.peak_dbfs = meter.peak_dbfs;
+    status.level = types::meter_level(meter.rms_dbfs);
 }
 
 /// GemVoice's dictation engine: recording, transcription, history,
@@ -120,6 +163,7 @@ impl GemVoice {
         let state = global::<Status>();
         start_pump(state);
         state.set(Status::from(&engine().snapshot()));
+        sync_meter(state);
         state
     }
 
@@ -191,6 +235,11 @@ impl GemVoice {
     /// History entries whose text or file name contains `query`, newest first.
     pub fn history(query: String) -> Vec<Entry> {
         engine().history(&query).iter().map(Entry::from).collect()
+    }
+
+    /// Three earlier Home entries without transferring the entire history.
+    pub fn earlier_entries() -> Vec<Entry> {
+        engine().earlier_entries().iter().map(Entry::from).collect()
     }
 
     /// Deletes one history entry.
@@ -388,4 +437,55 @@ fn write_text(path: PathBuf, text: &str) -> Result<(), String> {
 fn native(registry: &mut Registry) {
     LAUNCHED_AT_LOGIN.get_or_init(read_launched_at_login);
     registry.module::<GemVoice>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Status, apply_meter, meter_needed};
+
+    #[test]
+    fn every_active_run_has_exactly_one_explicit_cancel() {
+        for pattern in 0u16..256 {
+            let mut slot = None;
+            let mut starts = 0;
+            let mut cancels = 0;
+            for bit in 0..=8 {
+                let active = pattern & (1 << bit) != 0;
+                super::sync_interval(
+                    &mut slot,
+                    active,
+                    || {
+                        starts += 1;
+                        starts
+                    },
+                    |id| {
+                        cancels += 1;
+                        assert_eq!(id, cancels);
+                    },
+                );
+                assert_eq!(starts - cancels, i32::from(active));
+            }
+            assert!(slot.is_none());
+        }
+    }
+
+    #[test]
+    fn meter_updates_keep_the_published_view_intact() {
+        let mut status = Status { version: 42., phase: "recording".into(), ..Status::default() };
+        apply_meter(&mut status, gemvoice_core::engine::Meter { elapsed_ms: 123, rms_dbfs: -30., peak_dbfs: -10. });
+        assert_eq!((status.elapsed_ms, status.rms_dbfs, status.peak_dbfs, status.level), (123., -30., -10., 0.5));
+        assert_eq!(status.version, 42.);
+        assert_eq!(status.phase, "recording");
+    }
+
+    #[test]
+    fn the_meter_runs_only_while_something_moves() {
+        assert!(!meter_needed("recording", false, false));
+        assert!(!meter_needed("recording", true, false));
+        assert!(meter_needed("recording", false, true));
+        assert!(meter_needed("idle", true, false));
+        for phase in ["idle", "transcribing", "pasting", "cancelling", "error"] {
+            assert!(!meter_needed(phase, false, true), "{phase}");
+        }
+    }
 }

@@ -8,6 +8,12 @@ keywords = ["nshm"]
 
 [workspace]
 
+# Unwinding stays on: the worker panic guards rely on catch_unwind.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [dependencies]
 async-channel = "2.5"
 gemvoice-core = { path = "../gemvoice-core" }

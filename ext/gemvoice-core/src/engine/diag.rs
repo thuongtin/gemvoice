@@ -5,9 +5,6 @@ use serde_json::{Value, json};
 
 use super::Data;
 use crate::debug_log;
-use crate::keychain::{self, KeySource};
-use crate::platform::audio::list_inputs;
-use crate::platform::permissions;
 use crate::settings::Settings;
 
 /// The settings as logged: every field (none is secret) plus the hotkey label.
@@ -19,31 +16,21 @@ pub(super) fn settings_summary(settings: &Settings) -> Value {
     value
 }
 
-fn os_version() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
 /// Starts the log for the data in `dir` and records how the app starts.
 pub(super) fn startup(dir: &std::path::Path, data: &Data) {
     debug_log::init(dir.join("logs"), data.settings.debug_logging);
-    let key_source = keychain::resolve().map(|k| match k.source {
-        KeySource::Keychain => "keychain",
-        KeySource::Environment => "environment",
-    });
-    let mics: Vec<Value> =
-        list_inputs().iter().map(|m| json!({ "id": m.id, "name": m.name, "default": m.is_default })).collect();
+    if !data.settings.debug_logging {
+        return;
+    }
+    // Diagnostics must not prompt for a key or enumerate CoreAudio devices
+    // before the app can show its first frame.
     debug_log::event(
         "app.start",
         json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "os": os_version(),
             "arch": std::env::consts::ARCH,
             "exe": std::env::current_exe().ok().map(|p| p.display().to_string()),
             "pid": std::process::id(),
-            "key_source": key_source,
-            "permissions": permissions::check(),
-            "microphones": mics,
             "settings": settings_summary(&data.settings),
             "history_entries": data.history.entries.len(),
             "vocabulary_active": data.vocabulary.entries.iter().filter(|e| e.enabled).count(),

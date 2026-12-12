@@ -5,13 +5,14 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::error::{GeminiError, from_http, redact_secrets};
-use super::request::{AudioSource, TranscribeOptions, build_body};
+use super::request::{AudioSource, TranscribeOptions, build_body, inline_payload};
 use super::response::{Transcript, parse};
 use super::{API_BASE, INLINE_MAX_BYTES, MODEL};
 use crate::debug_log;
@@ -53,6 +54,25 @@ pub struct Client {
     key: String,
     config: ClientConfig,
     agent: ureq::Agent,
+    /// When a request last finished, so `warm_up` can skip a live connection.
+    last_used: std::sync::Mutex<Option<Instant>>,
+    warming: AtomicBool,
+}
+
+struct WarmLease(Arc<Client>);
+
+impl Drop for WarmLease {
+    fn drop(&mut self) {
+        self.0.warming.store(false, Ordering::Release);
+    }
+}
+
+/// An idle connection is dropped by the pool after 15 s; refresh it a little before.
+const WARM_WINDOW: Duration = Duration::from_secs(10);
+
+/// True when a connection used at `last` is still expected to be pooled.
+fn is_warm(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|at| now.saturating_duration_since(at) < WARM_WINDOW)
 }
 
 impl std::fmt::Debug for Client {
@@ -97,6 +117,14 @@ pub fn with_retry<T>(
     }
 }
 
+/// How long a dictation request may take: a short clip gets a short
+/// deadline (a stalled connection fails in seconds instead of minutes), a
+/// long one gets more time to upload, never above `cap`.
+pub fn inline_timeout(audio_bytes: usize, cap: Duration) -> Duration {
+    let upload = Duration::from_secs((audio_bytes / (64 * 1024)) as u64);
+    (Duration::from_secs(15) + upload).min(cap)
+}
+
 fn transport_error(error: ureq::Error) -> GeminiError {
     match error {
         ureq::Error::Timeout(_) => GeminiError::Timeout,
@@ -132,7 +160,7 @@ impl Client {
             .user_agent("GemVoice/0.1")
             .build()
             .new_agent();
-        Ok(Client { key, config, agent })
+        Ok(Client { key, config, agent, warming: AtomicBool::new(false), last_used: std::sync::Mutex::new(None) })
     }
 
     /// The model's metadata: proves the key works without sending audio.
@@ -154,17 +182,68 @@ impl Client {
         Ok(value.get("displayName").or_else(|| value.get("name")).and_then(Value::as_str).unwrap_or(MODEL).to_owned())
     }
 
+    fn reserve_warm(self: &Arc<Self>) -> Option<WarmLease> {
+        if is_warm(self.last_used(), Instant::now()) || self.warming.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(WarmLease(self.clone()))
+    }
+
+    /// At most one speculative request per pool. Even a thread creation
+    /// failure releases the lease and leaves microphone startup unaffected.
+    pub(crate) fn warm_in_background(self: &Arc<Self>) {
+        if let Some(lease) = self.reserve_warm() {
+            let _ = std::thread::Builder::new().name("gemvoice-warm".into()).spawn(move || lease.0.warm_up());
+        }
+    }
+
+    /// Opens (or keeps warm) a pooled connection to the API without sending
+    /// audio, so the TLS handshake happens while the user is still talking.
+    /// Best effort: the outcome is only logged.
+    pub fn warm_up(&self) {
+        if is_warm(self.last_used(), Instant::now()) {
+            return;
+        }
+        let url = format!("{}/v1beta/models/{MODEL}", self.config.base_url);
+        let started = Instant::now();
+        let status = self
+            .agent
+            .get(&url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .header("x-goog-api-key", &self.key)
+            .call()
+            .ok()
+            .map(|mut response| {
+                // Drain the body: an unread response never returns its connection to the pool.
+                let _ = response.body_mut().read_to_vec();
+                response.status().as_u16()
+            });
+        if status.is_some() {
+            self.touch();
+        }
+        debug_log::event("gemini.warm", json!({ "status": status, "ms": started.elapsed().as_millis() as u64 }));
+    }
+
+    fn last_used(&self) -> Option<Instant> {
+        *self.last_used.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn touch(&self) {
+        *self.last_used.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    }
+
     /// Transcribes in-memory audio sent inline.
     pub fn transcribe_inline(
         &self,
         mime: &str,
-        data: Vec<u8>,
+        data: &[u8],
         options: &TranscribeOptions,
         cancel: &AtomicBool,
     ) -> Result<Transcript, GeminiError> {
-        let source = AudioSource::Inline { mime: mime.to_owned(), data };
-        let body = build_body(&source, options);
-        self.generate(&body, self.config.request_timeout, cancel)
+        let timeout = inline_timeout(data.len(), self.config.request_timeout);
+        self.generate_payload(inline_payload(mime, data, options), timeout, cancel)
     }
 
     /// Transcribes a file: inline when small, through the Files API when
@@ -182,8 +261,7 @@ impl Client {
             progress("Sending audio");
             let data = std::fs::read(path).map_err(|e| GeminiError::Io(e.to_string()))?;
             let timeout = self.config.request_timeout.max(Duration::from_secs(120));
-            let body = build_body(&AudioSource::Inline { mime: mime.to_owned(), data }, options);
-            return self.generate(&body, timeout, cancel);
+            return self.generate_payload(inline_payload(mime, &data, options), timeout, cancel);
         }
         progress(&format!("Uploading {} MB", size / (1024 * 1024)));
         let file = self.upload(path, mime, size, cancel)?;
@@ -199,8 +277,16 @@ impl Client {
     }
 
     fn generate(&self, body: &Value, timeout: Duration, cancel: &AtomicBool) -> Result<Transcript, GeminiError> {
+        self.generate_payload(body.to_string(), timeout, cancel)
+    }
+
+    fn generate_payload(
+        &self,
+        payload: String,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Transcript, GeminiError> {
         let url = format!("{}/v1beta/models/{MODEL}:generateContent", self.config.base_url);
-        let payload = body.to_string();
         let text = with_retry(self.config.max_attempts, self.config.backoff, cancel, |attempt| {
             exchange("generateContent", attempt, payload.len(), || {
                 self.agent
@@ -213,6 +299,7 @@ impl Client {
                     .send(payload.as_bytes())
             })
         })?;
+        self.touch();
         if cancel.load(Ordering::SeqCst) {
             return Err(GeminiError::Cancelled);
         }
@@ -409,6 +496,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_timeout_grows_with_audio_and_respects_the_cap() {
+        let cap = Duration::from_secs(60);
+        assert_eq!(inline_timeout(0, cap), Duration::from_secs(15));
+        assert_eq!(inline_timeout(160_000, cap), Duration::from_secs(17));
+        assert_eq!(inline_timeout(usize::MAX / 2, cap), cap);
+        assert_eq!(inline_timeout(0, Duration::from_secs(5)), Duration::from_secs(5));
+    }
+
+    #[test]
     fn retries_only_retryable_errors() {
         let cancel = AtomicBool::new(false);
         let mut calls = 0;
@@ -517,6 +613,72 @@ mod tests {
         );
         assert_eq!(seen[3].1, 4096, "the retry sends the whole file again");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cold_pool_allows_one_warm_worker_and_a_warm_pool_needs_none() {
+        let client = Arc::new(Client::new("test", ClientConfig::default()).unwrap());
+        let lease = client.reserve_warm().unwrap();
+        assert!(client.reserve_warm().is_none());
+        drop(lease);
+        assert!(client.reserve_warm().is_some());
+        client.touch();
+        assert!(client.reserve_warm().is_none());
+    }
+
+    #[test]
+    fn warm_window_expires() {
+        let now = Instant::now();
+        assert!(!is_warm(None, now));
+        assert!(is_warm(Some(now), now));
+        assert!(!is_warm(Some(now), now + WARM_WINDOW));
+        assert!(is_warm(Some(now + Duration::from_secs(1)), now));
+    }
+
+    #[test]
+    fn warm_up_and_dictation_share_one_connection() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            // Only one accept: a second connection would never be served.
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let ok = serde_json::json!({
+                "candidates": [{ "content": { "parts": [{ "text": "hello" }] }, "finishReason": "STOP" }]
+            })
+            .to_string();
+            let mut lines = Vec::new();
+            for body in ["{}".to_owned(), ok] {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                lines.push(line.trim().to_owned());
+                let response = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                reader.get_mut().write_all(response.as_bytes()).unwrap();
+            }
+            lines
+        });
+        let config = ClientConfig { base_url: base, ..ClientConfig::default() };
+        let client = Client::new("test-key", config).unwrap();
+        client.warm_up();
+        let cancel = AtomicBool::new(false);
+        let transcript = client.transcribe_inline("audio/wav", &[1, 2, 3], &TranscribeOptions::default(), &cancel);
+        assert_eq!(transcript.unwrap().text, "hello");
+        let lines = server.join().unwrap();
+        assert!(lines[0].starts_with("GET /v1beta/models/"));
+        assert!(lines[1].starts_with("POST /v1beta/models/") && lines[1].contains(":generateContent"));
     }
 
     #[test]

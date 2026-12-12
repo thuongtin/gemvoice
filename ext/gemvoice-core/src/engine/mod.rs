@@ -41,6 +41,7 @@ use crate::vocab::{ImportSummary, MAX_TERMS, VocabEntry, VocabSource, Vocabulary
 /// Messages for the dictation thread.
 enum Command {
     Key(KeyInput, Instant),
+    TapInterrupted(crate::hotkey::Modifiers),
     Opened { session: u64, result: Result<audio::Opened, String> },
     MissingKey(u64),
     MonitorFailed(Arc<AtomicBool>, String),
@@ -68,6 +69,7 @@ struct View {
     error: Option<String>,
     message: Option<String>,
     file: FileView,
+    file_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for View {
@@ -82,6 +84,7 @@ impl Default for View {
             error: None,
             message: None,
             file: FileView::default(),
+            file_cancel: None,
         }
     }
 }
@@ -99,16 +102,73 @@ struct Shared {
     version: AtomicU64,
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
     levels: Arc<Levels>,
-    file_cancel: Mutex<Arc<AtomicBool>>,
+    history_writer: Mutex<()>,
+    /// One client (and so one TLS connection pool) for every request; it is
+    /// rebuilt only after the key changes or is rejected.
+    client: Mutex<Option<CachedClient>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// How long a resolved key is trusted before the Keychain is read again.
+const KEY_RECHECK: Duration = Duration::from_secs(30);
+
+/// A pooled client with the key it was built from.
+struct CachedClient {
+    client: Arc<Client>,
+    secret: String,
+    checked: Instant,
+}
+
+/// Returns the cached client while its key is fresh or unchanged, and builds
+/// a new one (a new connection pool) when the key changed or none is cached.
+fn refresh_client(
+    slot: &mut Option<CachedClient>,
+    now: Instant,
+    resolve: impl FnOnce() -> Result<Option<String>, keychain::KeyError>,
+) -> Result<Arc<Client>, GeminiError> {
+    if let Some(cached) = slot.as_ref()
+        && now.saturating_duration_since(cached.checked) < KEY_RECHECK
+    {
+        return Ok(cached.client.clone());
+    }
+    let secret = match resolve() {
+        Ok(Some(secret)) => secret,
+        Ok(None) => {
+            // An explicit deletion from another process is not a read failure.
+            *slot = None;
+            return Err(GeminiError::MissingKey);
+        }
+        Err(_) => {
+            let cached = slot.as_mut().ok_or(GeminiError::MissingKey)?;
+            cached.checked = now;
+            return Ok(cached.client.clone());
+        }
+    };
+    if let Some(cached) = slot.as_mut()
+        && cached.secret == secret
+    {
+        cached.checked = now;
+        return Ok(cached.client.clone());
+    }
+    let client = Arc::new(Client::new(secret.clone(), ClientConfig::default())?);
+    *slot = Some(CachedClient { client: client.clone(), secret, checked: now });
+    Ok(client)
+}
+
 impl Shared {
     fn bump(&self) {
         self.version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Publishes a change that is not a view edit (the key tap came up or went away).
+    fn notify(&self) {
+        self.bump();
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
     }
 
     fn update_view(&self, f: impl FnOnce(&mut View)) {
@@ -124,6 +184,85 @@ impl Shared {
 
     fn settings(&self) -> Settings {
         lock(&self.data).settings.clone()
+    }
+
+    /// The shared client. The key is read again after `KEY_RECHECK`, so a
+    /// key saved from another instance or the CLI is picked up.
+    fn client(&self) -> Result<Arc<Client>, GeminiError> {
+        refresh_client(&mut lock(&self.client), Instant::now(), || match keychain::from_keychain() {
+            Ok(key) => Ok(key.or_else(keychain::from_env).map(|k| k.secret)),
+            Err(e) => keychain::from_env().map(|k| Some(k.secret)).ok_or(e),
+        })
+    }
+
+    /// Only the audio owner calls this. An OS authorization prompt can be
+    /// outstanding indefinitely. Never join that read during cancel or quit,
+    /// and never queue another reader behind it on repeated shortcut presses.
+    fn preflight_client(self: &Arc<Self>, cancelled: &AtomicBool) -> Option<Arc<Client>> {
+        let shared = self.clone();
+        self.preflight_with(cancelled, move || shared.client().ok())
+    }
+
+    fn preflight_with(
+        &self,
+        cancelled: &AtomicBool,
+        resolve: impl FnOnce() -> Option<Arc<Client>> + Send + 'static,
+    ) -> Option<Arc<Client>> {
+        const POLL: Duration = Duration::from_millis(20);
+        while !cancelled.load(Ordering::Acquire) {
+            match self.client.try_lock() {
+                Ok(slot) => {
+                    if let Some(cached) = slot.as_ref()
+                        && cached.checked.elapsed() < KEY_RECHECK
+                    {
+                        return Some(cached.client.clone());
+                    }
+                    break;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => break,
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(POLL),
+            }
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("gemvoice-key-read".into())
+            .spawn(move || {
+                let _ = tx.send(resolve());
+            })
+            .ok()?;
+        while !cancelled.load(Ordering::Acquire) {
+            match rx.recv_timeout(POLL) {
+                Ok(client) => return client,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        None
+    }
+
+    /// Forgets the cached client so the next request reads the key again.
+    fn drop_client(&self) {
+        *lock(&self.client) = None;
+    }
+
+    /// Only the rejected pool can be evicted. A late error from a cancelled
+    /// file job must not invalidate a replacement key or block the runner.
+    fn with_client<T>(&self, work: impl FnOnce(&Client) -> Result<T, GeminiError>) -> Result<T, GeminiError> {
+        let client = self.client()?;
+        let result = work(&client);
+        if matches!(
+            &result,
+            Err(GeminiError::InvalidKey(_) | GeminiError::PermissionDenied(_) | GeminiError::MissingKey)
+        ) {
+            let mut slot = lock(&self.client);
+            if slot.as_ref().is_some_and(|cached| Arc::ptr_eq(&cached.client, &client)) {
+                *slot = None;
+            }
+        }
+        result
     }
 
     fn active_terms(&self) -> Vec<String> {
@@ -153,25 +292,48 @@ impl Shared {
         let (next, out) = self.store.update_vocabulary(f).map_err(|e| format!("Could not save the vocabulary: {e}"))?;
         data.vocabulary = next;
         drop(data);
-        self.bump();
+        self.notify();
         Ok(out)
     }
 
     fn change_history<T>(&self, f: impl FnOnce(&mut History, usize) -> T) -> Result<T, String> {
-        let mut data = lock(&self.data);
+        // Serialize writers, but let the HUD and the hotkey read settings
+        // during JSON encoding and fsync of a potentially large history.
+        let writer = lock(&self.history_writer);
+        let data = lock(&self.data);
         let limit = data.settings.history_limit;
         let mut next = data.history.clone();
+        drop(data);
         let out = f(&mut next, limit);
         self.store.save_history(&next).map_err(|e| format!("Could not save history: {e}"))?;
-        data.history = next;
-        drop(data);
-        self.bump();
+        lock(&self.data).history = next;
+        drop(writer);
+        self.notify();
         Ok(out)
     }
 
     fn record(&self, entry: HistoryEntry) {
         if let Err(e) = self.change_history(|h, limit| h.push(entry, limit)) {
             self.update_view(|v| v.message = Some(e));
+        }
+    }
+}
+
+/// Only the values that can change between engine notifications.
+#[derive(Debug, PartialEq)]
+pub struct Meter {
+    pub elapsed_ms: u64,
+    pub rms_dbfs: f32,
+    pub peak_dbfs: f32,
+}
+
+impl View {
+    fn meter(&self, levels: &Levels) -> Meter {
+        let live = if self.phase == Phase::Recording { self.recording_started.is_some() } else { self.monitoring };
+        Meter {
+            elapsed_ms: self.recording_started.map_or(0, |t| t.elapsed().as_millis() as u64),
+            rms_dbfs: if live { levels.rms_dbfs() } else { crate::wav::FLOOR_DBFS },
+            peak_dbfs: if live { levels.peak_dbfs() } else { crate::wav::FLOOR_DBFS },
         }
     }
 }
@@ -238,15 +400,26 @@ impl Engine {
             version: AtomicU64::new(1),
             wake: OnceLock::new(),
             levels: recorder.levels().clone(),
-            file_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+            history_writer: Mutex::new(()),
+            client: Mutex::new(None),
         });
         let (tx, rx) = mpsc::channel();
         let runner = runner::Runner::new(shared.clone(), tx.clone(), recorder);
         let thread = std::thread::Builder::new().name("gemvoice-dictation".into()).spawn(move || runner.run(&rx)).ok();
         let key_tx = tx.clone();
-        let tap = KeyTap::start(Arc::new(move |input| {
-            let _ = key_tx.send(Command::Key(input, Instant::now()));
-        }));
+        let tap_shared = shared.clone();
+        let tap = KeyTap::start(
+            Arc::new(move |input| {
+                let _ = key_tx.send(Command::Key(input, Instant::now()));
+            }),
+            Arc::new(move || tap_shared.notify()),
+            {
+                let tx = tx.clone();
+                Arc::new(move |flags| {
+                    let _ = tx.send(Command::TapInterrupted(flags));
+                })
+            },
+        );
         Engine { shared, commands: tx, tap, thread: Mutex::new(thread) }
     }
 
@@ -279,6 +452,13 @@ impl Engine {
         self.tap.is_active()
     }
 
+    /// Skip the history, vocabulary and file exports on every 50 ms tick.
+    /// The version is checked under the same lock as phase transitions.
+    pub fn meter(&self, version: u64) -> Option<Meter> {
+        let view = lock(&self.shared.view);
+        (self.version() == version).then(|| view.meter(&self.shared.levels))
+    }
+
     /// The current state with live levels.
     pub fn snapshot(&self) -> Snapshot {
         // Read the version first. A concurrent edit may cause one extra
@@ -286,14 +466,13 @@ impl Engine {
         let version = self.version();
         let view = lock(&self.shared.view).clone();
         let data = lock(&self.shared.data);
-        let levels = &self.shared.levels;
-        let live = if view.phase == Phase::Recording { view.recording_started.is_some() } else { view.monitoring };
+        let meter = view.meter(&self.shared.levels);
         Snapshot {
             version,
             phase: view.phase.as_str(),
-            elapsed_ms: view.recording_started.map_or(0, |t| t.elapsed().as_millis() as u64),
-            rms_dbfs: if live { levels.rms_dbfs() } else { crate::wav::FLOOR_DBFS },
-            peak_dbfs: if live { levels.peak_dbfs() } else { crate::wav::FLOOR_DBFS },
+            elapsed_ms: meter.elapsed_ms,
+            rms_dbfs: meter.rms_dbfs,
+            peak_dbfs: meter.peak_dbfs,
             capturing_hotkey: view.capturing_hotkey,
             monitoring: view.monitoring,
             device: view.device,
@@ -365,6 +544,11 @@ impl Engine {
         lock(&self.shared.data).history.search(query).into_iter().cloned().collect()
     }
 
+    /// Home already shows the latest entry and needs only the next three.
+    pub fn earlier_entries(&self) -> Vec<HistoryEntry> {
+        lock(&self.shared.data).history.earlier().to_vec()
+    }
+
     /// Deletes one history entry.
     pub fn delete_history(&self, id: &str) -> Result<bool, String> {
         self.shared.change_history(|h, _| h.remove(id))
@@ -389,16 +573,21 @@ impl Engine {
             .ok_or_else(|| "There is no transcript yet".to_owned())?;
         let settings = self.settings();
         let shared = self.shared.clone();
-        std::thread::spawn(move || {
-            let outcome = paste::deliver(&text, true, settings.restore_clipboard);
-            debug_log::event("paste.last", json!({ "outcome": outcome, "chars": text.chars().count() }));
-            let message = match outcome {
-                PasteOutcome::Pasted => "Pasted the last transcript",
-                PasteOutcome::Copied => "Copied the last transcript; allow Accessibility to paste",
-                PasteOutcome::Failed => "Could not use the clipboard",
-            };
-            shared.update_view(|v| v.message = Some(message.into()));
-        });
+        std::thread::Builder::new()
+            .name("gemvoice-paste-last".into())
+            .spawn(move || {
+                let chars = text.chars().count();
+                paste::deliver(&text, true, settings.restore_clipboard, |outcome| {
+                    debug_log::event("paste.last", json!({ "outcome": outcome, "chars": chars }));
+                    let message = match outcome {
+                        PasteOutcome::Pasted => "Pasted the last transcript",
+                        PasteOutcome::Copied => "Copied the last transcript; allow Accessibility to paste",
+                        PasteOutcome::Failed => "Could not use the clipboard",
+                    };
+                    shared.update_view(|v| v.message = Some(message.into()));
+                });
+            })
+            .map_err(|_| "Could not start paste worker".to_owned())?;
         Ok(())
     }
 
@@ -470,9 +659,7 @@ impl Engine {
 
     /// Checks the API key against the model endpoint.
     pub fn test_connection(&self) -> Result<String, String> {
-        let key = keychain::resolve().ok_or_else(|| GeminiError::MissingKey.to_string())?;
-        let client = Client::new(key.secret, ClientConfig::default()).map_err(|e| e.to_string())?;
-        let result = client.test_connection();
+        let result = self.shared.with_client(Client::test_connection);
         debug_log::event(
             "gemini.test_connection",
             json!({ "ok": result.is_ok(), "error": result.as_ref().err().map(GeminiError::code) }),
@@ -499,6 +686,7 @@ impl Engine {
         let saved = keychain::save(raw).map_err(|e| e.to_string());
         debug_log::event("key.save", json!({ "ok": saved.is_ok() }));
         let masked = saved?;
+        self.shared.drop_client();
         self.shared.bump();
         Ok(masked)
     }
@@ -507,6 +695,7 @@ impl Engine {
     pub fn clear_key(&self) -> Result<(), String> {
         keychain::clear().map_err(|e| e.to_string())?;
         debug_log::event("key.clear", serde_json::Value::Null);
+        self.shared.drop_client();
         self.shared.bump();
         Ok(())
     }
@@ -569,10 +758,11 @@ impl Engine {
             return;
         };
         debug_log::event("app.stop", serde_json::Value::Null);
+        self.tap.request_stop();
         self.cancel_file();
         self.send(Command::Shutdown);
         let deadline = Instant::now() + limit;
-        while !thread.is_finished() && Instant::now() < deadline {
+        while (!thread.is_finished() || !self.tap.stopped()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         if thread.is_finished() {
@@ -580,11 +770,80 @@ impl Engine {
         } else {
             debug_log::event("app.stop_timeout", json!({ "limit_ms": limit.as_millis() }));
         }
+        if !self.tap.stopped() {
+            debug_log::event("keytap.stop_timeout", serde_json::Value::Null);
+        }
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
         self.shutdown(Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+fn test_shared(recorder: &Recorder) -> Arc<Shared> {
+    Arc::new(Shared {
+        store: Store::new("unused"),
+        data: Mutex::new(Data {
+            settings: Default::default(),
+            history: Default::default(),
+            vocabulary: Default::default(),
+        }),
+        view: Mutex::new(View::default()),
+        version: 1.into(),
+        levels: recorder.levels().clone(),
+        history_writer: Mutex::new(()),
+        wake: OnceLock::new(),
+        client: Mutex::new(None),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh(slot: &mut Option<CachedClient>, now: Instant, key: &str) -> Arc<Client> {
+        refresh_client(slot, now, || Ok(Some(key.to_string()))).unwrap()
+    }
+
+    #[test]
+    fn a_fresh_client_is_reused_without_reading_the_key() {
+        let mut slot = None;
+        let start = Instant::now();
+        let first = fresh(&mut slot, start, "k1");
+        let again = refresh_client(&mut slot, start + Duration::from_secs(1), || panic!("no read")).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+    }
+
+    #[test]
+    fn an_unchanged_key_keeps_the_connection_after_the_recheck() {
+        let mut slot = None;
+        let start = Instant::now();
+        let first = fresh(&mut slot, start, "k1");
+        let later = fresh(&mut slot, start + KEY_RECHECK + Duration::from_secs(1), "k1");
+        assert!(Arc::ptr_eq(&first, &later));
+    }
+
+    #[test]
+    fn a_rotated_key_builds_a_new_client_and_an_unreadable_key_keeps_it() {
+        let mut slot = None;
+        let start = Instant::now();
+        let first = fresh(&mut slot, start, "k1");
+        let due = start + KEY_RECHECK + Duration::from_secs(1);
+        let second = fresh(&mut slot, due, "k2");
+        assert!(!Arc::ptr_eq(&first, &second));
+        let unreadable =
+            refresh_client(&mut slot, due + KEY_RECHECK + Duration::from_secs(1), || Err(keychain::KeyError::Empty))
+                .unwrap();
+        assert!(Arc::ptr_eq(&second, &unreadable), "an unreadable key keeps the client");
+        assert!(matches!(refresh_client(&mut slot, due + KEY_RECHECK * 3, || Ok(None)), Err(GeminiError::MissingKey)));
+        assert!(slot.is_none());
+        let mut empty = None;
+        assert!(matches!(
+            refresh_client(&mut empty, due, || Err(keychain::KeyError::Empty)),
+            Err(GeminiError::MissingKey)
+        ));
     }
 }

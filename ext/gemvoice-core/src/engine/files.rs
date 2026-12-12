@@ -7,11 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::Serialize;
 use serde_json::json;
 
-use super::{Shared, lock};
+use super::{Shared, View};
 use crate::debug_log;
-use crate::gemini::{Client, ClientConfig, GeminiError, Mode, TranscribeOptions};
+use crate::gemini::{Mode, TranscribeOptions};
 use crate::history::EntryKind;
-use crate::keychain;
 use crate::storage::now_ms;
 use crate::transcribe::{FILE_EXTENSIONS, Outcome, to_srt, to_text, transcribe_path};
 
@@ -74,10 +73,9 @@ fn file_name(path: &Path) -> String {
 /// Cancels the current job and detaches it from the view at once, so a new
 /// file can start while a blocking request of the old one is still out.
 pub(super) fn cancel(shared: &Shared) {
-    let flag = lock(&shared.file_cancel).clone();
     shared.update_view(|v| {
-        flag.store(true, Ordering::SeqCst);
-        if v.file.running {
+        if let Some(flag) = v.file_cancel.take() {
+            flag.store(true, Ordering::SeqCst);
             v.file.running = false;
             v.file.progress = None;
             v.file.error = Some("Cancelled".into());
@@ -91,7 +89,8 @@ pub(super) fn cancel(shared: &Shared) {
 fn finish(shared: &Shared, cancel: &AtomicBool, f: impl FnOnce(&mut FileView)) -> bool {
     let mut applied = false;
     shared.update_view(|v| {
-        if !cancel.load(Ordering::SeqCst) {
+        if v.file_cancel.as_deref().is_some_and(|active| std::ptr::eq(active, cancel)) {
+            v.file_cancel = None;
             v.file.running = false;
             v.file.progress = None;
             f(&mut v.file);
@@ -99,6 +98,33 @@ fn finish(shared: &Shared, cancel: &AtomicBool, f: impl FnOnce(&mut FileView)) -
         }
     });
     applied
+}
+
+fn claim(view: &mut View, name: &str) -> Option<Arc<AtomicBool>> {
+    if view.file_cancel.is_some() {
+        return None;
+    }
+    let token = Arc::new(AtomicBool::new(false));
+    view.file_cancel = Some(token.clone());
+    view.file = FileView {
+        running: true,
+        source_name: Some(name.to_owned()),
+        progress: Some("Starting".into()),
+        ..FileView::default()
+    };
+    Some(token)
+}
+
+/// A failed spawn or an unwinding worker cannot strand the file screen.
+/// A replacement job always has another token.
+struct JobGuard(Arc<Shared>, Arc<AtomicBool>);
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if !self.1.load(Ordering::SeqCst) && std::thread::panicking() {
+            finish(&self.0, &self.1, |file| file.error = Some("File worker stopped".into()));
+        }
+    }
 }
 
 /// Checks `path` and starts the job on its own thread.
@@ -111,42 +137,35 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
     if !path.is_file() {
         return Err("The file does not exist".into());
     }
-    if lock(&shared.view).file.running {
-        return Err("A file is already being transcribed".into());
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-    *lock(&shared.file_cancel) = cancel.clone();
     let name = file_name(&path);
-    shared.update_view(|v| {
-        v.file = FileView {
-            running: true,
-            source_name: Some(name.clone()),
-            progress: Some("Starting".into()),
-            error: None,
-            result: None,
+    let mut token = None;
+    shared.update_view(|v| token = claim(v, &name));
+    let cancel = token.ok_or("A file is already being transcribed")?;
+    let worker = shared.clone();
+    let worker_cancel = cancel.clone();
+    let result = std::thread::Builder::new().name("gemvoice-file".into()).spawn(move || {
+        let shared = worker;
+        let cancel = worker_cancel;
+        let _guard = JobGuard(shared.clone(), cancel.clone());
+        let mode = if diarize { Mode::Diarization } else { Mode::Vocabulary };
+        let settings = shared.settings();
+        let options = TranscribeOptions {
+            mode,
+            vocabulary: if diarize { Vec::new() } else { shared.active_terms() },
+            language_codes: settings.language_codes,
+            smart: settings.smart_formatting && !diarize,
         };
-    });
-    let mode = if diarize { Mode::Diarization } else { Mode::Vocabulary };
-    let settings = shared.settings();
-    let options = TranscribeOptions {
-        mode,
-        vocabulary: if diarize { Vec::new() } else { shared.active_terms() },
-        language_codes: settings.language_codes,
-        smart: settings.smart_formatting && !diarize,
-    };
-    debug_log::event(
-        "file.start",
-        json!({
-            "extension": ext,
-            "bytes": std::fs::metadata(&path).map_or(0, |m| m.len()),
-            "diarize": diarize,
-            "vocabulary_terms": options.vocabulary.len(),
-            "languages": options.language_codes,
-        }),
-    );
-    let corrections = shared.corrections();
-    let shared = shared.clone();
-    std::thread::spawn(move || {
+        debug_log::event(
+            "file.start",
+            json!({
+                "extension": ext,
+                "bytes": std::fs::metadata(&path).map_or(0, |m| m.len()),
+                "diarize": diarize,
+                "vocabulary_terms": options.vocabulary.len(),
+                "languages": options.language_codes,
+            }),
+        );
+        let corrections = shared.corrections();
         let progress_shared = shared.clone();
         let progress_cancel = cancel.clone();
         let progress = move |step: &str| {
@@ -158,10 +177,7 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
                 }
             });
         };
-        let result = keychain::resolve()
-            .ok_or(GeminiError::MissingKey)
-            .and_then(|key| Client::new(key.secret, ClientConfig::default()))
-            .and_then(|client| transcribe_path(&client, &path, &options, &cancel, &progress));
+        let result = shared.with_client(|client| transcribe_path(client, &path, &options, &cancel, &progress));
         match result {
             Ok(mut outcome) => {
                 let replaced = outcome.correct(&corrections);
@@ -197,5 +213,45 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
             }
         }
     });
+    if result.is_err() {
+        finish(shared, &cancel, |file| file.error = Some("Could not start file worker".into()));
+        return Err("Could not start file worker".into());
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_worker_ends_only_its_own_job() {
+        for replace in [false, true] {
+            let (recorder, _audio) = super::super::Recorder::deferred();
+            let shared = super::super::test_shared(&recorder);
+            let start = || claim(&mut super::super::lock(&shared.view), "file").unwrap();
+            let old = start();
+            if replace {
+                cancel(&shared);
+                let _new = start();
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = JobGuard(shared.clone(), old);
+                panic!("fixture");
+            }));
+            assert!(result.is_err());
+            let view = super::super::lock(&shared.view);
+            assert_eq!(view.file.running, replace);
+            assert_eq!(view.file.error.is_none(), replace);
+        }
+    }
+
+    #[test]
+    fn a_second_claim_cannot_detach_a_live_job() {
+        let mut view = View::default();
+        let token = claim(&mut view, "first").unwrap();
+        assert!(claim(&mut view, "second").is_none());
+        assert!(Arc::ptr_eq(view.file_cancel.as_ref().unwrap(), &token));
+        assert_eq!(view.file.source_name.as_deref(), Some("first"));
+    }
 }

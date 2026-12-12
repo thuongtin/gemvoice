@@ -50,6 +50,7 @@ function fakes(calls: Calls) {
       "GemVoice.prefs": PREFS,
       "GemVoice.savePrefs": record("savePrefs", PREFS),
       "GemVoice.history": [ENTRY],
+      "GemVoice.earlierEntries": [{ ...ENTRY, id: "h0", transcript: "Earlier fixture" }],
       "GemVoice.vocabulary": [
         { id: "t1", term: "Kubernetes", enabled: true, source: "manual", createdMs: 1, soundsLike: [] },
         { id: "t2", term: "GemVoice", enabled: false, source: "hex", createdMs: 2, soundsLike: ["gem boi", "dem voice"] },
@@ -94,6 +95,7 @@ describe("GemVoice", () => {
     const texts = app.texts();
     expect(texts).not.toContain("Blue Yeti X (default)");
     expect(texts).toContain("Start dictation");
+    expect(texts).toContain("Earlier fixture");
     expect(texts).toContain("Accessibility");
     expect(texts).toContain("Not allowed");
     expect(texts).toContain("Granted");
