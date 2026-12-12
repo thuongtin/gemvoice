@@ -789,6 +789,12 @@ impl Engine {
         if !self.tap.stopped() {
             debug_log::event("keytap.stop_timeout", serde_json::Value::Null);
         }
+        // A paste moments ago still owes the user their clipboard; its
+        // restore needs at most 3 s (Remote Desktop) plus retries.
+        #[cfg(windows)]
+        if !paste::wait_for_restores(Duration::from_secs(5)) {
+            debug_log::event("paste.restore_abandoned", serde_json::Value::Null);
+        }
     }
 }
 

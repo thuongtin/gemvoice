@@ -9,6 +9,8 @@
 //! transcript still on the clipboard carries the previous original over, so
 //! the user's clipboard, not a transcript, comes back in the end.
 
+use serde::Serialize;
+
 /// Standard clipboard formats (`CF_*`).
 pub mod cf {
     pub const BITMAP: u32 = 2;
@@ -82,8 +84,19 @@ pub enum Due<S> {
     Superseded,
     /// Another app wrote the clipboard after GemVoice's paste: it stays.
     ChangedExternally,
-    /// The clipboard still holds GemVoice's paste: put this back.
+    /// The clipboard still held GemVoice's paste; what putting it back did.
     Restore(S),
+}
+
+/// What one attempt to put the user's clipboard back did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PutBack {
+    Restored,
+    /// The clipboard changed inside the session: the newer content stays.
+    Changed,
+    /// The clipboard stayed open in another app: the original is kept for later.
+    Busy,
 }
 
 /// The pending restore of the app's pastes, shared by every delivery.
@@ -126,16 +139,26 @@ impl<S> Restorer<S> {
     }
 
     /// The restore timer of `generation` woke while the clipboard has
-    /// sequence number `now`.
-    pub fn due(&mut self, generation: u64, now: u32) -> Due<S> {
+    /// sequence number `now`: `put` puts the original back while it is
+    /// still held here (the caller keeps this restorer locked), so a busy
+    /// clipboard keeps it pending and a paste that begins meanwhile still
+    /// carries it on instead of saving a transcript as the user's clipboard.
+    pub fn due_with(&mut self, generation: u64, now: u32, put: impl FnOnce(&S) -> PutBack) -> Due<PutBack> {
         if generation != self.generation {
             return Due::Superseded;
         }
-        match self.pending.take() {
-            None => Due::Superseded,
-            Some((original, ours)) if ours == now => Due::Restore(original),
-            Some(_) => Due::ChangedExternally,
+        let Some((original, ours)) = self.pending.as_ref() else {
+            return Due::Superseded;
+        };
+        if *ours != now {
+            self.pending = None;
+            return Due::ChangedExternally;
         }
+        let result = put(original);
+        if result != PutBack::Busy {
+            self.pending = None;
+        }
+        Due::Restore(result)
     }
 }
 
@@ -283,18 +306,41 @@ mod tests {
         assert_eq!(plan(&[], |_| false), Ok(vec![]), "an empty clipboard saves as empty");
     }
 
+    /// One restore attempt that succeeds, reporting what it put back.
+    fn due<S: Clone>(r: &mut Restorer<S>, generation: u64, now: u32) -> Due<S> {
+        let mut put = None;
+        match r.due_with(generation, now, |s| {
+            put = Some(s.clone());
+            PutBack::Restored
+        }) {
+            Due::Restore(_) => Due::Restore(put.unwrap()),
+            Due::Superseded => Due::Superseded,
+            Due::ChangedExternally => Due::ChangedExternally,
+        }
+    }
+
+    #[test]
+    fn a_busy_clipboard_keeps_the_original_for_the_next_paste() {
+        let mut r = Restorer::new();
+        let (g, _) = r.begin(10);
+        assert!(r.commit(g, "user", 12));
+        assert_eq!(r.due_with(g, 12, |_| PutBack::Busy), Due::Restore(PutBack::Busy));
+        let (_, carried) = r.begin(12);
+        assert_eq!(carried, Some("user"), "a paste in the gap carries the original, not the transcript");
+    }
+
     #[test]
     fn a_restore_happens_only_while_our_paste_is_on_the_clipboard() {
         let mut r = Restorer::new();
         let (g, carried) = r.begin(10);
         assert_eq!(carried, None::<&str>);
         assert!(r.commit(g, "user", 12));
-        assert_eq!(r.due(g, 12), Due::Restore("user"));
-        assert_eq!(r.due(g, 12), Due::Superseded, "restored once");
+        assert_eq!(due(&mut r, g, 12), Due::Restore("user"));
+        assert_eq!(due(&mut r, g, 12), Due::Superseded, "restored once");
 
         let (g, _) = r.begin(20);
         assert!(r.commit(g, "user", 22));
-        assert_eq!(r.due(g, 23), Due::ChangedExternally, "another app copied: theirs stays");
+        assert_eq!(due(&mut r, g, 23), Due::ChangedExternally, "another app copied: theirs stays");
     }
 
     #[test]
@@ -305,15 +351,15 @@ mod tests {
         // The second paste starts while the first transcript is still on the clipboard.
         let (second, carried) = r.begin(12);
         assert_eq!(carried, Some("user"), "the original, not the first transcript");
-        assert_eq!(r.due(first, 12), Due::Superseded);
+        assert_eq!(due(&mut r, first, 12), Due::Superseded);
         assert!(r.commit(second, carried.unwrap(), 14));
-        assert_eq!(r.due(second, 14), Due::Restore("user"));
+        assert_eq!(due(&mut r, second, 14), Due::Restore("user"));
         // Another app copied between pastes: nothing is carried over.
         let (third, _) = r.begin(30);
         assert!(r.commit(third, "user", 32));
         let (_, carried) = r.begin(33);
         assert_eq!(carried, None);
-        assert_eq!(r.due(third, 33), Due::Superseded);
+        assert_eq!(due(&mut r, third, 33), Due::Superseded);
     }
 
     #[test]
@@ -322,7 +368,7 @@ mod tests {
         let (old, _) = r.begin(1);
         let (new, _) = r.begin(1);
         assert!(!r.commit(old, "stale", 2));
-        assert_eq!(r.due(new, 2), Due::Superseded, "nothing pending");
+        assert_eq!(due(&mut r, new, 2), Due::Superseded, "nothing pending");
     }
 
     #[test]
@@ -385,7 +431,7 @@ mod tests {
                     _ => {
                         if let Some(&g) = gens.first() {
                             gens.remove(0);
-                            if let Due::Restore(_) = r.due(g, seq) {
+                            if let Due::Restore(_) = due(&mut r, g, seq) {
                                 prop_assert_eq!(ours, Some(seq));
                                 prop_assert!(gens.iter().all(|&later| later < g) );
                                 seq += 1;

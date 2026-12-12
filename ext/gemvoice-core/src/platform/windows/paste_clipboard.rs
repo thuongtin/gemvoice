@@ -27,7 +27,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::clipboard::{self, Owner, Snapshot};
-use super::clipboard_policy::{Due, Restorer, Timing, timing};
+use super::clipboard_policy::{Due, PutBack, Restorer, Timing, timing};
 use super::focus::{Shape, Target};
 use super::keystroke::{self, Sent};
 use super::paste::{PasteOutcome, Slot};
@@ -69,11 +69,26 @@ pub trait Desk {
     fn look(&mut self) -> Option<Target>;
     fn send(&mut self, shape: &Shape) -> Sent;
     fn commit(&mut self, generation: u64, original: Self::Saved, ours: u32) -> bool;
-    /// The restore of `generation` is due while the clipboard has sequence number `now`.
-    fn due(&mut self, generation: u64, now: u32) -> Due<Self::Saved>;
+    /// The restore of `generation` is due while the clipboard has sequence
+    /// number `now`: puts the pending original back while still holding it.
+    fn restore_due(&mut self, generation: u64, now: u32) -> Due<PutBack>;
     /// Puts `saved` back if the clipboard still has sequence number `ours`
-    /// (checked again inside the session). Whether it did.
-    fn put_back(&mut self, saved: &Self::Saved, ours: u32) -> bool;
+    /// (checked again inside the session).
+    fn put_back(&mut self, saved: &Self::Saved, ours: u32) -> PutBack;
+}
+
+/// How long a restore waits before trying a busy clipboard again, and how
+/// often it tries.
+const RETRY_AFTER: Duration = Duration::from_millis(250);
+const RESTORE_ATTEMPTS: u32 = 4;
+
+/// Puts the user's clipboard back right away. A busy clipboard is not a
+/// reason to drop it: it becomes a pending restore a moment later.
+fn put_back_now<D: Desk>(desk: &mut D, staged: Staged<D::Saved>, trace: &mut Trace) -> Option<Pending> {
+    let result = desk.put_back(&staged.original, staged.ours);
+    trace.restored_now = Some(result == PutBack::Restored);
+    (result == PutBack::Busy && desk.commit(staged.generation, staged.original, staged.ours))
+        .then_some(Pending { generation: staged.generation, after: RETRY_AFTER })
 }
 
 /// A restore to run after the outcome is reported.
@@ -136,8 +151,8 @@ pub fn insert<D: Desk>(
         None => slot.commit(),
     };
     if let Err(outcome) = committed {
-        trace.restored_now = Some(desk.put_back(&staged.original, staged.ours));
-        return (outcome, None, trace);
+        let pending = put_back_now(desk, staged, &mut trace);
+        return (outcome, pending, trace);
     }
     let sent = desk.send(&shape);
     trace.sent = Some(sent);
@@ -145,8 +160,8 @@ pub fn insert<D: Desk>(
         // Nothing or only part went out: the keys pressed are released. With
         // no V the target never read the clipboard; with one it may still.
         if !sent.v_sent {
-            trace.restored_now = Some(desk.put_back(&staged.original, staged.ours));
-            return (PasteOutcome::Blocked, None, trace);
+            let pending = put_back_now(desk, staged, &mut trace);
+            return (PasteOutcome::Blocked, pending, trace);
         }
         let pending = desk
             .commit(staged.generation, staged.original, staged.ours)
@@ -168,23 +183,37 @@ pub enum Restore {
     LostRace,
     ChangedExternally,
     Superseded,
+    /// The clipboard stayed busy on every attempt; the original is still
+    /// pending, for the next paste to carry on.
+    Busy,
 }
 
-/// Step 5: waits, then puts the user's clipboard back if it may.
+/// Step 5: waits, then puts the user's clipboard back if it may, trying a
+/// busy clipboard again a few times.
 pub fn restore<D: Desk>(desk: &mut D, pending: Pending) -> Restore {
     desk.pause(pending.after);
-    let now = desk.sequence();
-    match desk.due(pending.generation, now) {
-        Due::Restore(saved) => {
-            if desk.put_back(&saved, now) {
-                Restore::Restored
-            } else {
-                Restore::LostRace
-            }
+    for attempt in 0..RESTORE_ATTEMPTS {
+        if attempt > 0 {
+            desk.pause(RETRY_AFTER);
         }
-        Due::ChangedExternally => Restore::ChangedExternally,
-        Due::Superseded => Restore::Superseded,
+        let now = desk.sequence();
+        match desk.restore_due(pending.generation, now) {
+            Due::Restore(PutBack::Restored) => return Restore::Restored,
+            Due::Restore(PutBack::Changed) => return Restore::LostRace,
+            Due::Restore(PutBack::Busy) => {}
+            Due::ChangedExternally => return Restore::ChangedExternally,
+            Due::Superseded => return Restore::Superseded,
+        }
     }
+    Restore::Busy
+}
+
+/// Puts `saved` back in a clipboard session of its own, only while the
+/// clipboard still has sequence number `ours`.
+fn put_back_session(saved: &Snapshot, ours: u32) -> PutBack {
+    let owner = Owner::new();
+    let Some(session) = owner.open() else { return PutBack::Busy };
+    if clipboard::sequence() == ours && session.put_back(saved) { PutBack::Restored } else { PutBack::Changed }
 }
 
 /// The pending restore of the app's pastes.
@@ -238,8 +267,10 @@ impl Desk for SystemDesk {
             session.put_back(&original);
             return Err(StageError::Write);
         }
-        drop(session);
+        // Read while the clipboard is still ours: after closing, another
+        // app's copy could take the next number and pass for the transcript.
         let ours = clipboard::sequence();
+        drop(session);
         drop(owner);
         Ok(Staged { generation, original, ours })
     }
@@ -268,14 +299,12 @@ impl Desk for SystemDesk {
         restorer().commit(generation, original, ours)
     }
 
-    fn due(&mut self, generation: u64, now: u32) -> Due<Snapshot> {
-        restorer().due(generation, now)
+    fn restore_due(&mut self, generation: u64, now: u32) -> Due<PutBack> {
+        restorer().due_with(generation, now, |saved| put_back_session(saved, now))
     }
 
-    fn put_back(&mut self, saved: &Snapshot, ours: u32) -> bool {
-        let owner = Owner::new();
-        let Some(session) = owner.open() else { return false };
-        clipboard::sequence() == ours && session.put_back(saved)
+    fn put_back(&mut self, saved: &Snapshot, ours: u32) -> PutBack {
+        put_back_session(saved, ours)
     }
 }
 
@@ -298,6 +327,8 @@ mod tests {
         focus: Option<Target>,
         unsaved: bool,
         held: bool,
+        /// How many put-backs find the clipboard open in another app.
+        busy: u32,
         sent: Option<usize>,
         log: Vec<String>,
         during: Option<(&'static str, Step<'a>)>,
@@ -321,6 +352,7 @@ mod tests {
                 focus: Some(field()),
                 unsaved: false,
                 held: false,
+                busy: 0,
                 sent: None,
                 log: Vec::new(),
                 during: None,
@@ -376,17 +408,24 @@ mod tests {
         fn commit(&mut self, generation: u64, original: String, ours: u32) -> bool {
             self.restorer.commit(generation, original, ours)
         }
-        fn due(&mut self, generation: u64, now: u32) -> Due<String> {
-            self.restorer.due(generation, now)
+        fn restore_due(&mut self, generation: u64, now: u32) -> Due<PutBack> {
+            let mut restorer = std::mem::take(&mut self.restorer);
+            let due = restorer.due_with(generation, now, |saved| self.put_back(saved, now));
+            self.restorer = restorer;
+            due
         }
-        fn put_back(&mut self, saved: &String, ours: u32) -> bool {
+        fn put_back(&mut self, saved: &String, ours: u32) -> PutBack {
             self.at("put_back");
-            let ok = self.seq == ours;
-            if ok {
-                self.clipboard = saved.clone();
-                self.seq += 1;
+            if self.busy > 0 {
+                self.busy -= 1;
+                return PutBack::Busy;
             }
-            ok
+            if self.seq != ours {
+                return PutBack::Changed;
+            }
+            self.clipboard = saved.clone();
+            self.seq += 1;
+            PutBack::Restored
         }
     }
 
@@ -522,6 +561,40 @@ mod tests {
         let (_, second, _) = insert(&mut desk, &slot, field(), SHAPE, "two");
         assert_eq!(restore(&mut desk, first.unwrap()), Restore::Superseded);
         assert_eq!(restore(&mut desk, second.unwrap()), Restore::Restored);
+        assert_eq!(desk.clipboard, "user data");
+    }
+
+    #[test]
+    fn a_busy_clipboard_is_retried_and_never_dropped() {
+        let mut desk = Fake::new("user data");
+        let slot = Slot::new();
+        taken(&slot);
+        let (_, pending, _) = insert(&mut desk, &slot, field(), SHAPE, "x");
+        desk.busy = 2;
+        assert_eq!(restore(&mut desk, pending.unwrap()), Restore::Restored, "third attempt");
+        assert_eq!(desk.clipboard, "user data");
+
+        let mut desk = Fake::new("user data");
+        taken(&slot);
+        let (_, pending, _) = insert(&mut desk, &slot, field(), SHAPE, "one");
+        desk.busy = RESTORE_ATTEMPTS;
+        assert_eq!(restore(&mut desk, pending.unwrap()), Restore::Busy);
+        taken(&slot);
+        let (_, second, _) = insert(&mut desk, &slot, field(), SHAPE, "two");
+        assert_eq!(restore(&mut desk, second.unwrap()), Restore::Restored);
+        assert_eq!(desk.clipboard, "user data", "the original came back, not the first transcript");
+    }
+
+    #[test]
+    fn a_busy_clipboard_after_a_refusal_becomes_a_pending_restore() {
+        let mut desk = Fake::new("user data");
+        desk.held = true;
+        desk.busy = 1;
+        let slot = Slot::new();
+        taken(&slot);
+        let (outcome, pending, trace) = insert(&mut desk, &slot, field(), SHAPE, "x");
+        assert_eq!((outcome, trace.restored_now), (PasteOutcome::KeysHeld, Some(false)));
+        assert_eq!(restore(&mut desk, pending.expect("kept for later")), Restore::Restored);
         assert_eq!(desk.clipboard, "user data");
     }
 }

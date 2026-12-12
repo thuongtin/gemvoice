@@ -18,9 +18,9 @@
 //! main window) before the write (for the clipboard: before the paste keys)
 //! stops it; one after it is reported as the insertion it could not stop.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
@@ -454,11 +454,33 @@ pub fn deliver(text: &str, paste: bool, restore_clipboard: bool, done: impl FnOn
             "chars": text.chars().count(),
         }),
     );
+    if write.pending.is_some() {
+        // Counted before the outcome goes out, so a quit that follows it waits.
+        RESTORES.fetch_add(1, Ordering::SeqCst);
+    }
     done(outcome);
     if let Some(pending) = write.pending {
         let restored = paste_clipboard::restore(&mut write.desk, pending);
+        RESTORES.fetch_sub(1, Ordering::SeqCst);
         debug_log::event("paste.restore", json!({ "result": restored, "after_ms": pending.after.as_millis() }));
     }
+}
+
+/// Clipboard restores waiting for their moment (500 ms, 3 s for Remote Desktop).
+static RESTORES: AtomicUsize = AtomicUsize::new(0);
+
+/// Waits up to `limit` for pending clipboard restores, so quitting right
+/// after a paste does not leave the transcript where the user's clipboard
+/// was. Whether none is left.
+pub fn wait_for_restores(limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while RESTORES.load(Ordering::SeqCst) > 0 {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 #[cfg(test)]
