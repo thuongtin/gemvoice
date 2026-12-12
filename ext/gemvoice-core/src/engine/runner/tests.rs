@@ -448,7 +448,7 @@ fn a_refused_insertion_shows_a_notice_and_a_cancel_or_insert_goes_idle() {
 
     for (outcome, line) in [
         (PasteOutcome::Cancelled, "Cancelled: nothing typed. The text is in History"),
-        (PasteOutcome::Pasted, "Typed into the app"),
+        (PasteOutcome::Pasted, "Inserted into the app"),
     ] {
         let session = pasting(&mut f);
         f.runner.pasted(session, outcome);
@@ -471,5 +471,5 @@ fn a_late_delivery_result_never_touches_the_next_session() {
         assert_eq!(f.runner.machine.phase(), Phase::Pasting, "{outcome:?}");
     }
     f.runner.pasted(new, PasteOutcome::Pasted);
-    assert_eq!(f.view().message.as_deref(), Some("Typed into the app"));
+    assert_eq!(f.view().message.as_deref(), Some("Inserted into the app"));
 }

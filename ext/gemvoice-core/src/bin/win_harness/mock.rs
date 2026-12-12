@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-/// The text every mocked transcription returns (synthetic, with diacritics).
-pub const TRANSCRIPT: &str = "Xin chào, đây là bài kiểm tra GemVoice trên Windows.";
+/// The text every mocked transcription returns (synthetic, with diacritics
+/// and two characters outside the BMP).
+pub const TRANSCRIPT: &str = "Xin chào, đây là bài kiểm tra GemVoice trên Windows 😀𝄞.";
 
 /// How the mock answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

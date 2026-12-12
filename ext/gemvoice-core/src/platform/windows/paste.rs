@@ -74,7 +74,7 @@ impl PasteOutcome {
 /// The line shown after a dictation.
 pub fn message(outcome: PasteOutcome) -> &'static str {
     match outcome {
-        PasteOutcome::Pasted => "Typed into the app",
+        PasteOutcome::Pasted => "Inserted into the app",
         PasteOutcome::Copied => "Copied to the clipboard",
         PasteOutcome::Kept => "Saved to History",
         PasteOutcome::Failed => "Not typed: the field did not take the text. The text is in History",
@@ -93,7 +93,7 @@ pub fn message(outcome: PasteOutcome) -> &'static str {
 /// The line shown after "Paste last transcript".
 pub fn last_message(outcome: PasteOutcome) -> &'static str {
     match outcome {
-        PasteOutcome::Pasted => "Typed the last transcript",
+        PasteOutcome::Pasted => "Inserted the last transcript",
         other => message(other),
     }
 }
@@ -400,8 +400,10 @@ fn deliver_with(
     let target = match outcome_of(focus::decide(armed, look(), probe)) {
         Ok(target) => target,
         Err(refused) => {
+            // A cancel that came while the checks ran is what the user did last.
+            let cancelled = slot.peek() == Armed::Cancelled;
             slot.disarm();
-            return refused;
+            return if cancelled { PasteOutcome::Cancelled } else { refused };
         }
     };
     match slot.take(target) {
@@ -519,6 +521,29 @@ mod tests {
         let (outcome, written) = run(&slot, true, Some(field(7)), EDIT, |_| {});
         assert_eq!((outcome, written.len()), (PasteOutcome::Cancelled, 0));
         assert!(!outcome.refused(), "a cancel is no failure notice");
+    }
+
+    #[test]
+    fn a_cancel_during_the_checks_is_reported_over_the_refusal() {
+        let slot = Slot::new();
+        slot.arm(Some(field(7)));
+        let written = RefCell::new(0);
+        let outcome = deliver_with(
+            &slot,
+            "x",
+            true,
+            || {
+                assert!(slot.cancel());
+                Some(field(8))
+            },
+            |_| EDIT,
+            |_, _| {
+                *written.borrow_mut() += 1;
+                true
+            },
+        );
+        assert_eq!((outcome, *written.borrow()), (PasteOutcome::Cancelled, 0));
+        assert!(!slot.cancel(), "nothing left armed");
     }
 
     #[test]

@@ -55,8 +55,16 @@ fn engine() -> &'static Engine {
 #[serde(rename_all = "snake_case")]
 enum Kind {
     Normal,
+    /// The target takes no bound write: nothing inserted, a notice shown.
+    Refused,
     EscWhileRecording,
     EscWhileTranscribing,
+    /// Escape while the text is on its way (the tester's target app stays
+    /// busy on `GV_RELEASE_FLAG`, so delivery lasts long enough): nothing
+    /// inserted.
+    EscWhilePasting,
+    /// Escape after the session ended: the text stays, nothing else changes.
+    EscAfterDone,
     TargetChanged,
     FocusLost,
     Silence,
@@ -65,7 +73,19 @@ enum Kind {
 
 impl Kind {
     fn expected_inserts(self) -> usize {
-        usize::from(self == Kind::Normal)
+        usize::from(matches!(self, Kind::Normal | Kind::EscAfterDone))
+    }
+
+    fn parse(name: &str) -> Option<Kind> {
+        Some(match name {
+            "normal" => Kind::Normal,
+            "refused" => Kind::Refused,
+            "esc-recording" => Kind::EscWhileRecording,
+            "esc-transcribing" => Kind::EscWhileTranscribing,
+            "esc-pasting" => Kind::EscWhilePasting,
+            "esc-late" => Kind::EscAfterDone,
+            _ => return None,
+        })
     }
 }
 
@@ -84,6 +104,8 @@ struct Cycle {
     release_to_idle_ms: f64,
     final_phase: String,
     message: Option<String>,
+    /// The notice a refused insertion showed (HUD and Home).
+    notice: Option<String>,
     pass: bool,
     skipped: bool,
 }
@@ -192,11 +214,24 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
     }
     let hold = *HOLD.get().expect("hold set");
     std::thread::sleep(hold.saturating_sub(pressed.elapsed()));
+    // The tester's target app may act on the release (flip the focus, stay busy).
+    if let Some(flag) = std::env::var_os("GV_RELEASE_FLAG") {
+        let _ = std::fs::write(flag, b"released");
+    }
     let released = Instant::now();
     release_shortcut();
     if kind == Kind::EscWhileTranscribing {
         wait_phase(&["transcribing"], Duration::from_secs(5));
         tap(keys::VK_ESCAPE);
+    }
+    if kind == Kind::EscWhilePasting {
+        wait_phase(&["pasting"], Duration::from_secs(10));
+        tap(keys::VK_ESCAPE);
+    }
+    let mut notice = None;
+    if kind != Kind::NetworkError && wait_phase(&["idle", "error"], PHASE_TIMEOUT) && phase() == "error" {
+        notice = engine().snapshot().error;
+        engine().cancel_dictation();
     }
     if kind == Kind::NetworkError && wait_phase(&["error"], PHASE_TIMEOUT) {
         // The error notice holds for 5 s; dismiss it as Esc would.
@@ -204,6 +239,10 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
     }
     wait_phase(&["idle"], PHASE_TIMEOUT);
     let release_to_idle_ms = released.elapsed().as_secs_f64() * 1000.0;
+    if kind == Kind::EscAfterDone {
+        tap(keys::VK_ESCAPE);
+        std::thread::sleep(Duration::from_millis(200));
+    }
     if kind == Kind::EscWhileTranscribing {
         // Let the slow mock answer: the late result must be dropped.
         std::thread::sleep(Duration::from_millis(1800));
@@ -217,7 +256,13 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
     let hud_ok = hud.is_some_and(|(ms, kept)| ms <= HUD_MAX_MS && kept);
     let requests_ok = match kind {
         Kind::Silence | Kind::EscWhileRecording => requests == 0,
-        Kind::Normal | Kind::TargetChanged | Kind::FocusLost | Kind::EscWhileTranscribing => requests == 1,
+        Kind::Normal
+        | Kind::Refused
+        | Kind::TargetChanged
+        | Kind::FocusLost
+        | Kind::EscWhileTranscribing
+        | Kind::EscWhilePasting
+        | Kind::EscAfterDone => requests == 1,
         Kind::NetworkError => requests >= 1,
     };
     let pass = hud_ok
@@ -226,6 +271,7 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
         && inserted_a == expected
         && inserted_b == 0
         && requests_ok
+        && (kind != Kind::Refused || notice.is_some())
         && snapshot.phase == "idle";
     if let Some(dir) = shots {
         let _ = ui::snapshot(ui.target, &dir.join("target-after-cycle.bmp"));
@@ -244,6 +290,7 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
         release_to_idle_ms,
         final_phase: snapshot.phase.to_owned(),
         message: snapshot.message,
+        notice,
         pass,
         skipped: false,
     }
@@ -266,6 +313,7 @@ impl Cycle {
             release_to_idle_ms: 0.0,
             final_phase: "skipped".into(),
             message: Some("the test window was not in the foreground".into()),
+            notice: None,
             pass: false,
             skipped: true,
         }
@@ -308,7 +356,7 @@ fn logs_are_clean(dir: &Path, key: &str) -> (bool, usize) {
 pub fn main() -> ExitCode {
     let (Some(wav), Some(out)) = (arg("--wav"), arg("--out")) else {
         eprintln!(
-            "usage: gemvoice-win-harness --wav <speech.wav> --out <dir> [--cycles 10] [--hotkey default|f18] [--foreground <hwnd>]"
+            "usage: gemvoice-win-harness --wav <speech.wav> --out <dir> [--cycles 10] [--hotkey default|f18] [--foreground <hwnd>] [--plan normal,refused,esc-recording,esc-transcribing,esc-pasting,esc-late]"
         );
         return ExitCode::FAILURE;
     };
@@ -372,7 +420,10 @@ pub fn main() -> ExitCode {
     // A real window has one field and is never moved by the harness, so the target and focus
     // cases stay with the pinned controls.
     let foreground = foreground_target().is_some();
+    let chosen: Option<Vec<Kind>> = arg("--plan").map(|p| p.split(',').filter_map(Kind::parse).collect());
+    let cycles = chosen.as_ref().map_or(cycles, Vec::len);
     let plan = |n: usize| match n % 10 {
+        _ if chosen.is_some() => chosen.as_ref().map_or(Kind::Normal, |c| c[n - 1]),
         6 => Kind::EscWhileRecording,
         7 => Kind::EscWhileTranscribing,
         8 if !foreground => Kind::TargetChanged,
