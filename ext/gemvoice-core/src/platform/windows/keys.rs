@@ -239,6 +239,19 @@ impl HookState {
         HookState { modifiers: from_sides(sides), sides, ..HookState::default() }
     }
 
+    /// After a gap in which key edges may have been missed (Windows removed
+    /// the hook for a while): takes the physical modifier keys `sides` and
+    /// forgets held shortcut keys that `down` says are up. Whether anything
+    /// differed, so the shortcut matcher can be told.
+    pub fn reconcile(&mut self, sides: u8, down: impl Fn(u16) -> bool) -> bool {
+        let held = self.held.len();
+        self.held.retain(|&code| code == OTHER_KEY || down(code));
+        let changed = sides != self.sides || self.held.len() != held;
+        self.sides = sides;
+        self.modifiers = from_sides(sides);
+        changed
+    }
+
     pub fn modifiers(&self) -> Modifiers {
         self.modifiers
     }
@@ -433,6 +446,21 @@ mod tests {
         assert!(!needs_mask(alt, alt, false), "Alt+Space types a key, so the app sees no bare Alt");
         assert!(!needs_mask(ctrl_shift, ctrl_shift, true));
         assert!(!needs_mask(Modifiers { control: true, ..Modifiers::NONE }, ctrl_win, true));
+    }
+
+    #[test]
+    fn a_gap_with_missed_releases_is_reconciled_from_the_physical_keys() {
+        let mut state = HookState::default();
+        state.feed(key(0xA0, true), F18_ONLY);
+        state.feed(key(VK_F18, true), F18_ONLY);
+        assert!(!state.reconcile(sides_from(|vk| vk == 0xA0), |_| true), "nothing missed");
+        assert!(state.reconcile(0, |_| false), "Shift and F18 went up unseen");
+        assert_eq!(state.modifiers(), Modifiers::NONE);
+        assert_eq!(
+            state.feed(key(VK_F18, true), F18_ONLY),
+            Some(KeyInput::Down { code: KEY_F18, modifiers: Modifiers::NONE, repeat: false }),
+            "a new press, not a repeat"
+        );
     }
 
     #[test]

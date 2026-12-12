@@ -18,7 +18,7 @@
 //! main window) before the write (for the clipboard: before the paste keys)
 //! stops it; one after it is reported as the insertion it could not stop.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -136,20 +136,25 @@ enum Armed {
 /// so). A clipboard insertion takes it in two steps: taken before the
 /// clipboard is touched, committed right before the paste keys; a cancel in
 /// between stops the keys.
-pub struct Slot(Mutex<Armed>);
+pub struct Slot(Mutex<Armed>, AtomicU64);
 
 impl Slot {
     pub const fn new() -> Slot {
-        Slot(Mutex::new(Armed::Empty))
+        Slot(Mutex::new(Armed::Empty), AtomicU64::new(0))
     }
 
     fn state(&self) -> MutexGuard<'_, Armed> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Remembers where the session that starts now should insert.
-    pub fn arm(&self, target: Option<Target>) {
-        *self.state() = target.map_or(Armed::Empty, Armed::Ready);
+    /// Remembers where the session that starts now should insert; returns
+    /// this arming's generation, which a delayed update must name.
+    pub fn arm(&self, target: Option<Target>) -> u64 {
+        let mut state = self.state();
+        *state = target.map_or(Armed::Empty, Armed::Ready);
+        // Bumped under the state lock, so a settle that checks it there sees
+        // either the old arming and its target or the new one and its own.
+        self.1.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// Forgets the target: a cancelled or failed session inserts nothing.
@@ -160,8 +165,13 @@ impl Slot {
     /// Takes the UI Automation element of `now` for the armed target when
     /// the window, its process and the focused control are the same and
     /// only the element differs. Whether it did.
-    fn settle_element(&self, now: Target) -> bool {
+    /// Only for the arming of `generation`: a worker of an earlier session
+    /// never touches a later one's target.
+    fn settle_element(&self, generation: u64, now: Target) -> bool {
         let mut state = self.state();
+        if self.1.load(Ordering::SeqCst) != generation {
+            return false;
+        }
         match *state {
             Armed::Ready(t) if t.window == now.window && t.pid == now.pid && t.control == now.control => {
                 let changed = t.element != now.element;
@@ -278,13 +288,13 @@ const SETTLE: Duration = Duration::from_millis(300);
 /// element): a real field read at the start stays the target, so moving to
 /// another field of the same page within [`SETTLE`] is a target change.
 pub fn arm(target: Option<Target>) {
-    ARMED.arm(target);
+    let generation = ARMED.arm(target);
     let placeholder = |t: &Target| t.element.is_none() || super::uia::focused_is_root(t.control);
     if target.is_some_and(|t| !t.pinned && placeholder(&t)) {
-        let _ = std::thread::Builder::new().name("gemvoice-arm-settle".into()).spawn(|| {
+        let _ = std::thread::Builder::new().name("gemvoice-arm-settle".into()).spawn(move || {
             std::thread::sleep(SETTLE);
             if let Some(now) = focus::capture()
-                && ARMED.settle_element(now)
+                && ARMED.settle_element(generation, now)
             {
                 debug_log::event("paste.arm_settled", json!({}));
             }
@@ -625,19 +635,30 @@ mod tests {
     #[test]
     fn a_settled_element_replaces_only_the_element_of_the_same_control() {
         let slot = Slot::new();
-        slot.arm(Some(field(7)));
-        assert!(slot.settle_element(field(8)), "Chromium's real element after its placeholder");
+        let g = slot.arm(Some(field(7)));
+        assert!(slot.settle_element(g, field(8)), "Chromium's real element after its placeholder");
         assert_eq!(slot.peek(), Armed::Ready(field(8)));
-        assert!(!slot.settle_element(field(8)), "unchanged");
+        assert!(!slot.settle_element(g, field(8)), "unchanged");
         for other in
             [Target { window: 9, ..field(8) }, Target { pid: 9, ..field(8) }, Target { control: 9, ..field(8) }]
         {
-            assert!(!slot.settle_element(other));
+            assert!(!slot.settle_element(g, other));
             assert_eq!(slot.peek(), Armed::Ready(field(8)), "another window, process or control is not taken");
         }
         assert!(slot.cancel());
-        assert!(!slot.settle_element(field(9)), "a cancelled session stays cancelled");
+        assert!(!slot.settle_element(g, field(9)), "a cancelled session stays cancelled");
         assert_eq!(slot.peek(), Armed::Cancelled);
+    }
+
+    #[test]
+    fn an_earlier_sessions_settle_never_touches_a_later_target() {
+        let slot = Slot::new();
+        let first = slot.arm(Some(field(7)));
+        slot.disarm();
+        let second = slot.arm(Some(field(5)));
+        assert!(!slot.settle_element(first, field(8)), "the first session's worker woke late");
+        assert_eq!(slot.peek(), Armed::Ready(field(5)));
+        assert!(slot.settle_element(second, field(8)));
     }
 
     #[test]

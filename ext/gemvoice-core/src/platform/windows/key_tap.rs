@@ -44,7 +44,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::SYNTHETIC_EVENT_MARK;
-use super::keys::{Filter, HookState, RawKey, RawMouse, needs_mask, sides_from};
+use super::keys::{Filter, HookState, RawKey, RawMouse, needs_mask, sides_from, virtual_key};
 use crate::debug_log;
 use crate::hotkey::{Hotkey, KeyInput, Modifiers};
 
@@ -151,9 +151,24 @@ fn retry_delay(failures: u32) -> Duration {
 }
 
 /// The modifiers held right now, as the async key state reports them.
-fn current_state() -> HookState {
+fn key_down(vk: u32) -> bool {
     // SAFETY: GetAsyncKeyState only reads the key state.
-    HookState::with_sides(sides_from(|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0))
+    (unsafe { GetAsyncKeyState(vk as i32) }) < 0
+}
+
+fn current_state() -> HookState {
+    HookState::with_sides(sides_from(key_down))
+}
+
+/// After a reinstall: takes the physical key state where the hook may have
+/// missed edges while Windows had removed it; the modifiers when it differed.
+fn reconcile() -> Option<Modifiers> {
+    CONTEXT.with(|c| {
+        let mut context = c.borrow_mut();
+        let state = &mut context.as_mut()?.state;
+        let changed = state.reconcile(sides_from(key_down), |code| virtual_key(code).is_some_and(key_down));
+        changed.then(|| state.modifiers())
+    })
 }
 
 struct Control {
@@ -473,6 +488,12 @@ fn run(sink: KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Con
             let installed = fresh.is_some();
             if let Some(fresh) = fresh {
                 *hooks = fresh;
+                // A released key the removed hook never saw would keep a
+                // modifier or a Hold dictation down: tell the matcher.
+                if let Some(modifiers) = reconcile() {
+                    interrupted(modifiers);
+                    debug_log::event("keytap.reconciled", json!({ "reason": reason }));
+                }
             }
             if installed && reason != Rearm::Watchdog {
                 control.foreground_rearms.fetch_add(1, Ordering::Relaxed);

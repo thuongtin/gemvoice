@@ -218,8 +218,10 @@ impl Session<'_> {
         for (format, how) in plan {
             let read = match how {
                 Save::Synthesized | Save::OleMarker => continue,
-                Save::Global => read_global(format).map(Data::Global),
-                Save::EnhMetafile => read_metafile().map(Data::EnhMetafile),
+                // The size is checked before anything is copied, so an
+                // oversized clipboard never costs its size in memory.
+                Save::Global => read_global(format, MAX_SAVED_BYTES - total).map(Data::Global),
+                Save::EnhMetafile => read_metafile(MAX_SAVED_BYTES - total).map(Data::EnhMetafile),
             };
             let data = match read {
                 Read::Data(data) => data,
@@ -228,11 +230,9 @@ impl Session<'_> {
                     continue;
                 }
                 Read::Failed => return Err((SaveError::Unreadable, Some(format))),
+                Read::TooLarge => return Err((SaveError::TooLarge, None)),
             };
             total += data.bytes().len();
-            if total > MAX_SAVED_BYTES {
-                return Err((SaveError::TooLarge, None));
-            }
             saved.push((format, data));
         }
         Ok(Snapshot(saved, unrendered))
@@ -381,6 +381,8 @@ enum Read<T> {
     Nothing,
     /// There was data, but it could not be copied.
     Failed,
+    /// The data is larger than what may still be saved; nothing was copied.
+    TooLarge,
 }
 
 impl<T> Read<T> {
@@ -389,12 +391,13 @@ impl<T> Read<T> {
             Read::Data(t) => Read::Data(f(t)),
             Read::Nothing => Read::Nothing,
             Read::Failed => Read::Failed,
+            Read::TooLarge => Read::TooLarge,
         }
     }
 }
 
-/// The bytes of a format whose data is a global block.
-fn read_global(format: u32) -> Read<Vec<u8>> {
+/// The bytes of a format whose data is a global block, when at most `budget`.
+fn read_global(format: u32, budget: usize) -> Read<Vec<u8>> {
     // SAFETY: the clipboard is open on this thread; the block belongs to the
     // clipboard and is only read while locked.
     unsafe {
@@ -403,6 +406,9 @@ fn read_global(format: u32) -> Read<Vec<u8>> {
             return Read::Nothing;
         }
         let size = GlobalSize(block);
+        if size > budget {
+            return Read::TooLarge;
+        }
         let source = GlobalLock(block).cast::<u8>();
         if source.is_null() {
             return Read::Failed;
@@ -413,7 +419,8 @@ fn read_global(format: u32) -> Read<Vec<u8>> {
     }
 }
 
-fn read_metafile() -> Read<Vec<u8>> {
+/// The bytes of the enhanced metafile, when at most `budget`.
+fn read_metafile(budget: usize) -> Read<Vec<u8>> {
     // SAFETY: the clipboard is open on this thread; the handle stays the clipboard's.
     unsafe {
         let handle = GetClipboardData(clipboard_policy::cf::ENHMETAFILE);
@@ -423,6 +430,9 @@ fn read_metafile() -> Read<Vec<u8>> {
         let size = GetEnhMetaFileBits(handle as _, 0, std::ptr::null_mut());
         if size == 0 {
             return Read::Failed;
+        }
+        if size as usize > budget {
+            return Read::TooLarge;
         }
         let mut bytes = vec![0u8; size as usize];
         if GetEnhMetaFileBits(handle as _, size, bytes.as_mut_ptr()) == size { Read::Data(bytes) } else { Read::Failed }
