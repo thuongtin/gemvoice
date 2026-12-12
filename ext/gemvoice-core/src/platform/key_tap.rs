@@ -88,7 +88,7 @@ impl std::fmt::Debug for KeyTap {
 impl KeyTap {
     /// Starts listening; `sink` runs on the tap thread and must be quick.
     /// `changed` runs when the tap becomes (in)active.
-    pub fn start(sink: KeySink, changed: ChangeSink) -> KeyTap {
+    pub fn start(sink: KeySink, changed: ChangeSink, interrupted: ChangeSink) -> KeyTap {
         let control = Arc::new(Control {
             stop: AtomicBool::new(false),
             active: AtomicBool::new(false),
@@ -97,7 +97,7 @@ impl KeyTap {
         let thread_control = control.clone();
         let thread = std::thread::Builder::new()
             .name("gemvoice-keytap".into())
-            .spawn(move || run(&sink, &changed, &thread_control))
+            .spawn(move || run(&sink, &changed, &interrupted, &thread_control))
             .ok();
         KeyTap { control, thread }
     }
@@ -106,17 +106,28 @@ impl KeyTap {
     pub fn is_active(&self) -> bool {
         self.control.active.load(Ordering::Relaxed)
     }
-}
 
-impl Drop for KeyTap {
-    fn drop(&mut self) {
+    /// The app's static engine is not dropped on quit or SIGTERM.
+    pub(crate) fn request_stop(&self) {
         self.control.stop.store(true, Ordering::Relaxed);
         if let Some(run_loop) = self.control.run_loop.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
         {
             run_loop.stop();
         }
-        if let Some(thread) = self.thread.take() {
+        if let Some(thread) = &self.thread {
             thread.thread().unpark();
+        }
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+}
+
+impl Drop for KeyTap {
+    fn drop(&mut self) {
+        self.request_stop();
+        if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
@@ -139,7 +150,7 @@ fn to_input(kind: CGEventType, event: &CGEvent) -> Option<KeyInput> {
     }
 }
 
-fn run(sink: &KeySink, changed: &ChangeSink, control: &Control) {
+fn run(sink: &KeySink, changed: &ChangeSink, interrupted: &ChangeSink, control: &Control) {
     let mut failures: u32 = 0;
     while !control.stop.load(Ordering::Relaxed) {
         let disabled = Arc::new(AtomicBool::new(false));
@@ -201,6 +212,8 @@ fn run(sink: &KeySink, changed: &ChangeSink, control: &Control) {
             if control.stop.load(Ordering::Relaxed) || (!notified && enabled()) {
                 continue;
             }
+            // The release edge may have been lost even if re-enabling succeeds.
+            interrupted();
             tap.enable();
             if enabled() {
                 debug_log::event("keytap.reenabled", json!({ "notified": notified }));

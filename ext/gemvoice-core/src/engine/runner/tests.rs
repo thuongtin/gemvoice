@@ -216,3 +216,54 @@ fn a_panicking_transcription_becomes_an_error() {
     let result = guard_transcription(|| Err(GeminiError::Timeout));
     assert!(matches!(result, Err(GeminiError::Timeout)));
 }
+
+#[test]
+fn tap_gap_revokes_only_hold_and_allows_a_new_press_without_a_release() {
+    for opened in [true, false] {
+        let mut f = Fixture::new();
+        let req = f.press();
+        let cancelled = req.cancelled.clone();
+        if opened {
+            f.deliver(req, true);
+        }
+        f.runner.handle(Command::TapInterrupted);
+        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(f.view().phase, Phase::Idle);
+        assert!((f.audio)().is_none());
+        let _next = f.press();
+    }
+    for toggle in [true, false] {
+        let mut f = Fixture::new();
+        if toggle {
+            lock(&f.runner.shared.data).settings.hotkey_mode = HotkeyMode::Toggle;
+            let _request = f.press();
+        } else {
+            f.runner.handle(Command::Start);
+        }
+        f.runner.handle(Command::TapInterrupted);
+        assert_eq!(f.view().phase, Phase::Recording);
+        assert!(!f.runner.matcher.is_held());
+    }
+}
+
+#[test]
+fn rejection_never_discards_a_rotated_client() {
+    let f = Fixture::new();
+    let shared = &f.runner.shared;
+    let rotate = |key: &str| {
+        let client = Arc::new(crate::gemini::Client::new(key, Default::default()).unwrap());
+        *lock(&shared.client) =
+            Some(super::super::CachedClient { client, secret: key.into(), checked: Instant::now() });
+    };
+    for rotated in [true, false] {
+        rotate("old");
+        let result = shared.with_client::<()>(|_| {
+            if rotated {
+                rotate("new");
+            }
+            Err(GeminiError::InvalidKey("fixture".into()))
+        });
+        assert!(result.is_err());
+        assert_eq!(lock(&shared.client).is_some(), rotated);
+    }
+}

@@ -5,6 +5,7 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,15 @@ pub struct Client {
     agent: ureq::Agent,
     /// When a request last finished, so `warm_up` can skip a live connection.
     last_used: std::sync::Mutex<Option<Instant>>,
+    warming: AtomicBool,
+}
+
+struct WarmLease(Arc<Client>);
+
+impl Drop for WarmLease {
+    fn drop(&mut self) {
+        self.0.warming.store(false, Ordering::Release);
+    }
 }
 
 /// An idle connection is dropped by the pool after 15 s; refresh it a little before.
@@ -150,7 +160,7 @@ impl Client {
             .user_agent("GemVoice/0.1")
             .build()
             .new_agent();
-        Ok(Client { key, config, agent, last_used: std::sync::Mutex::new(None) })
+        Ok(Client { key, config, agent, warming: AtomicBool::new(false), last_used: std::sync::Mutex::new(None) })
     }
 
     /// The model's metadata: proves the key works without sending audio.
@@ -170,6 +180,21 @@ impl Client {
         })?;
         let value: Value = serde_json::from_str(&body).map_err(|e| GeminiError::Decode(e.to_string()))?;
         Ok(value.get("displayName").or_else(|| value.get("name")).and_then(Value::as_str).unwrap_or(MODEL).to_owned())
+    }
+
+    fn reserve_warm(self: &Arc<Self>) -> Option<WarmLease> {
+        if is_warm(self.last_used(), Instant::now()) || self.warming.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(WarmLease(self.clone()))
+    }
+
+    /// At most one speculative request per pool. Even a thread creation
+    /// failure releases the lease and leaves microphone startup unaffected.
+    pub(crate) fn warm_in_background(self: &Arc<Self>) {
+        if let Some(lease) = self.reserve_warm() {
+            let _ = std::thread::Builder::new().name("gemvoice-warm".into()).spawn(move || lease.0.warm_up());
+        }
     }
 
     /// Opens (or keeps warm) a pooled connection to the API without sending
@@ -588,6 +613,17 @@ mod tests {
         );
         assert_eq!(seen[3].1, 4096, "the retry sends the whole file again");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cold_pool_allows_one_warm_worker_and_a_warm_pool_needs_none() {
+        let client = Arc::new(Client::new("test", ClientConfig::default()).unwrap());
+        let lease = client.reserve_warm().unwrap();
+        assert!(client.reserve_warm().is_none());
+        drop(lease);
+        assert!(client.reserve_warm().is_some());
+        client.touch();
+        assert!(client.reserve_warm().is_none());
     }
 
     #[test]

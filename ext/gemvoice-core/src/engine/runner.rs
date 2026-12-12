@@ -20,7 +20,7 @@ use crate::hotkey::{Capture, CaptureStep, KEY_ESCAPE, KeyInput, Matcher};
 use crate::platform::audio::{MAX_RECORDING_SECS, Open, Opened, Recorder, Recording};
 use crate::platform::ducking::{Ducker, Journal};
 use crate::platform::paste::{self, PasteOutcome};
-use crate::settings::PasteMethod;
+use crate::settings::{HotkeyMode, PasteMethod};
 use crate::state_machine::{Event, Machine, Phase};
 use crate::storage::now_ms;
 use crate::transcribe::Outcome;
@@ -60,6 +60,7 @@ pub(super) struct Runner {
     tx: Sender<Command>,
     machine: Machine,
     matcher: Matcher,
+    held_session: Option<u64>,
     recorder: Recorder,
     duck: Ducker,
     monitor_cancel: Arc<AtomicBool>,
@@ -84,6 +85,7 @@ impl Runner {
             tx,
             machine: Machine::default(),
             matcher: Matcher::new(hotkey),
+            held_session: None,
             recorder,
             duck,
             monitor_cancel: Arc::new(AtomicBool::new(false)),
@@ -129,6 +131,16 @@ impl Runner {
     fn handle(&mut self, command: Command) {
         match command {
             Command::Key(input, at) => self.key(input, at),
+            Command::TapInterrupted => {
+                self.matcher = Matcher::new(self.matcher.hotkey());
+                if self.capture.is_some() {
+                    self.capture = Some(Capture::default());
+                }
+                if self.held_session.take() == Some(self.machine.session()) && self.machine.phase() == Phase::Recording
+                {
+                    self.cancel();
+                }
+            }
             Command::Opened { session, result } => self.opened(session, result),
             Command::MissingKey(session) => {
                 if self.is_opening(session) {
@@ -231,7 +243,12 @@ impl Runner {
         let modifier_only = self.matcher.hotkey().key_code.is_none();
         let action = action_for(mode, phase, event, modifier_only);
         match action {
-            Some(Action::Start) => self.start(at),
+            Some(Action::Start) => {
+                self.start(at);
+                if mode == HotkeyMode::Hold {
+                    self.held_session = Some(self.machine.session());
+                }
+            }
             Some(Action::Stop) => self.stop(),
             Some(Action::Cancel) => self.cancel(),
             None => {}
@@ -306,6 +323,7 @@ impl Runner {
             return;
         }
         self.error_at = None;
+        self.held_session = None;
         self.started = None;
         self.opening = Some(at);
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -331,7 +349,7 @@ impl Runner {
                 match shared.client() {
                     Ok(client) => {
                         // Refresh the pooled connection while the user is still speaking.
-                        std::thread::spawn(move || client.warm_up());
+                        client.warm_in_background();
                         true
                     }
                     Err(_) => {
@@ -455,7 +473,7 @@ impl Runner {
                         "smart": options.smart,
                     }),
                 );
-                shared.client().and_then(|client| {
+                shared.with_client(|client| {
                     let started = Instant::now();
                     let transcript = client.transcribe_inline("audio/wav", &wav, &options, &cancel)?;
                     let latency = started.elapsed().as_millis() as u64;
@@ -483,7 +501,6 @@ impl Runner {
         let outcome = match result {
             Err(GeminiError::Cancelled) => return,
             Err(e) => {
-                self.shared.note_error(&e);
                 if current {
                     self.fault(e.code(), e.to_string());
                 }

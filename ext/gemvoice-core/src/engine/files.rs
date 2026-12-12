@@ -157,10 +157,7 @@ pub(super) fn start(shared: &Arc<Shared>, path: &str, diarize: bool) -> Result<(
                 }
             });
         };
-        let result = shared.client().and_then(|client| transcribe_path(&client, &path, &options, &cancel, &progress));
-        if let Err(error) = &result {
-            shared.note_error(error);
-        }
+        let result = shared.with_client(|client| transcribe_path(client, &path, &options, &cancel, &progress));
         match result {
             Ok(mut outcome) => {
                 let replaced = outcome.correct(&corrections);

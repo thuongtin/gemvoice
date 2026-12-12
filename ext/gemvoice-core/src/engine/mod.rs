@@ -41,6 +41,7 @@ use crate::vocab::{ImportSummary, MAX_TERMS, VocabEntry, VocabSource, Vocabulary
 /// Messages for the dictation thread.
 enum Command {
     Key(KeyInput, Instant),
+    TapInterrupted,
     Opened { session: u64, result: Result<audio::Opened, String> },
     MissingKey(u64),
     MonitorFailed(Arc<AtomicBool>, String),
@@ -124,24 +125,25 @@ struct CachedClient {
 fn refresh_client(
     slot: &mut Option<CachedClient>,
     now: Instant,
-    resolve: impl FnOnce() -> Option<String>,
+    resolve: impl FnOnce() -> Result<Option<String>, keychain::KeyError>,
 ) -> Result<Arc<Client>, GeminiError> {
     if let Some(cached) = slot.as_ref()
         && now.saturating_duration_since(cached.checked) < KEY_RECHECK
     {
         return Ok(cached.client.clone());
     }
-    let Some(secret) = resolve() else {
-        // An unreadable Keychain (a denied prompt) must not lose a recording
-        // that already started: keep the client and ask again later. A cleared
-        // key drops the cache through `clear_key`, a rejected one through `note_error`.
-        return match slot.as_mut() {
-            Some(cached) => {
-                cached.checked = now;
-                Ok(cached.client.clone())
-            }
-            None => Err(GeminiError::MissingKey),
-        };
+    let secret = match resolve() {
+        Ok(Some(secret)) => secret,
+        Ok(None) => {
+            // An explicit deletion from another process is not a read failure.
+            *slot = None;
+            return Err(GeminiError::MissingKey);
+        }
+        Err(_) => {
+            let cached = slot.as_mut().ok_or(GeminiError::MissingKey)?;
+            cached.checked = now;
+            return Ok(cached.client.clone());
+        }
     };
     if let Some(cached) = slot.as_mut()
         && cached.secret == secret
@@ -185,7 +187,10 @@ impl Shared {
     /// The shared client. The key is read again after `KEY_RECHECK`, so a
     /// key saved from another instance or the CLI is picked up.
     fn client(&self) -> Result<Arc<Client>, GeminiError> {
-        refresh_client(&mut lock(&self.client), Instant::now(), || keychain::resolve().map(|key| key.secret))
+        refresh_client(&mut lock(&self.client), Instant::now(), || match keychain::from_keychain() {
+            Ok(key) => Ok(key.or_else(keychain::from_env).map(|k| k.secret)),
+            Err(e) => keychain::from_env().map(|k| Some(k.secret)).ok_or(e),
+        })
     }
 
     /// Forgets the cached client so the next request reads the key again.
@@ -193,11 +198,21 @@ impl Shared {
         *lock(&self.client) = None;
     }
 
-    /// Drops the cached client when the server rejected its key.
-    fn note_error(&self, error: &GeminiError) {
-        if matches!(error, GeminiError::InvalidKey(_) | GeminiError::PermissionDenied(_) | GeminiError::MissingKey) {
-            self.drop_client();
+    /// Only the rejected pool can be evicted. A late error from a cancelled
+    /// file job must not invalidate a replacement key or block the runner.
+    fn with_client<T>(&self, work: impl FnOnce(&Client) -> Result<T, GeminiError>) -> Result<T, GeminiError> {
+        let client = self.client()?;
+        let result = work(&client);
+        if matches!(
+            &result,
+            Err(GeminiError::InvalidKey(_) | GeminiError::PermissionDenied(_) | GeminiError::MissingKey)
+        ) {
+            let mut slot = lock(&self.client);
+            if slot.as_ref().is_some_and(|cached| Arc::ptr_eq(&cached.client, &client)) {
+                *slot = None;
+            }
         }
+        result
     }
 
     fn active_terms(&self) -> Vec<String> {
@@ -325,6 +340,12 @@ impl Engine {
                 let _ = key_tx.send(Command::Key(input, Instant::now()));
             }),
             Arc::new(move || tap_shared.notify()),
+            {
+                let tx = tx.clone();
+                Arc::new(move || {
+                    let _ = tx.send(Command::TapInterrupted);
+                })
+            },
         );
         Engine { shared, commands: tx, tap, thread: Mutex::new(thread) }
     }
@@ -551,11 +572,7 @@ impl Engine {
 
     /// Checks the API key against the model endpoint.
     pub fn test_connection(&self) -> Result<String, String> {
-        let client = self.shared.client().map_err(|e| e.to_string())?;
-        let result = client.test_connection();
-        if let Err(error) = &result {
-            self.shared.note_error(error);
-        }
+        let result = self.shared.with_client(Client::test_connection);
         debug_log::event(
             "gemini.test_connection",
             json!({ "ok": result.is_ok(), "error": result.as_ref().err().map(GeminiError::code) }),
@@ -654,16 +671,20 @@ impl Engine {
             return;
         };
         debug_log::event("app.stop", serde_json::Value::Null);
+        self.tap.request_stop();
         self.cancel_file();
         self.send(Command::Shutdown);
         let deadline = Instant::now() + limit;
-        while !thread.is_finished() && Instant::now() < deadline {
+        while (!thread.is_finished() || !self.tap.stopped()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         if thread.is_finished() {
             let _ = thread.join();
         } else {
             debug_log::event("app.stop_timeout", json!({ "limit_ms": limit.as_millis() }));
+        }
+        if !self.tap.stopped() {
+            debug_log::event("keytap.stop_timeout", serde_json::Value::Null);
         }
     }
 }
@@ -679,7 +700,7 @@ mod tests {
     use super::*;
 
     fn fresh(slot: &mut Option<CachedClient>, now: Instant, key: &str) -> Arc<Client> {
-        refresh_client(slot, now, || Some(key.to_string())).unwrap()
+        refresh_client(slot, now, || Ok(Some(key.to_string()))).unwrap()
     }
 
     #[test]
@@ -708,9 +729,16 @@ mod tests {
         let due = start + KEY_RECHECK + Duration::from_secs(1);
         let second = fresh(&mut slot, due, "k2");
         assert!(!Arc::ptr_eq(&first, &second));
-        let unreadable = refresh_client(&mut slot, due + KEY_RECHECK + Duration::from_secs(1), || None).unwrap();
+        let unreadable =
+            refresh_client(&mut slot, due + KEY_RECHECK + Duration::from_secs(1), || Err(keychain::KeyError::Empty))
+                .unwrap();
         assert!(Arc::ptr_eq(&second, &unreadable), "an unreadable key keeps the client");
+        assert!(matches!(refresh_client(&mut slot, due + KEY_RECHECK * 3, || Ok(None)), Err(GeminiError::MissingKey)));
+        assert!(slot.is_none());
         let mut empty = None;
-        assert!(matches!(refresh_client(&mut empty, due, || None), Err(GeminiError::MissingKey)));
+        assert!(matches!(
+            refresh_client(&mut empty, due, || Err(keychain::KeyError::Empty)),
+            Err(GeminiError::MissingKey)
+        ));
     }
 }
