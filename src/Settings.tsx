@@ -17,6 +17,7 @@ import {
   updatePrefs,
 } from "./state";
 import { Badge, Btn, Card, Field, Heading, Segmented, Toggle } from "./ui";
+import { IS_WINDOWS, KEY_STORE, KEY_STORE_SHORT } from "./platformText";
 import { checkNow, installedVersion } from "./updates";
 import { HotkeyCard, MicrophoneCard } from "./widgets";
 
@@ -53,7 +54,7 @@ function KeyCard() {
     GemVoice.saveKey(key)
       .then((masked) => {
         draft.set("");
-        inform(`Saved key ${masked} to the Keychain`);
+        inform(`Saved key ${masked} to the ${KEY_STORE_SHORT}`);
         keyChanged();
       })
       .catch(fail);
@@ -74,7 +75,7 @@ function KeyCard() {
           <Text class="font-mono text-sm text-ink-soft">{info()?.masked ?? "No key set"}</Text>
         </View>
         {source() ? (
-          <Badge label={source() === "keychain" ? "Keychain" : "GEMINI_API_KEY"} tone="teal" />
+          <Badge label={source() === "keychain" ? KEY_STORE_SHORT : "GEMINI_API_KEY"} tone="teal" />
         ) : (
           <Badge label="Missing" tone="amber" />
         )}
@@ -96,7 +97,7 @@ function KeyCard() {
           onPress={() =>
             GemVoice.clearKey()
               .then(() => {
-                inform("Removed the key from the Keychain");
+                inform(`Removed the key from the ${KEY_STORE_SHORT}`);
                 keyChanged();
               })
               .catch(fail)
@@ -108,7 +109,7 @@ function KeyCard() {
         <Text class={`text-sm ${result()?.ok ? "text-teal-ink" : "text-danger"}`}>{result()?.text ?? ""}</Text>
       ) : null}
       <Text class="text-xs leading-normal text-ink-3">
-        The key lives in the macOS Keychain; GEMINI_API_KEY in the environment is used when the Keychain has none.
+        The key lives in the {KEY_STORE}; GEMINI_API_KEY in the environment is used when it has none.
       </Text>
     </Card>
   );
@@ -216,17 +217,24 @@ function PasteCard() {
       <Segmented
         fill
         options={[
-          { value: "paste", label: "Paste into app" },
-          { value: "copy_only", label: "Copy only" },
+          { value: "paste", label: IS_WINDOWS ? "Type into app" : "Paste into app" },
+          { value: "copy_only", label: IS_WINDOWS ? "History only" : "Copy only" },
         ]}
         value={p()?.pasteMethod}
         onChange={(method) => updatePrefs({ pasteMethod: method })}
       />
-      <Toggle
-        label="Restore the clipboard after pasting"
-        checked={p()?.restoreClipboard ?? true}
-        onChange={(on) => updatePrefs({ restoreClipboard: on })}
-      />
+      {IS_WINDOWS ? (
+        <Text class="text-xs leading-normal text-ink-3">
+          GemVoice types the text into the field that had the focus when you started, once, and never touches the
+          clipboard. If that field lost the focus, the text waits in History; Copy puts it on the clipboard.
+        </Text>
+      ) : (
+        <Toggle
+          label="Restore the clipboard after pasting"
+          checked={p()?.restoreClipboard ?? true}
+          onChange={(on) => updatePrefs({ restoreClipboard: on })}
+        />
+      )}
       <Toggle
         label="Smart formatting"
         hint="Punctuation, capitals and numbers as written text."

@@ -36,10 +36,17 @@ static LAUNCHED_AT_LOGIN: OnceLock<bool> = OnceLock::new();
 
 /// A start counts as the login item when launch at login is on and the
 /// user's session began moments ago.
+#[cfg(not(windows))]
 fn read_launched_at_login() -> bool {
     use gemvoice_core::platform::{app, login};
     let started = std::time::SystemTime::now();
     login::enabled() && app::console_login_time().is_some_and(|at| app::soon_after_login(at, started))
+}
+
+/// On Windows the `Run` entry starts the app with `--login`.
+#[cfg(windows)]
+fn read_launched_at_login() -> bool {
+    gemvoice_core::platform::login::started_at_login()
 }
 
 thread_local! {
@@ -219,11 +226,20 @@ impl GemVoice {
         engine().capture_hotkey(on);
     }
 
-    /// Puts the hotkey back to the default, Option.
+    /// Puts the hotkey back to the default (Option on macOS, Ctrl+Win on Windows).
     pub fn reset_hotkey() -> Result<(), String> {
         let engine = engine();
         let mut settings = engine.settings();
         settings.hotkey = Hotkey::default();
+        engine.update_settings(settings).map(|_| ())
+    }
+
+    /// Sets a ready-made hotkey: `ctrl_space`, `alt`, `f18` or `default`.
+    pub fn set_hotkey_preset(id: String) -> Result<(), String> {
+        let hotkey = Hotkey::preset(&id).ok_or_else(|| format!("Unknown shortcut {id}"))?;
+        let engine = engine();
+        let mut settings = engine.settings();
+        settings.hotkey = hotkey;
         engine.update_settings(settings).map(|_| ())
     }
 
@@ -347,12 +363,12 @@ impl GemVoice {
         off_main(|| KeyInfo::from(engine().key_status())).await
     }
 
-    /// Stores the API key in the Keychain; returns it masked.
+    /// Stores the API key in the Keychain (Credential Manager on Windows); returns it masked.
     pub async fn save_key(key: String) -> Result<String, String> {
         off_main(move || engine().save_key(&key)).await?
     }
 
-    /// Removes the API key from the Keychain.
+    /// Removes the API key from the Keychain (Credential Manager on Windows).
     pub async fn clear_key() -> Result<(), String> {
         off_main(|| engine().clear_key()).await?
     }
@@ -409,12 +425,16 @@ impl GemVoice {
         engine().log_dir().to_string_lossy().into_owned()
     }
 
-    /// Shows the diagnostics folder in Finder (created when missing).
+    /// Shows the diagnostics folder in Finder or File Explorer (created when missing).
     pub async fn open_log_folder() -> Result<(), String> {
         off_main(|| {
             let dir = engine().log_dir();
             fs::create_dir_all(&dir).map_err(|e| format!("Could not create the log folder: {e}"))?;
-            std::process::Command::new("/usr/bin/open")
+            #[cfg(not(windows))]
+            let opener = "/usr/bin/open";
+            #[cfg(windows)]
+            let opener = "explorer.exe";
+            std::process::Command::new(opener)
                 .arg(&dir)
                 .status()
                 .map_err(|e| format!("Could not open the log folder: {e}"))

@@ -123,7 +123,7 @@ mod tests {
         let terms: Vec<_> = s.terms.iter().map(|t| (t.term.as_str(), t.sounds_like.clone())).collect();
         assert_eq!(terms, vec![("GemVoice", vec![]), ("Orca", vec!["orka".to_owned()])]);
         assert_eq!(s.skipped, 1);
-        assert_eq!(s.hotkey.unwrap().label(), "Option");
+        assert_eq!(s.hotkey.unwrap(), crate::hotkey::Hotkey::option());
         assert_eq!(s.hold_mode, Some(true));
     }
 

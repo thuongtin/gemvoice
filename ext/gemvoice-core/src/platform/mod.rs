@@ -3,16 +3,16 @@
 //! output-volume ducking, the pointer position, the app's presence (Dock)
 //! and cleanup on termination.
 //!
-//! `audio` (cpal: CoreAudio on macOS, WASAPI on Windows) is shared. Every
-//! other module has a macOS file here and a Windows adapter with the same
-//! public items under `windows/`, so the engine compiles unchanged on both.
+//! `audio` (cpal: CoreAudio on macOS, WASAPI on Windows) and `ducking` (with a
+//! volume backend per platform) are shared. Every other module has a macOS file here and a Windows
+//! adapter with the same public items under `windows/`, so the engine
+//! compiles unchanged on both.
 
 pub mod audio;
+pub mod ducking;
 
 #[cfg(target_os = "macos")]
 pub mod app;
-#[cfg(target_os = "macos")]
-pub mod ducking;
 #[cfg(target_os = "macos")]
 pub mod focus;
 #[cfg(target_os = "macos")]
@@ -31,9 +31,6 @@ pub mod terminate;
 #[cfg(windows)]
 #[path = "windows/app.rs"]
 pub mod app;
-#[cfg(windows)]
-#[path = "windows/ducking.rs"]
-pub mod ducking;
 #[cfg(windows)]
 #[path = "windows/focus.rs"]
 pub mod focus;
@@ -56,8 +53,14 @@ pub mod permissions;
 #[path = "windows/pointer.rs"]
 pub mod pointer;
 #[cfg(windows)]
+#[path = "windows/registry.rs"]
+mod registry;
+#[cfg(windows)]
 #[path = "windows/terminate.rs"]
 pub mod terminate;
+#[cfg(windows)]
+#[path = "windows/volume.rs"]
+pub mod volume;
 
 /// Stamped into the `EVENT_SOURCE_USER_DATA` field of the keyboard events
 /// GemVoice posts itself (the Cmd+V of a paste), so the key tap can tell

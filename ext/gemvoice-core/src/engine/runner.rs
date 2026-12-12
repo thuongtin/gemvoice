@@ -100,6 +100,7 @@ impl Runner {
     }
 
     pub(super) fn run(mut self, rx: &Receiver<Command>) {
+        self.sync_key_filter();
         loop {
             let received = match self.next_wait() {
                 Some(wait) => rx.recv_timeout(wait),
@@ -168,6 +169,7 @@ impl Runner {
                 let settings = self.shared.settings();
                 if self.matcher.hotkey() != settings.hotkey {
                     self.matcher.set_hotkey(settings.hotkey);
+                    self.sync_key_filter();
                 }
                 if self.microphone != settings.microphone {
                     self.microphone = settings.microphone;
@@ -179,6 +181,7 @@ impl Runner {
             }
             Command::CaptureHotkey(on) => {
                 self.capture = on.then(Capture::default);
+                self.sync_key_filter();
                 self.publish();
             }
             Command::Monitor(on) => {
@@ -229,6 +232,7 @@ impl Runner {
                 }
             }
             self.capture = None;
+            self.sync_key_filter();
             self.publish();
             return;
         }
@@ -287,6 +291,17 @@ impl Runner {
     fn publish(&self) {
         self.publish_with(|_| {});
     }
+
+    /// The Windows key hook keeps only the shortcut key's identity (every
+    /// key while a new shortcut is recorded); tell it which. macOS's tap
+    /// has no such filter.
+    #[cfg(windows)]
+    fn sync_key_filter(&self) {
+        crate::platform::key_tap::set_filter(self.matcher.hotkey(), self.capture.is_some());
+    }
+
+    #[cfg(not(windows))]
+    fn sync_key_filter(&self) {}
 
     fn publish_with(&self, edit: impl FnOnce(&mut super::View)) {
         let (phase, session) = (self.machine.phase(), self.machine.session());
@@ -580,6 +595,7 @@ impl Runner {
             "dictation.done",
             json!({ "session": session, "outcome": outcome, "paste_wanted": paste_wanted }),
         );
+        #[cfg(not(windows))]
         let message = match outcome {
             PasteOutcome::Pasted => "Pasted",
             PasteOutcome::Copied if paste_wanted => {
@@ -588,6 +604,9 @@ impl Runner {
             PasteOutcome::Copied => "Copied to the clipboard",
             PasteOutcome::Failed => "Could not use the clipboard",
         };
+        // Windows never copies on its own; each outcome says why nothing was typed.
+        #[cfg(windows)]
+        let message = paste::message(outcome);
         self.back_to_idle(Some(message));
     }
 

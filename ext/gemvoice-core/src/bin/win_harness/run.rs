@@ -6,7 +6,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gemvoice_core::engine::Engine;
+use gemvoice_core::hotkey::Hotkey;
 use gemvoice_core::platform::{audio, focus, keys};
+use gemvoice_core::settings::Settings;
 use gemvoice_core::state_machine::Phase;
 use gemvoice_core::storage::Store;
 use gemvoice_core::wav::decode_wav;
@@ -17,12 +19,20 @@ use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use crate::mock::{Mock, Mode, TRANSCRIPT};
 use crate::ui::{self, Ui};
 
+/// VK_LWIN.
+const VK_LWIN: u32 = 0x5B;
+
 /// Fixed thresholds, decided before the run.
 const HUD_MAX_MS: f64 = 250.0;
-const HOLD: Duration = Duration::from_millis(1800);
+/// How long past the end of the clip the shortcut stays held, so the whole clip is recorded.
+const HOLD_PAST_CLIP: Duration = Duration::from_millis(700);
 const PHASE_TIMEOUT: Duration = Duration::from_secs(20);
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
+/// How long each cycle holds the shortcut (clip length plus HOLD_PAST_CLIP).
+static HOLD: OnceLock<Duration> = OnceLock::new();
+/// The virtual keys of the shortcut under test, pressed in order and released in reverse.
+static SHORTCUT: OnceLock<Vec<u32>> = OnceLock::new();
 
 fn engine() -> &'static Engine {
     ENGINE.get().expect("engine started")
@@ -95,6 +105,18 @@ fn key(vk: u32, down: bool) {
     assert!(engine().simulate_key(vk, down), "key listener thread is not running");
 }
 
+fn press_shortcut() {
+    for vk in SHORTCUT.get().expect("shortcut set") {
+        key(*vk, true);
+    }
+}
+
+fn release_shortcut() {
+    for vk in SHORTCUT.get().expect("shortcut set").iter().rev() {
+        key(*vk, false);
+    }
+}
+
 fn tap(vk: u32) {
     key(vk, true);
     key(vk, false);
@@ -109,7 +131,7 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
     let (a0, b0, r0) = (count(&Ui::text(ui.edit_a)), count(&Ui::text(ui.edit_b)), mock.requests());
     *ui.shown.lock().unwrap() = None;
     let pressed = Instant::now();
-    key(keys::VK_F18, true);
+    press_shortcut();
     let hud_deadline = pressed + Duration::from_secs(2);
     let mut hud = None;
     while Instant::now() < hud_deadline {
@@ -141,9 +163,10 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
         }
         _ => {}
     }
-    std::thread::sleep(HOLD.saturating_sub(pressed.elapsed()));
+    let hold = *HOLD.get().expect("hold set");
+    std::thread::sleep(hold.saturating_sub(pressed.elapsed()));
     let released = Instant::now();
-    key(keys::VK_F18, false);
+    release_shortcut();
     if kind == Kind::EscWhileTranscribing {
         wait_phase(&["transcribing"], Duration::from_secs(5));
         tap(keys::VK_ESCAPE);
@@ -233,7 +256,7 @@ fn logs_are_clean(dir: &Path, key: &str) -> (bool, usize) {
 
 pub fn main() -> ExitCode {
     let (Some(wav), Some(out)) = (arg("--wav"), arg("--out")) else {
-        eprintln!("usage: gemvoice-win-harness --wav <speech.wav> --out <dir> [--cycles 10]");
+        eprintln!("usage: gemvoice-win-harness --wav <speech.wav> --out <dir> [--cycles 10] [--hotkey default|f18]");
         return ExitCode::FAILURE;
     };
     let cycles: usize = arg("--cycles").and_then(|c| c.parse().ok()).unwrap_or(10);
@@ -250,6 +273,19 @@ pub fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let clip = Duration::from_secs_f64(speech.0.len() as f64 / f64::from(speech.1));
+    let _ = HOLD.set(clip + HOLD_PAST_CLIP);
+    // --hotkey f18 writes F18 into the fresh profile first; the default
+    // leaves the profile empty and presses the Windows default, Ctrl+Win.
+    let f18 = arg("--hotkey").as_deref() == Some("f18");
+    if f18 {
+        let settings = Settings { hotkey: Hotkey::f18(), ..Settings::default() };
+        if let Err(e) = Store::new(&data_dir).save_settings(&settings) {
+            eprintln!("could not write the F18 fixture: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let _ = SHORTCUT.set(if f18 { vec![keys::VK_F18] } else { vec![keys::VK_LCONTROL, VK_LWIN] });
     let silence = (vec![0.0f32; speech.1 as usize * 3], speech.1);
     let dummy_key = "offline-dummy-key-not-a-real-key";
     let (mock, listener) = Mock::bind();
@@ -273,6 +309,8 @@ pub fn main() -> ExitCode {
         std::thread::sleep(Duration::from_millis(10));
     }
     let hook_installed = engine.key_tap_active();
+    let hotkey_label = engine.snapshot().hotkey_label;
+    println!("shortcut under test: {hotkey_label} (hold {} ms)", HOLD.get().map_or(0, Duration::as_millis));
     println!("hook installed (WH_KEYBOARD_LL): {hook_installed}");
     println!("HUD never activates (NOACTIVATE|TRANSPARENT|TOOLWINDOW): {}", ui.hud_never_activates());
 
@@ -349,6 +387,8 @@ pub fn main() -> ExitCode {
         println!("{} {name}", if ok { "PASS" } else { "FAIL" });
     }
     let result = json!({
+        "hotkey": hotkey_label,
+        "hold_ms": HOLD.get().map(Duration::as_millis),
         "cycles": results,
         "silence": silent,
         "network_error": network,

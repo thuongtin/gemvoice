@@ -27,6 +27,7 @@ import {
   type Page,
 } from "./src/state";
 import { Dot, Icon } from "./src/ui";
+import { KEY_STORE_SHORT } from "./src/platformText";
 import { checkNow, checkQuietly, installedVersion } from "./src/updates";
 
 const PAGES: readonly { id: Page; title: string }[] = [
@@ -164,7 +165,7 @@ function Sidebar() {
           ok={keySource() !== null}
           text={
             keySource() === "keychain"
-              ? "Gemini key in Keychain"
+              ? `Gemini key in ${KEY_STORE_SHORT}`
               : keySource()
                 ? "Gemini key from environment"
                 : "No Gemini key"

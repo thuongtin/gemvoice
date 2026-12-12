@@ -1,9 +1,16 @@
 //! Windows has no Accessibility or Input Monitoring grants: a low-level
 //! keyboard hook and `SendInput` need no permission (UIPI still keeps input
-//! out of elevated windows). The microphone has a privacy switch in
-//! Settings that cpal reports as a failed open; it is shown as unknown.
+//! out of elevated windows, which the insertion checks). The microphone has
+//! three privacy switches in Settings (the device, the user's apps, desktop
+//! apps); they are read from the registry, read only.
 
 use serde::Serialize;
+
+use super::registry::{self, Hive};
+
+const CONSENT: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
+const CONSENT_DESKTOP: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged";
 
 /// State of one permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -49,9 +56,27 @@ impl Pane {
     }
 }
 
+/// The microphone switches combined: any "Deny" blocks GemVoice; an
+/// explicit "Allow" for the user counts as granted.
+pub fn microphone_access(device: Option<&str>, user: Option<&str>, desktop: Option<&str>) -> Access {
+    let denied = |v: Option<&str>| v.is_some_and(|v| v.eq_ignore_ascii_case("Deny"));
+    if denied(device) || denied(user) || denied(desktop) {
+        Access::Denied
+    } else if user.is_some_and(|v| v.eq_ignore_ascii_case("Allow")) {
+        Access::Granted
+    } else {
+        Access::NotDetermined
+    }
+}
+
 /// Current state: keys and input need no grant on Windows.
 pub fn check() -> Permissions {
-    Permissions { microphone: Access::NotDetermined, accessibility: Access::Granted, input_monitoring: Access::Granted }
+    let microphone = microphone_access(
+        registry::read(Hive::LocalMachine, CONSENT, "Value").as_deref(),
+        registry::read(Hive::CurrentUser, CONSENT, "Value").as_deref(),
+        registry::read(Hive::CurrentUser, CONSENT_DESKTOP, "Value").as_deref(),
+    );
+    Permissions { microphone, accessibility: Access::Granted, input_monitoring: Access::Granted }
 }
 
 /// Nothing to request on Windows.
@@ -73,6 +98,16 @@ pub fn open(pane: Pane) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn any_microphone_switch_off_denies() {
+        assert_eq!(microphone_access(Some("Allow"), Some("Allow"), Some("Allow")), Access::Granted);
+        assert_eq!(microphone_access(Some("Deny"), Some("Allow"), None), Access::Denied);
+        assert_eq!(microphone_access(None, Some("Allow"), Some("Deny")), Access::Denied);
+        assert_eq!(microphone_access(None, Some("Deny"), None), Access::Denied);
+        assert_eq!(microphone_access(None, None, None), Access::NotDetermined);
+        assert_eq!(microphone_access(Some("Allow"), None, None), Access::NotDetermined);
+    }
 
     #[test]
     fn only_the_microphone_has_a_settings_page() {

@@ -1,22 +1,30 @@
 //! Optional ducking: lowers the system output volume while recording and
-//! restores it afterwards, through AppleScript's `output volume`.
+//! restores it afterwards, through AppleScript's `output volume` on macOS
+//! and the default output endpoint's volume (Core Audio) on Windows.
 
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 
+#[cfg(windows)]
+pub use super::volume::{output_volume, set_output_volume};
+
+#[cfg(target_os = "macos")]
 fn osascript(script: &str) -> Option<String> {
     let out = Command::new("/usr/bin/osascript").args(["-e", script]).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 /// Current output volume (0-100), when it can be read.
+#[cfg(target_os = "macos")]
 pub fn output_volume() -> Option<u8> {
     osascript("output volume of (get volume settings)")?.parse::<u8>().ok()
 }
 
 /// Sets the output volume (0-100).
+#[cfg(target_os = "macos")]
 pub fn set_output_volume(volume: u8) -> bool {
     osascript(&format!("set volume output volume {}", volume.min(100))).is_some()
 }
@@ -38,11 +46,13 @@ impl Journal {
 
     /// A second instance must not recover an active lease as if it crashed.
     /// The lock has a stable inode, unlike the atomically replaced journal.
+    /// Read access lets Windows' `LockFileEx` lock an append-only handle.
     fn exclusive(&self, work: impl FnOnce()) {
         let Some(path) = &self.0 else { return work() };
         if let Some(dir) = path.parent()
             && std::fs::create_dir_all(dir).is_ok()
-            && let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path.with_extension("lock"))
+            && let Ok(file) =
+                std::fs::OpenOptions::new().create(true).append(true).read(true).open(path.with_extension("lock"))
             && file.try_lock().is_ok()
         {
             work();

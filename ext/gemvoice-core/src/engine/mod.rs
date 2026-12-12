@@ -588,11 +588,14 @@ impl Engine {
                 paste::arm(crate::platform::focus::capture());
                 paste::deliver(&text, true, settings.restore_clipboard, |outcome| {
                     debug_log::event("paste.last", json!({ "outcome": outcome, "chars": chars }));
+                    #[cfg(not(windows))]
                     let message = match outcome {
                         PasteOutcome::Pasted => "Pasted the last transcript",
                         PasteOutcome::Copied => "Copied the last transcript; allow Accessibility to paste",
                         PasteOutcome::Failed => "Could not use the clipboard",
                     };
+                    #[cfg(windows)]
+                    let message = paste::last_message(outcome);
                     shared.update_view(|v| v.message = Some(message.into()));
                 });
             })

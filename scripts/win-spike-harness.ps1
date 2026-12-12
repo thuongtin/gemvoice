@@ -2,11 +2,14 @@
 # Offline only: injected WAV, simulated keys through the hook thread, a mock
 # Gemini on 127.0.0.1 with a dummy key. Nothing is installed; the data
 # folder is a fresh %TEMP% folder that is removed afterwards unless -Keep.
-#   powershell -ExecutionPolicy Bypass -File scripts\win-spike-harness.ps1 [-Cycles 10] [-Wav <file>] [-Out <dir>] [-Keep]
+#   powershell -ExecutionPolicy Bypass -File scripts\win-spike-harness.ps1 [-Cycles 10] [-Wav <file>] [-Out <dir>] [-Hotkey default|f18] [-Keep]
+# -Hotkey default (a clean profile, the Windows default Ctrl+Win) or f18
+# (F18 written into the fresh profile before the engine starts).
 param(
   [int]$Cycles = 10,
   [string]$Wav = "",
   [string]$Out = "",
+  [ValidateSet("default", "f18")][string]$Hotkey = "default",
   [switch]$Keep
 )
 $ErrorActionPreference = "Stop"
@@ -32,7 +35,7 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "build failed" }
   $target = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
   $env:GEMVOICE_DATA_DIR = Join-Path $work "data"
-  & (Join-Path $target "release\gemvoice-win-harness.exe") --wav $Wav --out $Out --cycles $Cycles
+  & (Join-Path $target "release\gemvoice-win-harness.exe") --wav $Wav --out $Out --cycles $Cycles --hotkey $Hotkey
   $code = $LASTEXITCODE
 } finally {
   Pop-Location

@@ -135,7 +135,7 @@ mod tests {
         let settings = settings.normalized();
         assert_eq!(settings.hotkey_mode, HotkeyMode::Toggle);
         assert_eq!(settings.duck_percent, 100);
-        assert_eq!(settings.hotkey, Hotkey::option());
+        assert_eq!(settings.hotkey, Hotkey::default());
         assert_eq!(settings.hud_position, HudPosition::Bottom);
     }
 

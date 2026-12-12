@@ -3,6 +3,7 @@
 import { computed, signal } from "nsh";
 import { GemVoice, type Prefs, type Status } from "gemvoice-native";
 import { errorText } from "./format";
+import { DEFAULT_HOTKEY } from "./platformText";
 
 /** The status shown until the engine's signal arrives. */
 export const EMPTY_STATUS: Status = {
@@ -17,7 +18,7 @@ export const EMPTY_STATUS: Status = {
   device: null,
   error: null,
   message: null,
-  hotkeyLabel: "Option",
+  hotkeyLabel: DEFAULT_HOTKEY,
   keyTapActive: false,
   hudPosition: "bottom",
   latest: null,
