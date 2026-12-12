@@ -389,3 +389,16 @@ fn option_chord_keeps_a_menu_bar_recording_but_cancels_its_own_hold() {
     f.key(chord);
     assert_eq!(f.view().phase, Phase::Idle);
 }
+
+#[test]
+fn clicking_while_hold_is_down_keeps_the_dictation() {
+    let option = Modifiers { option: true, ..Modifiers::NONE };
+    let mut f = Fixture::new();
+    f.runner.matcher = Matcher::new(crate::hotkey::Hotkey::option());
+    f.key(KeyInput::Flags { modifiers: option });
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.key(KeyInput::Mouse { modifiers: option });
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.key(KeyInput::Flags { modifiers: Modifiers::NONE });
+    assert_ne!(f.view().phase, Phase::Recording);
+}

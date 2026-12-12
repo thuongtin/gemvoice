@@ -238,10 +238,18 @@ impl Runner {
             self.cancel();
             return;
         }
+        let mode = self.shared.settings().hotkey_mode;
+        // Clicking into the target field while Hold is down must not throw the
+        // dictation away; a mouse gesture only spoils a tap that has not started.
+        if matches!(input, KeyInput::Mouse { .. })
+            && mode == HotkeyMode::Hold
+            && !matches!(phase, Phase::Idle | Phase::Error)
+        {
+            return;
+        }
         let Some(event) = self.matcher.feed(input) else {
             return;
         };
-        let mode = self.shared.settings().hotkey_mode;
         let modifier_only = self.matcher.hotkey().key_code.is_none();
         let action = action_for(mode, phase, event, modifier_only);
         match action {

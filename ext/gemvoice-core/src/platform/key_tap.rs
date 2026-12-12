@@ -19,8 +19,8 @@ use core_foundation::base::TCFType;
 use core_foundation::mach_port::CFMachPortRef;
 use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes, kCFRunLoopDefaultMode};
 use core_graphics::event::{
-    CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType, CallbackResult,
-    EventField,
+    CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CallbackResult, EventField,
 };
 
 use core_graphics::event_source::CGEventSourceStateID;
@@ -174,22 +174,10 @@ fn run(sink: &KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Co
         let disabled = Arc::new(AtomicBool::new(false));
         let callback_disabled = disabled.clone();
         let callback_sink = sink.clone();
-        let tap = CGEventTap::new(
-            CGEventTapLocation::Session,
-            CGEventTapPlacement::TailAppendEventTap,
-            CGEventTapOptions::ListenOnly,
-            vec![
-                CGEventType::KeyDown,
-                CGEventType::KeyUp,
-                CGEventType::FlagsChanged,
-                CGEventType::LeftMouseDown,
-                CGEventType::RightMouseDown,
-                CGEventType::OtherMouseDown,
-                CGEventType::LeftMouseDragged,
-                CGEventType::RightMouseDragged,
-                CGEventType::OtherMouseDragged,
-            ],
-            move |_proxy, kind, event| {
+        let make_callback = || {
+            let callback_disabled = callback_disabled.clone();
+            let callback_sink = callback_sink.clone();
+            move |_proxy: CGEventTapProxy, kind: CGEventType, event: &CGEvent| {
                 match kind {
                     CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
                         callback_disabled.store(true, Ordering::Relaxed);
@@ -203,7 +191,16 @@ fn run(sink: &KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Co
                     }
                 }
                 CallbackResult::Keep
-            },
+            }
+        };
+        // The keyboard tap decides readiness: without Input Monitoring it
+        // fails, while a mouse-only tap would still be created.
+        let tap = CGEventTap::new(
+            CGEventTapLocation::Session,
+            CGEventTapPlacement::TailAppendEventTap,
+            CGEventTapOptions::ListenOnly,
+            vec![CGEventType::KeyDown, CGEventType::KeyUp, CGEventType::FlagsChanged],
+            make_callback(),
         );
         let Ok(tap) = tap else {
             // Logged on the first failure and then every ~10 minutes.
@@ -226,6 +223,29 @@ fn run(sink: &KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Co
         run_loop.add_source(&source, unsafe { kCFRunLoopCommonModes });
         *control.run_loop.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run_loop.clone());
         tap.enable();
+        // Best effort: modified mouse gestures (Option-drag) spoil a
+        // modifier-only shortcut. Without this tap everything else works.
+        let mouse_tap = CGEventTap::new(
+            CGEventTapLocation::Session,
+            CGEventTapPlacement::TailAppendEventTap,
+            CGEventTapOptions::ListenOnly,
+            vec![
+                CGEventType::LeftMouseDown,
+                CGEventType::RightMouseDown,
+                CGEventType::OtherMouseDown,
+                CGEventType::LeftMouseDragged,
+                CGEventType::RightMouseDragged,
+                CGEventType::OtherMouseDragged,
+            ],
+            make_callback(),
+        )
+        .ok();
+        let mouse_source = mouse_tap.as_ref().and_then(|t| t.mach_port().create_runloop_source(0).ok());
+        if let (Some(t), Some(src)) = (&mouse_tap, &mouse_source) {
+            // SAFETY: reading an immutable CoreFoundation constant.
+            run_loop.add_source(src, unsafe { kCFRunLoopCommonModes });
+            t.enable();
+        }
         interrupted(session_modifiers());
         control.set_active(true, changed);
         debug_log::event("keytap.active", json!({ "after_failures": failures }));
@@ -255,6 +275,9 @@ fn run(sink: &KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Co
         *control.run_loop.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // SAFETY: as above.
         run_loop.remove_source(&source, unsafe { kCFRunLoopCommonModes });
+        if let Some(src) = &mouse_source {
+            run_loop.remove_source(src, unsafe { kCFRunLoopCommonModes });
+        }
         control.set_active(false, changed);
     }
 }
