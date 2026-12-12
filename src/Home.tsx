@@ -209,7 +209,7 @@ function LatestCard() {
 function RecentCard() {
   const recent = computed<Entry[]>(() => {
     version();
-    return (attempt(() => GemVoice.history("")) ?? []).slice(1, 4);
+    return attempt(() => GemVoice.earlierEntries()) ?? [];
   });
   return (
     <>

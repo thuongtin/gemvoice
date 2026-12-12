@@ -1,0 +1,10 @@
+# nsh packages the executable in its generated workspace under "runner".
+# Optimize the desktop runtime for size, not the audio or encoding hot paths.
+[profile.runner]
+opt-level = "s"
+
+[profile.runner.package.gemvoice-core]
+opt-level = 3
+
+[profile.runner.package.base64]
+opt-level = 3

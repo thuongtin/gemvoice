@@ -69,6 +69,7 @@ struct View {
     error: Option<String>,
     message: Option<String>,
     file: FileView,
+    file_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for View {
@@ -83,6 +84,7 @@ impl Default for View {
             error: None,
             message: None,
             file: FileView::default(),
+            file_cancel: None,
         }
     }
 }
@@ -100,7 +102,7 @@ struct Shared {
     version: AtomicU64,
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
     levels: Arc<Levels>,
-    file_cancel: Mutex<Arc<AtomicBool>>,
+    history_writer: Mutex<()>,
     /// One client (and so one TLS connection pool) for every request; it is
     /// rebuilt only after the key changes or is rejected.
     client: Mutex<Option<CachedClient>>,
@@ -247,13 +249,17 @@ impl Shared {
     }
 
     fn change_history<T>(&self, f: impl FnOnce(&mut History, usize) -> T) -> Result<T, String> {
-        let mut data = lock(&self.data);
+        // Serialize writers, but let the HUD and the hotkey read settings
+        // during JSON encoding and fsync of a potentially large history.
+        let writer = lock(&self.history_writer);
+        let data = lock(&self.data);
         let limit = data.settings.history_limit;
         let mut next = data.history.clone();
+        drop(data);
         let out = f(&mut next, limit);
         self.store.save_history(&next).map_err(|e| format!("Could not save history: {e}"))?;
-        data.history = next;
-        drop(data);
+        lock(&self.data).history = next;
+        drop(writer);
         self.notify();
         Ok(out)
     }
@@ -261,6 +267,25 @@ impl Shared {
     fn record(&self, entry: HistoryEntry) {
         if let Err(e) = self.change_history(|h, limit| h.push(entry, limit)) {
             self.update_view(|v| v.message = Some(e));
+        }
+    }
+}
+
+/// Only the values that can change between engine notifications.
+#[derive(Debug, PartialEq)]
+pub struct Meter {
+    pub elapsed_ms: u64,
+    pub rms_dbfs: f32,
+    pub peak_dbfs: f32,
+}
+
+impl View {
+    fn meter(&self, levels: &Levels) -> Meter {
+        let live = if self.phase == Phase::Recording { self.recording_started.is_some() } else { self.monitoring };
+        Meter {
+            elapsed_ms: self.recording_started.map_or(0, |t| t.elapsed().as_millis() as u64),
+            rms_dbfs: if live { levels.rms_dbfs() } else { crate::wav::FLOOR_DBFS },
+            peak_dbfs: if live { levels.peak_dbfs() } else { crate::wav::FLOOR_DBFS },
         }
     }
 }
@@ -327,7 +352,7 @@ impl Engine {
             version: AtomicU64::new(1),
             wake: OnceLock::new(),
             levels: recorder.levels().clone(),
-            file_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+            history_writer: Mutex::new(()),
             client: Mutex::new(None),
         });
         let (tx, rx) = mpsc::channel();
@@ -379,6 +404,13 @@ impl Engine {
         self.tap.is_active()
     }
 
+    /// Skip the history, vocabulary and file exports on every 50 ms tick.
+    /// The version is checked under the same lock as phase transitions.
+    pub fn meter(&self, version: u64) -> Option<Meter> {
+        let view = lock(&self.shared.view);
+        (self.version() == version).then(|| view.meter(&self.shared.levels))
+    }
+
     /// The current state with live levels.
     pub fn snapshot(&self) -> Snapshot {
         // Read the version first. A concurrent edit may cause one extra
@@ -386,14 +418,13 @@ impl Engine {
         let version = self.version();
         let view = lock(&self.shared.view).clone();
         let data = lock(&self.shared.data);
-        let levels = &self.shared.levels;
-        let live = if view.phase == Phase::Recording { view.recording_started.is_some() } else { view.monitoring };
+        let meter = view.meter(&self.shared.levels);
         Snapshot {
             version,
             phase: view.phase.as_str(),
-            elapsed_ms: view.recording_started.map_or(0, |t| t.elapsed().as_millis() as u64),
-            rms_dbfs: if live { levels.rms_dbfs() } else { crate::wav::FLOOR_DBFS },
-            peak_dbfs: if live { levels.peak_dbfs() } else { crate::wav::FLOOR_DBFS },
+            elapsed_ms: meter.elapsed_ms,
+            rms_dbfs: meter.rms_dbfs,
+            peak_dbfs: meter.peak_dbfs,
             capturing_hotkey: view.capturing_hotkey,
             monitoring: view.monitoring,
             device: view.device,
@@ -465,6 +496,11 @@ impl Engine {
         lock(&self.shared.data).history.search(query).into_iter().cloned().collect()
     }
 
+    /// Home already shows the latest entry and needs only the next three.
+    pub fn earlier_entries(&self) -> Vec<HistoryEntry> {
+        lock(&self.shared.data).history.earlier().to_vec()
+    }
+
     /// Deletes one history entry.
     pub fn delete_history(&self, id: &str) -> Result<bool, String> {
         self.shared.change_history(|h, _| h.remove(id))
@@ -489,18 +525,21 @@ impl Engine {
             .ok_or_else(|| "There is no transcript yet".to_owned())?;
         let settings = self.settings();
         let shared = self.shared.clone();
-        std::thread::spawn(move || {
-            let chars = text.chars().count();
-            paste::deliver(&text, true, settings.restore_clipboard, |outcome| {
-                debug_log::event("paste.last", json!({ "outcome": outcome, "chars": chars }));
-                let message = match outcome {
-                    PasteOutcome::Pasted => "Pasted the last transcript",
-                    PasteOutcome::Copied => "Copied the last transcript; allow Accessibility to paste",
-                    PasteOutcome::Failed => "Could not use the clipboard",
-                };
-                shared.update_view(|v| v.message = Some(message.into()));
-            });
-        });
+        std::thread::Builder::new()
+            .name("gemvoice-paste-last".into())
+            .spawn(move || {
+                let chars = text.chars().count();
+                paste::deliver(&text, true, settings.restore_clipboard, |outcome| {
+                    debug_log::event("paste.last", json!({ "outcome": outcome, "chars": chars }));
+                    let message = match outcome {
+                        PasteOutcome::Pasted => "Pasted the last transcript",
+                        PasteOutcome::Copied => "Copied the last transcript; allow Accessibility to paste",
+                        PasteOutcome::Failed => "Could not use the clipboard",
+                    };
+                    shared.update_view(|v| v.message = Some(message.into()));
+                });
+            })
+            .map_err(|_| "Could not start paste worker".to_owned())?;
         Ok(())
     }
 
@@ -693,6 +732,24 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.shutdown(Duration::from_secs(5));
     }
+}
+
+#[cfg(test)]
+fn test_shared(recorder: &Recorder) -> Arc<Shared> {
+    Arc::new(Shared {
+        store: Store::new("unused"),
+        data: Mutex::new(Data {
+            settings: Default::default(),
+            history: Default::default(),
+            vocabulary: Default::default(),
+        }),
+        view: Mutex::new(View::default()),
+        version: 1.into(),
+        levels: recorder.levels().clone(),
+        history_writer: Mutex::new(()),
+        wake: OnceLock::new(),
+        client: Mutex::new(None),
+    })
 }
 
 #[cfg(test)]

@@ -451,16 +451,16 @@ impl Runner {
         self.spawn_transcription(recording);
     }
 
-    fn spawn_transcription(&self, recording: Recording) {
+    fn spawn_transcription(&mut self, recording: Recording) {
         let session = self.machine.session();
         let cancel = self.cancel.clone();
         let tx = self.tx.clone();
-        let settings = self.shared.settings();
-        let vocabulary = self.shared.active_terms();
-        let corrections = self.shared.corrections();
         let shared = self.shared.clone();
-        std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().name("gemvoice-transcribe".into()).spawn(move || {
             let result = guard_transcription(move || {
+                let settings = shared.settings();
+                let vocabulary = shared.active_terms();
+                let corrections = shared.corrections();
                 let duration = duration_ms(recording.mono.len(), recording.sample_rate);
                 let wav = dictation_wav(&recording.mono, recording.sample_rate);
                 drop(recording);
@@ -496,6 +496,9 @@ impl Runner {
             log_result(session, &result);
             let _ = tx.send(Command::Transcribed { session, result: Box::new(result) });
         });
+        if spawned.is_err() {
+            self.fault("worker_start", "Could not start transcription".into());
+        }
     }
 
     fn transcribed(&mut self, session: u64, result: Result<Outcome, GeminiError>) {
@@ -525,7 +528,7 @@ impl Runner {
         self.publish();
         let tx = self.tx.clone();
         let text = outcome.text;
-        std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().name("gemvoice-paste".into()).spawn(move || {
             let sent = std::cell::Cell::new(false);
             let done = |outcome| {
                 sent.set(true);
@@ -540,6 +543,9 @@ impl Runner {
                 let _ = tx.send(Command::Pasted { session, outcome: PasteOutcome::Failed });
             }
         });
+        if spawned.is_err() {
+            self.pasted(session, PasteOutcome::Failed);
+        }
     }
 
     fn pasted(&mut self, session: u64, outcome: PasteOutcome) {

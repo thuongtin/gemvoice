@@ -122,14 +122,26 @@ fn sync_meter(state: Signal<Status>) {
 
 fn refresh(state: Signal<Status>, tick: bool) {
     let engine = engine();
-    let changed = state.with(|s| {
-        s.version != engine.version() as f64
-            || s.key_tap_active != engine.key_tap_active()
-            || (tick && meter_needed(&s.phase, s.monitoring))
-    });
-    if changed {
-        state.set(Status::from(&engine.snapshot()));
+    let (version, active, moving) =
+        state.with(|s| (s.version as u64, s.key_tap_active, meter_needed(&s.phase, s.monitoring)));
+    if version == engine.version() && active == engine.key_tap_active() {
+        if !tick || !moving {
+            return;
+        }
+        if let Some(meter) = engine.meter(version) {
+            // Equal samples still advance the rolling waveform.
+            state.update(|s| apply_meter(s, meter));
+            return;
+        }
     }
+    state.set(Status::from(&engine.snapshot()));
+}
+
+fn apply_meter(status: &mut Status, meter: gemvoice_core::engine::Meter) {
+    status.elapsed_ms = meter.elapsed_ms as f64;
+    status.rms_dbfs = meter.rms_dbfs;
+    status.peak_dbfs = meter.peak_dbfs;
+    status.level = types::meter_level(meter.rms_dbfs);
 }
 
 /// GemVoice's dictation engine: recording, transcription, history,
@@ -216,6 +228,11 @@ impl GemVoice {
     /// History entries whose text or file name contains `query`, newest first.
     pub fn history(query: String) -> Vec<Entry> {
         engine().history(&query).iter().map(Entry::from).collect()
+    }
+
+    /// Three earlier Home entries without transferring the entire history.
+    pub fn earlier_entries() -> Vec<Entry> {
+        engine().earlier_entries().iter().map(Entry::from).collect()
     }
 
     /// Deletes one history entry.
@@ -417,7 +434,16 @@ fn native(registry: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use super::meter_needed;
+    use super::{Status, apply_meter, meter_needed};
+
+    #[test]
+    fn meter_updates_keep_the_published_view_intact() {
+        let mut status = Status { version: 42., phase: "recording".into(), ..Status::default() };
+        apply_meter(&mut status, gemvoice_core::engine::Meter { elapsed_ms: 123, rms_dbfs: -30., peak_dbfs: -10. });
+        assert_eq!((status.elapsed_ms, status.rms_dbfs, status.peak_dbfs, status.level), (123., -30., -10., 0.5));
+        assert_eq!(status.version, 42.);
+        assert_eq!(status.phase, "recording");
+    }
 
     #[test]
     fn the_meter_runs_only_while_something_moves() {

@@ -1,11 +1,11 @@
 //! Exercise the real matcher, runner and published view with a manually
 //! completed audio mailbox. No sleeping, device, Keychain or network.
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::mpsc;
 
 use proptest::prelude::*;
 
 use super::*;
-use crate::engine::{Data, View, lock};
+use crate::engine::{View, lock};
 use crate::hotkey::{KEY_F18, Modifiers};
 use crate::storage::Store;
 
@@ -21,20 +21,7 @@ impl Fixture {
         let (recorder, audio) = Recorder::deferred();
         let (tx, commands) = mpsc::channel();
         let (wake, wakes) = mpsc::channel();
-        let shared = Arc::new(Shared {
-            store: Store::new("unused"),
-            data: Mutex::new(Data {
-                settings: Default::default(),
-                history: Default::default(),
-                vocabulary: Default::default(),
-            }),
-            view: Mutex::new(View::default()),
-            version: 1.into(),
-            levels: recorder.levels().clone(),
-            file_cancel: Mutex::new(Arc::new(false.into())),
-            wake: OnceLock::new(),
-            client: Mutex::new(None),
-        });
+        let shared = super::super::test_shared(&recorder);
         assert!(shared.wake.set(Box::new(move || wake.send(()).unwrap())).is_ok());
         Self { runner: Runner::new(shared, tx, recorder), commands, audio: Box::new(audio), wakes }
     }
@@ -292,4 +279,20 @@ fn monitor_failure_stops_the_meter_and_late_loss_cannot_close_a_new_stream() {
             }
         }
     }
+}
+
+#[test]
+fn history_save_does_not_block_settings_and_failure_preserves_the_previous_state() {
+    let mut f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("not-a-directory");
+    std::fs::write(&path, "fixture").unwrap();
+    let shared = Arc::get_mut(&mut f.runner.shared).unwrap();
+    shared.store = Store::new(path);
+    let result = shared.change_history(|history, _| {
+        assert!(shared.data.try_lock().is_ok());
+        history.next_id = 42;
+    });
+    assert!(result.is_err());
+    assert_eq!(lock(&shared.data).history.next_id, 0);
 }

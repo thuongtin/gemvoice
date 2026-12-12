@@ -258,6 +258,25 @@ mod tests {
     }
 
     #[test]
+    fn explicit_shutdown_wakes_a_parked_tap_without_dropping_it() {
+        let control = Arc::new(Control {
+            stop: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            run_loop: Mutex::new(None),
+        });
+        let worker = control.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            worker.pause(Duration::from_secs(5));
+            tx.send(()).unwrap();
+        });
+        let tap = KeyTap { control, thread: Some(thread) };
+        tap.request_stop();
+        tap.request_stop();
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
     fn a_stopped_pause_returns_immediately() {
         let control =
             Control { stop: AtomicBool::new(true), active: AtomicBool::new(false), run_loop: Mutex::new(None) };

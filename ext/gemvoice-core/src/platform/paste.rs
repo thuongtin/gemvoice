@@ -53,10 +53,11 @@ fn snapshot(pasteboard: &NSPasteboard) -> Snapshot {
     )
 }
 
-fn restore(pasteboard: &NSPasteboard, saved: &Snapshot) {
-    pasteboard.clearContents();
-    if saved.0.is_empty() {
-        return;
+/// Prepare the saved items before taking ownership. Another application
+/// can copy even while a large restore is being assembled.
+fn restore(pasteboard: &NSPasteboard, saved: &Snapshot, expected: isize) -> bool {
+    if pasteboard.changeCount() != expected {
+        return false;
     }
     let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = saved
         .0
@@ -69,7 +70,12 @@ fn restore(pasteboard: &NSPasteboard, saved: &Snapshot) {
             ProtocolObject::from_retained(item)
         })
         .collect();
-    pasteboard.writeObjects(&NSArray::from_retained_slice(&items));
+    let items = NSArray::from_retained_slice(&items);
+    if pasteboard.changeCount() != expected {
+        return false;
+    }
+    pasteboard.clearContents();
+    saved.0.is_empty() || pasteboard.writeObjects(&items)
 }
 
 /// Puts `text` on the general pasteboard; returns the new change count.
@@ -136,11 +142,8 @@ pub fn deliver(text: &str, paste: bool, restore_clipboard: bool, done: impl FnOn
     done(outcome);
     if let Some((saved, count)) = pending {
         std::thread::sleep(RESTORE_DELAY);
-        let unchanged = pasteboard.changeCount() == count;
-        if unchanged {
-            restore(&pasteboard, &saved);
-        }
-        debug_log::event("paste.restore", json!({ "restored": unchanged }));
+        let restored = restore(&pasteboard, &saved, count);
+        debug_log::event("paste.restore", json!({ "restored": restored }));
     }
 }
 
@@ -159,7 +162,16 @@ fn deliver_inner(
     can_paste: bool,
     restore_clipboard: bool,
 ) -> (PasteOutcome, Option<(Snapshot, isize)>) {
-    let saved = (can_paste && restore_clipboard).then(|| snapshot(pasteboard));
+    let saved = if can_paste && restore_clipboard {
+        let count = pasteboard.changeCount();
+        let saved = snapshot(pasteboard);
+        if pasteboard.changeCount() != count {
+            return (PasteOutcome::Failed, None);
+        }
+        Some(saved)
+    } else {
+        None
+    };
     let Some(count) = write_text(pasteboard, text) else {
         return (PasteOutcome::Failed, None);
     };
@@ -167,4 +179,24 @@ fn deliver_inner(
         return (PasteOutcome::Copied, None);
     }
     (PasteOutcome::Pasted, saved.map(|saved| (saved, count)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_leaves_a_newer_copy_alone_on_a_private_pasteboard() {
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        write_text(&board, "initial").unwrap();
+        let saved = snapshot(&board);
+        let ours = write_text(&board, "fixture").unwrap();
+        let newer = write_text(&board, "replacement").unwrap();
+        assert!(!restore(&board, &saved, ours));
+        assert_eq!(board.changeCount(), newer);
+        assert!(restore(&board, &saved, newer));
+        // SAFETY: immutable AppKit constant, read only on this private board.
+        assert_eq!(board.stringForType(unsafe { NSPasteboardTypeString }).unwrap().to_string(), "initial");
+        board.clearContents();
+    }
 }

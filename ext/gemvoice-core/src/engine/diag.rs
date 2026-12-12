@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 
 use super::Data;
 use crate::debug_log;
-use crate::keychain::{self, KeySource};
 use crate::platform::audio::list_inputs;
 use crate::platform::permissions;
 use crate::settings::Settings;
@@ -27,27 +26,32 @@ fn os_version() -> Option<String> {
 /// Starts the log for the data in `dir` and records how the app starts.
 pub(super) fn startup(dir: &std::path::Path, data: &Data) {
     debug_log::init(dir.join("logs"), data.settings.debug_logging);
-    let key_source = keychain::resolve().map(|k| match k.source {
-        KeySource::Keychain => "keychain",
-        KeySource::Environment => "environment",
-    });
-    let mics: Vec<Value> =
-        list_inputs().iter().map(|m| json!({ "id": m.id, "name": m.name, "default": m.is_default })).collect();
+    if !data.settings.debug_logging {
+        return;
+    }
+    // Diagnostics must not prompt for a key or enumerate CoreAudio devices
+    // before the app can show its first frame.
     debug_log::event(
         "app.start",
         json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "os": os_version(),
             "arch": std::env::consts::ARCH,
             "exe": std::env::current_exe().ok().map(|p| p.display().to_string()),
             "pid": std::process::id(),
-            "key_source": key_source,
-            "permissions": permissions::check(),
-            "microphones": mics,
             "settings": settings_summary(&data.settings),
             "history_entries": data.history.entries.len(),
             "vocabulary_active": data.vocabulary.entries.iter().filter(|e| e.enabled).count(),
             "vocabulary_total": data.vocabulary.entries.len(),
         }),
     );
+    let _ = std::thread::Builder::new().name("gemvoice-diagnostics".into()).spawn(|| {
+        debug_log::event(
+            "app.platform",
+            json!({
+                "os": os_version(),
+                "permissions": permissions::check(),
+                "microphone_count": list_inputs().len(),
+            }),
+        );
+    });
 }
