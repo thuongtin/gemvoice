@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::json;
+use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW,
 };
@@ -249,6 +250,17 @@ fn remove_trash_later(trash: &Path) -> bool {
         .is_ok()
 }
 
+/// The volume mount point that holds `path` (a drive root, or a folder a
+/// volume is mounted on), lower case; `None` when Windows cannot tell.
+fn volume(path: &Path) -> Option<String> {
+    let path = wide(&path.to_string_lossy());
+    let mut buffer = [0u16; 1024];
+    // SAFETY: a NUL-terminated path; the buffer length is given in UTF-16 units.
+    let ok = unsafe { GetVolumePathNameW(path.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    (ok != 0).then(|| String::from_utf16_lossy(&buffer[..end]).to_lowercase())
+}
+
 /// Clears `folder` (see `uninstall_files`), waiting up to [`FILES_WAIT`];
 /// logs the outcome with the time it took. What was moved out goes now,
 /// except the running program; when the folder is clear, the trash folder
@@ -258,18 +270,25 @@ fn clear_folder(folder: &Path) -> Result<PathBuf, Cleared> {
     // Nothing of this process may hold the folder.
     let _ = std::env::set_current_dir(&temp);
     let unique = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
-    let trash = uninstall_files::trash_dir(folder, &temp, &format!("{}-{unique}", std::process::id()));
+    let same_volume = volume(folder).is_some_and(|v| Some(v) == volume(&temp));
+    let trash = uninstall_files::trash_dir(folder, &temp, same_volume, &format!("{}-{unique}", std::process::id()));
     let started = Instant::now();
     let mut retries = 0u32;
     let cleared = if std::fs::create_dir_all(&trash).is_ok() {
-        uninstall_files::clear(&Disk, folder, &trash, || {
-            retries += 1;
-            let more = started.elapsed() + FILES_RETRY < FILES_WAIT;
-            if more {
-                std::thread::sleep(FILES_RETRY);
-            }
-            more
-        })
+        uninstall_files::clear(
+            &Disk,
+            folder,
+            &trash,
+            || {
+                retries += 1;
+                let more = started.elapsed() + FILES_RETRY < FILES_WAIT;
+                if more {
+                    std::thread::sleep(FILES_RETRY);
+                }
+                more
+            },
+            || std::thread::sleep(FILES_RETRY),
+        )
     } else {
         Cleared::Incomplete { blocked: "trash", restored: true }
     };
@@ -454,6 +473,14 @@ mod tests {
         assert!(script.contains("for /l %i in (1,1,30)"), "bounded retries");
         assert!(script.contains(r#"rmdir /s /q "%GEMVOICE_UNINSTALL_TRASH%""#));
         assert!(!script.contains("reg.exe"), "the entry is the uninstaller's business, not the cleanup's");
+    }
+
+    #[test]
+    fn temp_and_its_parent_share_a_volume() {
+        let temp = std::env::temp_dir();
+        let v = volume(&temp).expect("the temp folder has a volume");
+        assert!(v.ends_with('\\'), "{v}");
+        assert_eq!(volume(temp.parent().unwrap()), Some(v));
     }
 
     #[test]

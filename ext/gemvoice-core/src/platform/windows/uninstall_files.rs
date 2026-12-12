@@ -7,17 +7,19 @@
 //! way). So each program item is moved, whole, into a trash folder on the
 //! same volume (`nsh\` first, `GemVoice.exe` last), each move retried until
 //! a deadline; then the folder is removed when it is empty. When anything
-//! is still held at the deadline, every moved item goes back, so the copy
-//! stays complete and its uninstall entry can run again. The trash folder
-//! goes after this process has ended.
+//! is still held at the deadline, every moved item goes back (retried for a
+//! few more seconds), so the copy stays complete and its uninstall entry can
+//! run again. The trash folder goes after this process has ended.
 
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// What Setup and updates put in the program folder, in the order they
 /// move: the running program last, so a failure before it keeps a copy that
 /// still runs.
 pub const ITEMS: [&str; 3] = ["nsh", "Uninstall.exe", "GemVoice.exe"];
+/// Rounds of putting moved items back, each after a pause.
+pub const RESTORE_TRIES: u32 = 20;
 
 /// The file operations the clearing needs (real ones, or a test's).
 pub trait Files {
@@ -26,7 +28,8 @@ pub trait Files {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// Removes a folder only when it is empty.
     fn remove_empty_dir(&self, path: &Path) -> io::Result<()>;
-    fn is_empty_dir(&self, path: &Path) -> bool;
+    /// Whether a folder holds anything; `None` when it cannot be listed.
+    fn has_entries(&self, path: &Path) -> Option<bool>;
 }
 
 /// The real file system.
@@ -42,8 +45,8 @@ impl Files for Disk {
     fn remove_empty_dir(&self, path: &Path) -> io::Result<()> {
         std::fs::remove_dir(path)
     }
-    fn is_empty_dir(&self, path: &Path) -> bool {
-        std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_none())
+    fn has_entries(&self, path: &Path) -> Option<bool> {
+        std::fs::read_dir(path).ok().map(|mut d| d.next().is_some())
     }
 }
 
@@ -60,8 +63,15 @@ pub enum Cleared {
 
 /// Moves the program items of `folder` into `trash` and removes `folder`.
 /// `wait` is called after each failed attempt: it pauses and says whether
-/// to try again (false once the deadline has passed).
-pub fn clear(files: &impl Files, folder: &Path, trash: &Path, mut wait: impl FnMut() -> bool) -> Cleared {
+/// to try again (false once the deadline has passed). `pause` waits between
+/// two rounds of putting items back.
+pub fn clear(
+    files: &impl Files,
+    folder: &Path,
+    trash: &Path,
+    mut wait: impl FnMut() -> bool,
+    mut pause: impl FnMut(),
+) -> Cleared {
     let mut moved: Vec<&'static str> = Vec::new();
     for item in ITEMS {
         let (from, to) = (folder.join(item), trash.join(item));
@@ -71,7 +81,10 @@ pub fn clear(files: &impl Files, folder: &Path, trash: &Path, mut wait: impl FnM
                 break;
             }
             if !wait() {
-                return Cleared::Incomplete { blocked: item, restored: put_back(files, folder, trash, &moved) };
+                return Cleared::Incomplete {
+                    blocked: item,
+                    restored: put_back(files, folder, trash, &moved, &mut pause),
+                };
             }
         }
     }
@@ -79,32 +92,42 @@ pub fn clear(files: &impl Files, folder: &Path, trash: &Path, mut wait: impl FnM
         if !files.exists(folder) || files.remove_empty_dir(folder).is_ok() {
             return Cleared::Done { folder_kept: false };
         }
-        if !files.is_empty_dir(folder) {
+        // Files that are not the app's keep the folder; a folder that cannot
+        // be listed is still held, and is waited for.
+        if files.has_entries(folder) == Some(true) {
             return Cleared::Done { folder_kept: true };
         }
         if !wait() {
-            return Cleared::Incomplete { blocked: "folder", restored: put_back(files, folder, trash, &moved) };
+            return Cleared::Incomplete {
+                blocked: "folder",
+                restored: put_back(files, folder, trash, &moved, &mut pause),
+            };
         }
     }
 }
 
-/// Moves `moved` back from `trash` into `folder`; whether all of them went.
-fn put_back(files: &impl Files, folder: &Path, trash: &Path, moved: &[&str]) -> bool {
-    // Every item is tried, even after one fails.
-    moved.iter().rev().filter(|item| files.rename(&trash.join(item), &folder.join(item)).is_err()).count() == 0
+/// Moves `moved` back from `trash` into `folder`, up to [`RESTORE_TRIES`]
+/// rounds; whether all of them went.
+fn put_back(files: &impl Files, folder: &Path, trash: &Path, moved: &[&str], pause: &mut impl FnMut()) -> bool {
+    let mut left: Vec<&str> = moved.iter().rev().copied().collect();
+    for round in 0..RESTORE_TRIES {
+        if round > 0 {
+            pause();
+        }
+        left.retain(|item| files.rename(&trash.join(item), &folder.join(item)).is_err());
+        if left.is_empty() {
+            return true;
+        }
+    }
+    false
 }
 
-/// Where the trash folder goes: in `temp` when it is on the folder's drive
+/// Where the trash folder goes: in `temp` when it is on the folder's volume
 /// (a move cannot cross volumes), else beside the folder.
-pub fn trash_dir(folder: &Path, temp: &Path, unique: &str) -> PathBuf {
-    let drive = |p: &Path| match p.components().next() {
-        Some(Component::Prefix(prefix)) => Some(prefix.as_os_str().to_ascii_lowercase()),
-        _ => None,
-    };
+pub fn trash_dir(folder: &Path, temp: &Path, same_volume: bool, unique: &str) -> PathBuf {
     let name = format!("GemVoice-uninstall-{unique}");
-    match (drive(folder), drive(temp), folder.parent()) {
-        (Some(a), Some(b), _) if a == b => temp.join(name),
-        (_, _, Some(parent)) => parent.join(format!(".{name}")),
+    match folder.parent() {
+        Some(parent) if !same_volume => parent.join(format!(".{name}")),
         _ => temp.join(name),
     }
 }
@@ -121,6 +144,7 @@ mod tests {
     struct Fake {
         paths: RefCell<BTreeSet<PathBuf>>,
         held: RefCell<BTreeSet<PathBuf>>,
+        unlistable: RefCell<BTreeSet<PathBuf>>,
     }
 
     impl Fake {
@@ -152,14 +176,17 @@ mod tests {
             Ok(())
         }
         fn remove_empty_dir(&self, path: &Path) -> io::Result<()> {
-            if self.held.borrow().contains(path) || !self.is_empty_dir(path) {
+            if self.held.borrow().contains(path) || self.has_entries(path) != Some(false) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             self.paths.borrow_mut().remove(path);
             Ok(())
         }
-        fn is_empty_dir(&self, path: &Path) -> bool {
-            !self.paths.borrow().iter().any(|p| p.parent() == Some(path))
+        fn has_entries(&self, path: &Path) -> Option<bool> {
+            if self.unlistable.borrow().contains(path) {
+                return None;
+            }
+            Some(self.paths.borrow().iter().any(|p| p.parent() == Some(path)))
         }
     }
 
@@ -174,7 +201,7 @@ mod tests {
     fn everything_moves_and_the_folder_goes() {
         let fake = installed();
         assert_eq!(
-            clear(&fake, Path::new(F), Path::new(T), || panic!("nothing waits")),
+            clear(&fake, Path::new(F), Path::new(T), || panic!("nothing waits"), || ()),
             Cleared::Done { folder_kept: false }
         );
         assert!(!fake.has(F));
@@ -186,13 +213,19 @@ mod tests {
         let fake = installed();
         fake.hold(r"C:\P\GemVoice\GemVoice.exe");
         let mut waits = 0;
-        let cleared = clear(&fake, Path::new(F), Path::new(T), || {
-            waits += 1;
-            if waits == 3 {
-                fake.release();
-            }
-            true
-        });
+        let cleared = clear(
+            &fake,
+            Path::new(F),
+            Path::new(T),
+            || {
+                waits += 1;
+                if waits == 3 {
+                    fake.release();
+                }
+                true
+            },
+            || (),
+        );
         assert_eq!(cleared, Cleared::Done { folder_kept: false });
         assert_eq!(waits, 3);
         assert!(!fake.has(F));
@@ -206,10 +239,16 @@ mod tests {
             let fake = installed();
             fake.hold(held);
             let mut waits = 0;
-            let cleared = clear(&fake, Path::new(F), Path::new(T), || {
-                waits += 1;
-                waits < 5
-            });
+            let cleared = clear(
+                &fake,
+                Path::new(F),
+                Path::new(T),
+                || {
+                    waits += 1;
+                    waits < 5
+                },
+                || (),
+            );
             assert_eq!(cleared, Cleared::Incomplete { blocked, restored: true }, "{held}");
             for path in [F, r"C:\P\GemVoice\GemVoice.exe", r"C:\P\GemVoice\nsh"] {
                 assert!(fake.has(path), "{path} is back, so the uninstall can run again");
@@ -222,8 +261,63 @@ mod tests {
     fn other_files_keep_the_folder_but_the_app_is_gone() {
         let fake = installed();
         fake.paths.borrow_mut().insert(PathBuf::from(r"C:\P\GemVoice\notes.txt"));
-        assert_eq!(clear(&fake, Path::new(F), Path::new(T), || false), Cleared::Done { folder_kept: true });
+        assert_eq!(clear(&fake, Path::new(F), Path::new(T), || false, || ()), Cleared::Done { folder_kept: true });
         assert!(fake.has(r"C:\P\GemVoice\notes.txt") && !fake.has(r"C:\P\GemVoice\GemVoice.exe"));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_waited_for_not_taken_as_kept() {
+        let fake = installed();
+        fake.hold(F);
+        fake.unlistable.borrow_mut().insert(PathBuf::from(F));
+        let cleared = clear(&fake, Path::new(F), Path::new(T), || false, || ());
+        assert_eq!(cleared, Cleared::Incomplete { blocked: "folder", restored: true });
+        assert!(fake.has(r"C:\P\GemVoice\GemVoice.exe"));
+    }
+
+    #[test]
+    fn putting_back_retries_a_moment_then_says_so() {
+        let fake = installed();
+        fake.hold(F);
+        let trash_exe = r"C:\T\GemVoice-uninstall-1\GemVoice.exe";
+        let mut waits = 0;
+        let mut pauses = 0;
+        let cleared = clear(
+            &fake,
+            Path::new(F),
+            Path::new(T),
+            || {
+                waits += 1;
+                // At the deadline a scanner opens the moved program.
+                if waits == 2 {
+                    fake.hold(trash_exe);
+                }
+                waits < 2
+            },
+            || {
+                pauses += 1;
+                if pauses == 3 {
+                    fake.release();
+                }
+            },
+        );
+        assert_eq!(cleared, Cleared::Incomplete { blocked: "folder", restored: true });
+        assert!(fake.has(r"C:\P\GemVoice\GemVoice.exe") && fake.has(r"C:\P\GemVoice\nsh"));
+
+        let fake = installed();
+        fake.hold(F);
+        let cleared = clear(
+            &fake,
+            Path::new(F),
+            Path::new(T),
+            || {
+                fake.hold(trash_exe);
+                false
+            },
+            || (),
+        );
+        assert_eq!(cleared, Cleared::Incomplete { blocked: "folder", restored: false }, "held for good");
+        assert!(fake.has(r"C:\P\GemVoice\nsh"), "what could go back did");
     }
 
     #[test]
@@ -232,15 +326,14 @@ mod tests {
     }
 
     #[test]
-    fn the_trash_stays_on_the_folders_drive() {
+    fn the_trash_stays_on_the_folders_volume() {
         let folder = Path::new(r"C:\Users\A\AppData\Local\Programs\GemVoice");
+        let temp = Path::new(r"C:\Users\A\AppData\Local\Temp");
+        assert_eq!(trash_dir(folder, temp, true, "7"), temp.join("GemVoice-uninstall-7"));
         assert_eq!(
-            trash_dir(folder, Path::new(r"c:\Users\A\AppData\Local\Temp"), "7"),
-            PathBuf::from(r"c:\Users\A\AppData\Local\Temp\GemVoice-uninstall-7")
-        );
-        assert_eq!(
-            trash_dir(folder, Path::new(r"D:\Temp"), "7"),
-            PathBuf::from(r"C:\Users\A\AppData\Local\Programs\.GemVoice-uninstall-7")
+            trash_dir(folder, temp, false, "7"),
+            PathBuf::from(r"C:\Users\A\AppData\Local\Programs\.GemVoice-uninstall-7"),
+            "another volume, even under the same drive letter (a mounted folder)"
         );
     }
 }

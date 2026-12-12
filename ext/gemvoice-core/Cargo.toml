@@ -99,6 +99,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Kernel",
   "Win32_System_ProcessStatus",
   "Win32_System_RemoteDesktop",
+  "Win32_Storage_FileSystem",
   "Win32_Storage_Xps",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
