@@ -90,6 +90,15 @@ fn one_instance() {
     if !std::env::current_exe().is_ok_and(|exe| login::is_app(&exe)) {
         return;
     }
+    // The uninstall entry runs the app with `--uninstall` (Settings > Apps):
+    // it removes this copy and ends here, without the instance lock, an
+    // engine or a window.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(options) = gemvoice_core::platform::uninstall::options(&args) {
+        gemvoice_core::debug_log::init(Store::default_dir().join("logs"), true);
+        let exit = gemvoice_core::platform::uninstall::run(options);
+        std::process::exit(exit as i32);
+    }
     let show = || {
         let _ = SHOW_REQUESTS.0.try_send(());
     };
@@ -113,6 +122,12 @@ thread_local! {
 fn engine() -> &'static Engine {
     ENGINE.get_or_init(|| {
         let engine = Engine::start(Store::new(Store::default_dir()));
+        // An installed copy keeps its uninstall entry current (a self-update
+        // replaces the folder Setup wrote it for).
+        #[cfg(windows)]
+        if let Some(version) = app_version() {
+            gemvoice_core::platform::uninstall::keep_entry_current(&version);
+        }
         let stop = || {
             if let Some(engine) = ENGINE.get() {
                 engine.shutdown(TERMINATE_LIMIT);
@@ -121,6 +136,22 @@ fn engine() -> &'static Engine {
         gemvoice_core::platform::terminate::on_terminate(stop);
         engine
     })
+}
+
+/// The packaged app's version, from `nshpp.json` beside the program.
+#[cfg(windows)]
+fn app_version() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let text = fs::read_to_string(exe.parent()?.join("nsh").join("app.json")).ok()?;
+    version_in(&text)
+}
+
+/// The `"version"` string of an `app.json` (flat, as nsh writes it).
+#[cfg(windows)]
+fn version_in(manifest: &str) -> Option<String> {
+    let after = manifest.split_once("\"version\"")?.1;
+    let value = after.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    value.split_once('"').map(|(v, _)| v.to_owned())
 }
 
 /// Runs `f` on a worker thread so the UI never waits on I/O.
@@ -543,6 +574,16 @@ fn native(registry: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use super::{Status, apply_meter, meter_needed};
+
+    #[cfg(windows)]
+    #[test]
+    fn the_app_version_is_read_from_app_json() {
+        use super::version_in;
+        let manifest = r#"{"name":"GemVoice","id":"com.thuongtin.gemvoice","version":"0.2.3","appearance":"dark"}"#;
+        assert_eq!(version_in(manifest).as_deref(), Some("0.2.3"));
+        assert_eq!(version_in(r#"{ "version" : "1.0.0" }"#).as_deref(), Some("1.0.0"));
+        assert_eq!(version_in("{}"), None);
+    }
 
     #[test]
     fn every_active_run_has_exactly_one_explicit_cancel() {

@@ -83,6 +83,9 @@ pub mod terminate;
 #[path = "windows/uia.rs"]
 mod uia;
 #[cfg(windows)]
+#[path = "windows/uninstall.rs"]
+pub mod uninstall;
+#[cfg(windows)]
 #[path = "windows/volume.rs"]
 pub mod volume;
 

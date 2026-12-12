@@ -81,6 +81,16 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
     registry::write_user(RUN_KEY, VALUE, &command_for(&exe.to_string_lossy()))
 }
 
+/// Removes the `Run` value only when it starts `exe` (an uninstall of this
+/// copy); a value another copy registered stays. Whether one was removed.
+pub fn forget_copy(exe: &str) -> Result<bool, String> {
+    let ours = registry::read(registry::Hive::CurrentUser, RUN_KEY, VALUE).is_some_and(|c| starts(&c, exe));
+    if ours {
+        registry::delete_user(RUN_KEY, VALUE)?;
+    }
+    Ok(ours)
+}
+
 /// Whether this process was started by the `Run` entry.
 pub fn started_at_login() -> bool {
     std::env::args().skip(1).any(|a| a == LOGIN_ARG)
