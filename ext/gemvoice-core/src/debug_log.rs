@@ -96,13 +96,18 @@ fn line(name: &str, fields: Value, now: SystemTime) -> String {
             map.insert("value".into(), other);
         }
     }
-    redact_home(&redact_secrets(&Value::Object(map).to_string()), std::env::var_os("HOME").as_deref())
+    redact_home(&redact_secrets(&Value::Object(map).to_string()), std::env::var_os(HOME_VAR).as_deref())
 }
 
-/// Replaces the home folder with `~`, so paths do not carry the account name.
+/// The variable holding the user's home folder.
+const HOME_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+
+/// Replaces the home folder with `~`, so paths do not carry the account
+/// name. `text` is JSON, where a Windows path has its backslashes doubled,
+/// so the escaped spelling is replaced as well.
 fn redact_home(text: &str, home: Option<&std::ffi::OsStr>) -> String {
-    match home.and_then(|h| h.to_str()).map(|h| h.trim_end_matches('/')) {
-        Some(home) if home.len() > 1 => text.replace(home, "~"),
+    match home.and_then(|h| h.to_str()).map(|h| h.trim_end_matches(['/', '\\'])) {
+        Some(home) if home.len() > 1 => text.replace(&home.replace('\\', "\\\\"), "~").replace(home, "~"),
         _ => text.to_owned(),
     }
 }
@@ -248,6 +253,13 @@ mod tests {
         assert_eq!(text, r#"{"exe":"~/Applications/GemVoice.app"}"#);
         assert_eq!(redact_home("/Users/x", Some(std::ffi::OsStr::new("/"))), "/Users/x");
         assert_eq!(redact_home("/Users/x", None), "/Users/x");
+    }
+
+    #[test]
+    fn windows_home_folder_becomes_tilde_in_json() {
+        let home = std::ffi::OsStr::new(r"C:\Users\someone");
+        let json = serde_json::json!({ "exe": r"C:\Users\someone\AppData\Local\GemVoice\GemVoice.exe" }).to_string();
+        assert_eq!(redact_home(&json, Some(home)), r#"{"exe":"~\\AppData\\Local\\GemVoice\\GemVoice.exe"}"#);
     }
 
     #[test]

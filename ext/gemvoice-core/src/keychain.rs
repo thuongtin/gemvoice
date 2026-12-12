@@ -1,9 +1,14 @@
-//! The Gemini API key: macOS Keychain first, then the `GEMINI_API_KEY`
-//! environment variable. The key is never logged; the UI only sees a mask.
+//! The Gemini API key: the system's secret store first (the macOS Keychain,
+//! or Windows Credential Manager), then the `GEMINI_API_KEY` environment
+//! variable. The key is never logged; the UI only sees a mask. The name
+//! `Keychain` below stands for whichever store the platform has.
 
 pub const SERVICE: &str = "com.thuongtin.gemvoice";
 pub const ACCOUNT: &str = "GEMINI_API_KEY";
 pub const ENV_VAR: &str = "GEMINI_API_KEY";
+
+/// What the user calls the secret store, for error messages.
+pub const STORE_NAME: &str = if cfg!(windows) { "Credential Manager" } else { "Keychain" };
 
 /// Where the key came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +47,7 @@ pub enum KeyError {
     BadCharacters,
     #[error("the API key is too short")]
     TooShort,
-    #[error("Keychain error: {0}")]
+    #[error("{store} error: {0}", store = STORE_NAME)]
     Keychain(String),
 }
 
@@ -111,7 +116,83 @@ mod store {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// A generic credential in Windows Credential Manager, local to this
+/// machine (not roamed), holding the key as UTF-8.
+#[cfg(windows)]
+mod store {
+    use windows::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows::Win32::Security::Credentials::{
+        CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
+        CredWriteW,
+    };
+    use windows::core::{HSTRING, PWSTR};
+
+    use super::{ACCOUNT, KeyError, SERVICE};
+
+    fn target() -> HSTRING {
+        HSTRING::from(format!("{SERVICE}:{ACCOUNT}"))
+    }
+
+    fn failure(error: &windows::core::Error) -> KeyError {
+        KeyError::Keychain(format!("status {:#010x}", error.code().0))
+    }
+
+    pub fn read() -> Result<Option<String>, KeyError> {
+        let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
+        // SAFETY: `target()` lives through the call and `credential` is a valid out pointer.
+        match unsafe { CredReadW(&target(), CRED_TYPE_GENERIC, None, &mut credential) } {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => return Ok(None),
+            Err(e) => return Err(failure(&e)),
+        }
+        // SAFETY: on success `credential` points at a CREDENTIALW whose blob
+        // holds `CredentialBlobSize` bytes; both stay valid until CredFree.
+        let bytes = unsafe {
+            let c = &*credential;
+            let bytes = if c.CredentialBlob.is_null() {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
+            };
+            CredFree(credential.cast());
+            bytes
+        };
+        String::from_utf8(bytes).map(Some).map_err(|_| KeyError::Keychain("not UTF-8".into()))
+    }
+
+    pub fn write(secret: &str) -> Result<(), KeyError> {
+        let mut target: Vec<u16> = format!("{SERVICE}:{ACCOUNT}").encode_utf16().chain([0]).collect();
+        let mut user: Vec<u16> = ACCOUNT.encode_utf16().chain([0]).collect();
+        let mut blob = secret.as_bytes().to_vec();
+        let size = u32::try_from(blob.len()).map_err(|_| KeyError::Keychain("too long".into()))?;
+        let credential = CREDENTIALW {
+            Flags: CRED_FLAGS(0),
+            Type: CRED_TYPE_GENERIC,
+            TargetName: PWSTR(target.as_mut_ptr()),
+            CredentialBlobSize: size,
+            CredentialBlob: blob.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            UserName: PWSTR(user.as_mut_ptr()),
+            ..Default::default()
+        };
+        // SAFETY: every pointer in `credential` refers to a buffer that
+        // outlives the call; CredWriteW copies them.
+        let result = unsafe { CredWriteW(&credential, 0) };
+        blob.fill(0);
+        result.map_err(|e| failure(&e))
+    }
+
+    pub fn delete() -> Result<(), KeyError> {
+        // SAFETY: `target()` lives through the call.
+        match unsafe { CredDeleteW(&target(), CRED_TYPE_GENERIC, None) } {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
+            Err(e) => Err(failure(&e)),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod store {
     use super::KeyError;
 

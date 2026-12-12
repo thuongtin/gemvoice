@@ -2,6 +2,11 @@
 //! from a Stream Deck Neo, or modifiers alone (`Option`). The [`Matcher`]
 //! turns raw key events into press and release of the hotkey, so both Hold
 //! and Toggle modes are decided above it.
+//!
+//! Key codes are macOS virtual key codes on every platform: the Windows key
+//! hook translates its virtual keys at the boundary, so saved hotkeys and
+//! this module stay the same. There `command` is the Windows key and
+//! `option` is Alt, and labels use the Windows names.
 
 use serde::{Deserialize, Serialize};
 
@@ -56,22 +61,29 @@ impl Modifiers {
     }
 
     fn labels(self) -> Vec<&'static str> {
+        let [control, option, shift, command] = MODIFIER_NAMES;
         let mut out = Vec::new();
         if self.control {
-            out.push("Control");
+            out.push(control);
         }
         if self.option {
-            out.push("Option");
+            out.push(option);
         }
         if self.shift {
-            out.push("Shift");
+            out.push(shift);
         }
         if self.command {
-            out.push("Command");
+            out.push(command);
         }
         out
     }
 }
+
+/// Names of Control, Option, Shift and Command, in label order.
+#[cfg(not(windows))]
+const MODIFIER_NAMES: [&str; 4] = ["Control", "Option", "Shift", "Command"];
+#[cfg(windows)]
+const MODIFIER_NAMES: [&str; 4] = ["Ctrl", "Alt", "Shift", "Win"];
 
 /// A dictation hotkey.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -83,8 +95,11 @@ pub struct Hotkey {
 }
 
 impl Default for Hotkey {
+    /// Option alone on macOS. On Windows Alt alone would open the menu bar
+    /// of the focused app on release, so the default is Ctrl+Win held, a
+    /// pair no app or Windows shortcut uses on its own.
     fn default() -> Self {
-        Hotkey::option()
+        if cfg!(windows) { Hotkey::control_win() } else { Hotkey::option() }
     }
 }
 
@@ -92,6 +107,11 @@ impl Hotkey {
     /// Option alone (a modifier-only hotkey); the default.
     pub fn option() -> Hotkey {
         Hotkey { key_code: None, modifiers: Modifiers { option: true, ..Modifiers::NONE } }
+    }
+
+    /// Control and Command (the Windows key) together, the Windows default.
+    pub fn control_win() -> Hotkey {
+        Hotkey { key_code: None, modifiers: Modifiers { control: true, command: true, ..Modifiers::NONE } }
     }
 
     /// F18 alone.
@@ -212,12 +232,88 @@ pub fn key_name(code: u16) -> String {
         (55, "Command"),
         (58, "Option"),
     ];
-    LETTERS
+    // Windows keyboards name these keys differently.
+    #[cfg(windows)]
+    const RENAMED: [(u16, &str); 6] =
+        [(36, "Enter"), (51, "Backspace"), (114, "Insert"), (117, "Delete"), (55, "Win"), (58, "Alt")];
+    if let Some(vk) = code.checked_sub(WINDOWS_KEY_BASE) {
+        return match vk {
+            0x84..=0x87 => format!("F{}", vk - 0x6F),
+            _ => format!("Key {vk:#04x}"),
+        };
+    }
+    #[cfg(not(windows))]
+    const RENAMED: [(u16, &str); 0] = [];
+    RENAMED
         .iter()
+        .chain(LETTERS.iter())
         .chain(SPECIAL.iter())
         .find(|(c, _)| *c == code)
         .map(|(_, name)| (*name).to_owned())
         .unwrap_or_else(|| format!("Key {code}"))
+}
+
+/// Codes from here up are Windows virtual keys without a macOS twin
+/// (`WINDOWS_KEY_BASE + vk`), such as F21 or the media keys.
+pub const WINDOWS_KEY_BASE: u16 = 0x1000;
+
+/// The macOS virtual key code for a Windows virtual key, so hotkeys are
+/// stored and matched the same way on both systems. Left and right
+/// modifiers keep their sides; keys macOS lacks get [`WINDOWS_KEY_BASE`]
+/// added.
+pub fn from_windows_vk(vk: u32) -> u16 {
+    const LETTERS: [u16; 26] =
+        [0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6];
+    const DIGITS: [u16; 10] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25];
+    // F1 to F20.
+    const FUNCTION: [u16; 20] =
+        [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90];
+    const OTHER: [(u32, u16); 32] = [
+        (0x08, 51),  // Backspace
+        (0x09, 48),  // Tab
+        (0x0D, 36),  // Enter
+        (0x10, 56),  // Shift (injected input may not say which)
+        (0x11, 59),  // Ctrl
+        (0x12, 58),  // Alt
+        (0x1B, 53),  // Escape
+        (0x20, 49),  // Space
+        (0x21, 116), // Page Up
+        (0x22, 121), // Page Down
+        (0x23, 119), // End
+        (0x24, 115), // Home
+        (0x25, 123), // Left
+        (0x26, 126), // Up
+        (0x27, 124), // Right
+        (0x28, 125), // Down
+        (0x2D, 114), // Insert, where Mac keyboards have Help
+        (0x2E, 117), // Delete
+        (0x5B, 55),  // Left Windows
+        (0x5C, 54),  // Right Windows
+        (0xA0, 56),  // Left Shift
+        (0xA1, 60),  // Right Shift
+        (0xA2, 59),  // Left Ctrl
+        (0xA3, 62),  // Right Ctrl
+        (0xA4, 58),  // Left Alt
+        (0xA5, 61),  // Right Alt
+        (0xBA, 41),  // ;
+        (0xBB, 24),  // =
+        (0xBC, 43),  // ,
+        (0xBD, 27),  // -
+        (0xBE, 47),  // .
+        (0xBF, 44),  // /
+    ];
+    const PUNCTUATION: [(u32, u16); 5] = [(0xC0, 50), (0xDB, 33), (0xDC, 42), (0xDD, 30), (0xDE, 39)];
+    let index = |base: u32| (vk - base) as usize;
+    match vk {
+        0x41..=0x5A => LETTERS[index(0x41)],
+        0x30..=0x39 => DIGITS[index(0x30)],
+        0x70..=0x83 => FUNCTION[index(0x70)],
+        _ => OTHER
+            .iter()
+            .chain(PUNCTUATION.iter())
+            .find(|(v, _)| *v == vk)
+            .map_or(WINDOWS_KEY_BASE + (vk & 0xFF) as u16, |(_, code)| *code),
+    }
 }
 
 /// A raw keyboard event.
@@ -476,6 +572,7 @@ mod tests {
         assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd }), Some(HotkeyEvent::Released));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn default_is_option_alone() {
         assert_eq!(Hotkey::default(), Hotkey::option());
@@ -502,10 +599,45 @@ mod tests {
         assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), Some(HotkeyEvent::Released));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn default_is_ctrl_win_held() {
+        let hotkey = Hotkey::default();
+        assert_eq!(hotkey, Hotkey::control_win());
+        assert_eq!(hotkey.label(), "Ctrl+Win");
+        assert!(hotkey.is_valid());
+        let both = Modifiers { control: true, command: true, ..Modifiers::NONE };
+        let mut m = Matcher::new(hotkey);
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers { control: true, ..Modifiers::NONE } }), None);
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: both }), Some(HotkeyEvent::Pressed));
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers { command: true, ..Modifiers::NONE } }), Some(HotkeyEvent::Released));
+    }
+
+    #[test]
+    fn windows_keys_map_to_mac_codes() {
+        assert_eq!(from_windows_vk(0x41), 0); // A
+        assert_eq!(from_windows_vk(0x56), KEY_V);
+        assert_eq!(from_windows_vk(0x5A), 6); // Z
+        assert_eq!(from_windows_vk(0x30), 29); // 0
+        assert_eq!(from_windows_vk(0x39), 25); // 9
+        assert_eq!(from_windows_vk(0x70), 122); // F1
+        assert_eq!(from_windows_vk(0x81), KEY_F18);
+        assert_eq!(from_windows_vk(0x1B), KEY_ESCAPE);
+        assert_eq!(from_windows_vk(0x20), 49); // Space
+        for modifier in [0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x10, 0x11, 0x12] {
+            assert!(is_modifier_key(from_windows_vk(modifier)), "vk {modifier:#x}");
+        }
+        assert_eq!(from_windows_vk(0x84), WINDOWS_KEY_BASE + 0x84); // F21
+        assert_eq!(key_name(from_windows_vk(0x84)), "F21");
+        assert_eq!(key_name(from_windows_vk(0xAD)), "Key 0xad");
+        assert!(Hotkey { key_code: Some(from_windows_vk(0x84)), modifiers: Modifiers::NONE }.is_valid());
+    }
+
     #[test]
     fn labels_and_capture() {
         assert_eq!(Hotkey::f18().label(), "F18");
-        assert_eq!(Hotkey { key_code: Some(49), modifiers: OPT }.label(), "Option+Space");
+        let alt_space = if cfg!(windows) { "Alt+Space" } else { "Option+Space" };
+        assert_eq!(Hotkey { key_code: Some(49), modifiers: OPT }.label(), alt_space);
         let mut c = Capture::default();
         assert_eq!(c.feed(KeyInput::Down { code: KEY_ESCAPE, modifiers: OPT, repeat: false }), CaptureStep::Cancelled);
         assert_eq!(
