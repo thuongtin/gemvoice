@@ -126,6 +126,11 @@ impl Settings {
         if self.legacy_show_hud.take() == Some(false) {
             self.hud_position = HudPosition::Hidden;
         }
+        // A shortcut saved on an unnamed key (an earlier Windows build could
+        // record one) would fire on ordinary typing.
+        if !self.hotkey.is_valid() {
+            self.hotkey = Hotkey::default();
+        }
         self
     }
 }
@@ -150,6 +155,9 @@ mod tests {
         let json = serde_json::to_string(&Settings { hotkey: Hotkey::f18(), ..Settings::default() }).unwrap();
         let loaded: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.normalized().hotkey, Hotkey::f18());
+        let anonymous = Hotkey { key_code: Some(crate::hotkey::KEY_ANONYMOUS), modifiers: Default::default() };
+        let saved = Settings { hotkey: anonymous, ..Settings::default() };
+        assert_eq!(saved.normalized().hotkey, Hotkey::default(), "never a shortcut on an unnamed key");
     }
 
     #[test]

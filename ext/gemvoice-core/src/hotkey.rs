@@ -11,6 +11,9 @@ pub const KEY_F18: u16 = 79;
 pub const KEY_ESCAPE: u16 = 53;
 /// `kVK_ANSI_V`.
 pub const KEY_V: u16 = 9;
+/// The code the Windows key filter reports for every key it does not name.
+/// It stands for "some key", never for one key, so no shortcut can use it.
+pub const KEY_ANONYMOUS: u16 = 0xFFFF;
 
 /// Modifier keys, ignoring Caps Lock and Fn (function keys carry Fn).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -137,7 +140,7 @@ impl Hotkey {
     /// Whether it can ever match.
     pub fn is_valid(&self) -> bool {
         match self.key_code {
-            Some(code) => !is_modifier_key(code) && code != KEY_ESCAPE,
+            Some(code) => !is_modifier_key(code) && code != KEY_ESCAPE && code != KEY_ANONYMOUS,
             None => !self.modifiers.is_empty(),
         }
     }
@@ -604,6 +607,11 @@ mod tests {
             CaptureStep::Done(Hotkey { key_code: None, modifiers: both })
         );
         assert!(!Hotkey { key_code: None, modifiers: Modifiers::NONE }.is_valid());
+        let ctrl = Modifiers { control: true, ..Modifiers::NONE };
+        assert!(
+            !Hotkey { key_code: Some(KEY_ANONYMOUS), modifiers: ctrl }.is_valid(),
+            "an unnamed key is not a shortcut"
+        );
     }
 
     fn modifiers() -> impl Strategy<Value = Modifiers> {

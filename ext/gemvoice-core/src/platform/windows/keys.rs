@@ -13,7 +13,7 @@
 use crate::hotkey::{KEY_ESCAPE, KeyInput, Modifiers};
 
 /// The code every key outside the filter is reported as. No macOS key code uses it.
-pub const OTHER_KEY: u16 = 0xFFFF;
+pub const OTHER_KEY: u16 = crate::hotkey::KEY_ANONYMOUS;
 
 /// `VK_ESCAPE`.
 pub const VK_ESCAPE: u32 = 0x1B;
