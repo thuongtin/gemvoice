@@ -182,12 +182,20 @@ fn from_sides(sides: u8) -> Modifiers {
 /// The physical modifier keys (left and right of each), in [`side_bit`] order.
 pub const MODIFIER_KEYS: [u32; 8] = [0x5B, 0x5C, 0xA4, 0xA5, 0xA2, 0xA3, 0xA0, 0xA1];
 
-/// The held sides given which of [`MODIFIER_KEYS`] are down. While Right
-/// Alt is down, a Left Control is taken for the one AltGr layouts fake
-/// (which [`HookState::feed`] ignores too) and left out.
+/// The held sides given which of [`MODIFIER_KEYS`] are down, as Windows
+/// reports them (AltGr's fake Left Control included).
 pub fn sides_from(down: impl Fn(u32) -> bool) -> u8 {
-    let sides = MODIFIER_KEYS.iter().filter(|&&vk| down(vk)).fold(0, |sides, &vk| sides | side_bit(vk));
-    if sides & side_bit(VK_RMENU) != 0 { sides & !side_bit(VK_LCONTROL) } else { sides }
+    MODIFIER_KEYS.iter().filter(|&&vk| down(vk)).fold(0, |sides, &vk| sides | side_bit(vk))
+}
+
+/// The physical `sides` as the key filter counts them, given the sides it
+/// `knew` were held: with Right Alt down, a Left Control it never saw go
+/// down is the one AltGr layouts fake (which [`HookState::feed`] ignores)
+/// and is left out; one it saw stays, and one that is up is up.
+fn without_altgr_fake(sides: u8, knew: u8) -> u8 {
+    let lctrl = side_bit(VK_LCONTROL);
+    let fake = sides & side_bit(VK_RMENU) != 0 && knew & lctrl == 0;
+    if fake { sides & !lctrl } else { sides }
 }
 
 /// Which keys keep their identity: Escape always, the configured
@@ -241,6 +249,7 @@ impl HookState {
     /// ([`sides_from`]), so a right-side key held at the start is released
     /// by its own key-up.
     pub fn with_sides(sides: u8) -> HookState {
+        let sides = without_altgr_fake(sides, 0);
         HookState { modifiers: from_sides(sides), sides, ..HookState::default() }
     }
 
@@ -249,10 +258,7 @@ impl HookState {
     /// forgets held shortcut keys that `down` says are up. Whether anything
     /// differed, so the shortcut matcher can be told.
     pub fn reconcile(&mut self, sides: u8, down: impl Fn(u16) -> bool) -> bool {
-        // A real Left Control the hook saw stays while Right Alt hides it in `sides`.
-        let lctrl = side_bit(VK_LCONTROL);
-        let hidden = if sides & side_bit(VK_RMENU) != 0 { self.sides & lctrl } else { 0 };
-        let sides = sides | hidden;
+        let sides = without_altgr_fake(sides, self.sides);
         let held = self.held.len();
         self.held.retain(|&code| code == OTHER_KEY || down(code));
         let changed = sides != self.sides || self.held.len() != held;
@@ -460,7 +466,7 @@ mod tests {
     #[test]
     fn altgrs_fake_left_control_is_never_taken_for_a_held_control() {
         let altgr = |vk| vk == VK_RMENU || vk == VK_LCONTROL;
-        assert_eq!(from_sides(sides_from(altgr)), Modifiers { option: true, ..Modifiers::NONE });
+        assert_eq!(HookState::with_sides(sides_from(altgr)).modifiers(), Modifiers { option: true, ..Modifiers::NONE });
         let mut state = HookState::default();
         state.feed(key(VK_RMENU, true), F18_ONLY);
         assert!(!state.reconcile(sides_from(altgr), |_| true), "an Alt hold with AltGr stays as it is");
@@ -468,6 +474,8 @@ mod tests {
         real.feed(key(VK_LCONTROL, true), F18_ONLY);
         real.feed(key(VK_RMENU, true), F18_ONLY);
         assert!(!real.reconcile(sides_from(altgr), |_| true), "a Left Control the hook saw is kept");
+        assert!(real.reconcile(sides_from(|vk| vk == VK_RMENU), |_| true), "its missed release is taken");
+        assert_eq!(real.modifiers(), Modifiers { option: true, ..Modifiers::NONE });
     }
 
     #[test]
