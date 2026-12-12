@@ -195,6 +195,54 @@ impl Shared {
         })
     }
 
+    /// Only the audio owner calls this. An OS authorization prompt can be
+    /// outstanding indefinitely. Never join that read during cancel or quit,
+    /// and never queue another reader behind it on repeated shortcut presses.
+    fn preflight_client(self: &Arc<Self>, cancelled: &AtomicBool) -> Option<Arc<Client>> {
+        let shared = self.clone();
+        self.preflight_with(cancelled, move || shared.client().ok())
+    }
+
+    fn preflight_with(
+        &self,
+        cancelled: &AtomicBool,
+        resolve: impl FnOnce() -> Option<Arc<Client>> + Send + 'static,
+    ) -> Option<Arc<Client>> {
+        const POLL: Duration = Duration::from_millis(20);
+        while !cancelled.load(Ordering::Acquire) {
+            match self.client.try_lock() {
+                Ok(slot) => {
+                    if let Some(cached) = slot.as_ref()
+                        && cached.checked.elapsed() < KEY_RECHECK
+                    {
+                        return Some(cached.client.clone());
+                    }
+                    break;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => break,
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(POLL),
+            }
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("gemvoice-key-read".into())
+            .spawn(move || {
+                let _ = tx.send(resolve());
+            })
+            .ok()?;
+        while !cancelled.load(Ordering::Acquire) {
+            match rx.recv_timeout(POLL) {
+                Ok(client) => return client,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        None
+    }
+
     /// Forgets the cached client so the next request reads the key again.
     fn drop_client(&self) {
         *lock(&self.client) = None;

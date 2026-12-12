@@ -296,3 +296,43 @@ fn history_save_does_not_block_settings_and_failure_preserves_the_previous_state
     assert!(result.is_err());
     assert_eq!(lock(&shared.data).history.next_id, 0);
 }
+
+#[test]
+fn cancelled_key_prompt_frees_the_audio_owner_before_the_read_finishes() {
+    let f = Fixture::new();
+    let shared = f.runner.shared.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (began, ready) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let (done, ended) = mpsc::channel();
+    let token = cancel.clone();
+    let resolver = shared.clone();
+    let audio = std::thread::spawn(move || {
+        let result = shared.preflight_with(&token, move || {
+            let _lock = lock(&resolver.client);
+            began.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+            None
+        });
+        done.send(result.is_none()).unwrap();
+    });
+    ready.recv_timeout(Duration::from_secs(1)).unwrap();
+    cancel.store(true, Ordering::Release);
+    assert!(ended.recv_timeout(Duration::from_secs(1)).unwrap());
+    assert!(f.runner.shared.client.try_lock().is_err());
+    release.send(()).unwrap();
+    audio.join().unwrap();
+}
+
+#[test]
+fn a_fresh_preflight_needs_no_worker_and_a_cold_one_reports_missing_key() {
+    let f = Fixture::new();
+    let shared = &f.runner.shared;
+    let token = AtomicBool::new(false);
+    assert!(shared.preflight_with(&token, || None).is_none());
+    let client = Arc::new(crate::gemini::Client::new("test", Default::default()).unwrap());
+    *lock(&shared.client) =
+        Some(super::super::CachedClient { client: client.clone(), secret: "test".into(), checked: Instant::now() });
+    let cached = shared.preflight_with(&token, || panic!("no read")).unwrap();
+    assert!(Arc::ptr_eq(&client, &cached));
+}

@@ -346,6 +346,7 @@ impl Runner {
         let session = self.machine.session();
         let tx = self.tx.clone();
         let preflight_tx = tx.clone();
+        let cancelled = self.cancel.clone();
         let shared = self.shared.clone();
         self.recorder.open(Open {
             device: self.shared.settings().microphone,
@@ -354,14 +355,16 @@ impl Runner {
             requested: at,
             cancelled: self.cancel.clone(),
             preflight: Box::new(move || {
-                match shared.client() {
-                    Ok(client) => {
+                match shared.preflight_client(&cancelled) {
+                    Some(client) => {
                         // Refresh the pooled connection while the user is still speaking.
                         client.warm_in_background();
                         true
                     }
-                    Err(_) => {
-                        let _ = preflight_tx.send(Command::MissingKey(session));
+                    None => {
+                        if !cancelled.load(Ordering::Acquire) {
+                            let _ = preflight_tx.send(Command::MissingKey(session));
+                        }
                         false
                     }
                 }
