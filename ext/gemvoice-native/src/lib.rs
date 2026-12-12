@@ -43,8 +43,7 @@ fn read_launched_at_login() -> bool {
 }
 
 thread_local! {
-    /// The change listener's task: dropping it would cancel it, so it is
-    /// kept here for the life of the app.
+    /// Keep the change listener handle as a once-per-thread registration guard.
     static PUMP: RefCell<Option<Spawned<()>>> = const { RefCell::new(None) };
     /// The meter timer; it exists only while recording or monitoring, so an
     /// idle app has no timer at all.
@@ -109,15 +108,23 @@ fn meter_needed(phase: &str, monitoring: bool, opened: bool) -> bool {
 fn sync_meter(state: Signal<Status>) {
     let needed = state.with(|s| meter_needed(&s.phase, s.monitoring, s.device.is_some()));
     METER.with(|m| {
-        let mut meter = m.borrow_mut();
-        match (needed, meter.is_some()) {
-            (true, false) => {
-                *meter = Some(Owner::detached().run(|| set_interval(PUMP_PERIOD, move || refresh(state, true))));
-            }
-            (false, true) => *meter = None,
-            _ => {}
-        }
+        sync_interval(
+            &mut m.borrow_mut(),
+            needed,
+            || Owner::detached().run(|| set_interval(PUMP_PERIOD, move || refresh(state, true))),
+            Spawned::cancel,
+        );
     });
+}
+
+/// nsh 0.9 spawn_future detaches its tasks. Dropping the handle alone
+/// leaves another 20 Hz interval running after every microphone session.
+fn sync_interval<T>(slot: &mut Option<T>, needed: bool, start: impl FnOnce() -> T, cancel: impl FnOnce(T)) {
+    if needed {
+        slot.get_or_insert_with(start);
+    } else if let Some(handle) = slot.take() {
+        cancel(handle);
+    }
 }
 
 fn refresh(state: Signal<Status>, tick: bool) {
@@ -435,6 +442,32 @@ fn native(registry: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use super::{Status, apply_meter, meter_needed};
+
+    #[test]
+    fn every_active_run_has_exactly_one_explicit_cancel() {
+        for pattern in 0u16..256 {
+            let mut slot = None;
+            let mut starts = 0;
+            let mut cancels = 0;
+            for bit in 0..=8 {
+                let active = pattern & (1 << bit) != 0;
+                super::sync_interval(
+                    &mut slot,
+                    active,
+                    || {
+                        starts += 1;
+                        starts
+                    },
+                    |id| {
+                        cancels += 1;
+                        assert_eq!(id, cancels);
+                    },
+                );
+                assert_eq!(starts - cancels, i32::from(active));
+            }
+            assert!(slot.is_none());
+        }
+    }
 
     #[test]
     fn meter_updates_keep_the_published_view_intact() {
