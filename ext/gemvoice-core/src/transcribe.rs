@@ -135,7 +135,19 @@ impl Drop for TempAudio {
     }
 }
 
+/// Extracts the audio track of a video into 16 kHz mono WAV with Media
+/// Foundation (Windows' counterpart of `afconvert`).
+#[cfg(windows)]
+fn extract_audio(video: &Path) -> Result<TempAudio, GeminiError> {
+    let name = format!("gemvoice-{}-{}.wav", std::process::id(), crate::storage::now_ms());
+    let out = TempAudio(std::env::temp_dir().join(name));
+    crate::platform::media::extract_wav(video, &out.0, &|| false)
+        .map_err(|e| GeminiError::InvalidRequest(format!("the video's audio could not be read: {e}")))?;
+    Ok(out)
+}
+
 /// Extracts the audio track of a video into mono AAC with `afconvert`.
+#[cfg(not(windows))]
 fn extract_audio(video: &Path) -> Result<TempAudio, GeminiError> {
     let name = format!("gemvoice-{}-{}.m4a", std::process::id(), crate::storage::now_ms());
     let out = TempAudio(std::env::temp_dir().join(name));

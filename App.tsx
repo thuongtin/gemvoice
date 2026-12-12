@@ -27,7 +27,7 @@ import {
   type Page,
 } from "./src/state";
 import { Dot, Icon } from "./src/ui";
-import { KEY_STORE_SHORT } from "./src/platformText";
+import { IS_WINDOWS, KEY_STORE_SHORT } from "./src/platformText";
 import { checkNow, checkQuietly, installedVersion } from "./src/updates";
 
 const PAGES: readonly { id: Page; title: string }[] = [
@@ -83,7 +83,8 @@ function App() {
           onSelect: () => GemVoice.toggleDictation(),
         },
         isBusy(current) ? { label: "Cancel", onSelect: () => GemVoice.cancelDictation() } : null,
-        { label: "Paste last transcript", onSelect: () => attempt(() => GemVoice.pasteLast()) },
+        // Windows types into the field that has the focus, which the tray menu has just taken.
+        IS_WINDOWS ? null : { label: "Paste last transcript", onSelect: () => attempt(() => GemVoice.pasteLast()) },
         { type: "separator" },
         { label: "Open GemVoice", onSelect: () => show() },
         { label: "Transcribe File...", onSelect: () => show("file") },
@@ -223,5 +224,8 @@ function Content() {
 // Quitting while recording must bring ducked volume back: the engine is a
 // static that is never dropped, so it is stopped here.
 Application.on("quit", () => GemVoice.shutdown());
+// Closing the window hides it; only Quit GemVoice in the tray or menu bar menu quits (Windows would
+// otherwise quit with its last window).
+Application.setQuitMode("explicit");
 
 mount(App);

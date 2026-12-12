@@ -5,6 +5,7 @@ import { computed, Scroll, signal, Text, View } from "nsh";
 import { GemVoice, type Entry } from "gemvoice-native";
 import { dayKey, dayLabel, duration, groupBy, timeOfDay, usd } from "./format";
 import { ICONS } from "./icons";
+import { IS_WINDOWS } from "./platformText";
 import { attempt, inform, status, version } from "./state";
 import { Badge, Btn, Field, Heading, IconBtn, Segmented } from "./ui";
 
@@ -27,7 +28,9 @@ export function History() {
         subtitle={`${status().historyCount} transcripts, ${usd(status().totalCostUsd)} in total.`}
       >
         <View class="flex-row gap-2.5">
-          <Btn label="Paste last" icon={ICONS.paste} onPress={() => attempt(() => GemVoice.pasteLast())} />
+          {IS_WINDOWS ? null : (
+            <Btn label="Paste last" icon={ICONS.paste} onPress={() => attempt(() => GemVoice.pasteLast())} />
+          )}
           {confirming() ? (
             <>
               <Btn

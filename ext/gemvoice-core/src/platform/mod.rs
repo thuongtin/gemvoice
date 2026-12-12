@@ -44,6 +44,9 @@ pub mod keys;
 #[path = "windows/login.rs"]
 pub mod login;
 #[cfg(windows)]
+#[path = "windows/media.rs"]
+pub mod media;
+#[cfg(windows)]
 #[path = "windows/paste.rs"]
 pub mod paste;
 #[cfg(windows)]
