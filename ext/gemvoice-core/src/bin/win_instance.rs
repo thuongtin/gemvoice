@@ -9,6 +9,13 @@
 //! gemvoice-win-instance --out <dir>
 //! gemvoice-win-instance --hold-app <dir> [--secs 60]
 //!
+//! gemvoice-win-instance --quit-target <dir> --prefix <id> [--stubborn] [--secs 60]
+//!
+//! `--quit-target` stands in for a running GemVoice under the test id
+//! `<id>` (the user's SID appended, as the app does) for the installer's
+//! quit request: it records `quit` and exits when asked, or with
+//! `--stubborn` records `ignored` and stays, until `--secs` end.
+//!
 //! `--hold-app` holds the app's own lock and hears its show requests,
 //! recording them in `<dir>/holder.txt`, for up to `--secs` or until
 //! `<dir>/holder.quit` exists, so a packaged `GemVoice.exe` can be seen to
@@ -62,7 +69,7 @@ mod windows_main {
             }
         };
         let shows = note.clone();
-        let start = instance::enter(&names(tag), login, move || shows("show"));
+        let start = instance::enter(&names(tag), login, move || shows("show"), || {});
         match start {
             // Where GemVoice.exe goes on to its engine and its key hook.
             Start::Run => note("run"),
@@ -149,7 +156,7 @@ mod windows_main {
             return ExitCode::FAILURE;
         }
         let shows = note.clone();
-        let listening = instance::listen(&names, move || shows("show"));
+        let listening = instance::listen(&names, move || shows("show"), || {});
         note(&format!("holding listening={listening}"));
         let quit = dir.join("holder.quit");
         let end = Instant::now() + Duration::from_secs(secs);
@@ -161,8 +168,50 @@ mod windows_main {
         ExitCode::SUCCESS
     }
 
+    /// Stands in for a running GemVoice (test id `prefix`) for the installer.
+    fn quit_target(dir: &Path, prefix: &str, stubborn: bool, secs: u64) -> ExitCode {
+        let file = dir.join(format!("quit-target-{}.txt", std::process::id()));
+        let note = move |line: &str| {
+            use std::io::Write;
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&file) {
+                let _ = writeln!(f, "{line}");
+            }
+        };
+        let names = Names::for_user(prefix);
+        let (found, _lock) = instance::claim(&names);
+        if found != instance::Found::Created {
+            note(&format!("refused {found:?}"));
+            return ExitCode::FAILURE;
+        }
+        let quits = note.clone();
+        let listening = instance::listen(
+            &names,
+            || {},
+            move || {
+                if stubborn {
+                    quits("ignored");
+                } else {
+                    quits("quit");
+                    // As the app: stop the engine, then end the process.
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(300));
+                        std::process::exit(0);
+                    });
+                }
+            },
+        );
+        note(&format!("holding listening={listening} pid={}", std::process::id()));
+        std::thread::sleep(Duration::from_secs(secs));
+        note("timeout");
+        ExitCode::SUCCESS
+    }
+
     pub fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().collect();
+        if let (Some(dir), Some(prefix)) = (arg("--quit-target"), arg("--prefix")) {
+            let secs = arg("--secs").and_then(|s| s.parse().ok()).unwrap_or(60);
+            return quit_target(Path::new(&dir), &prefix, args.iter().any(|a| a == "--stubborn"), secs);
+        }
         if let Some(dir) = arg("--hold-app") {
             return hold_app(Path::new(&dir), arg("--secs").and_then(|s| s.parse().ok()).unwrap_or(60));
         }

@@ -139,6 +139,10 @@ export function permissionsMissing(perms: Perms | undefined): boolean {
   return perms !== undefined && PANES.some((pane) => access(perms, pane.key) !== "granted");
 }
 
+/** Where Windows keeps the microphone switches that block GemVoice. */
+export const MIC_OFF_WINDOWS =
+  'Microphone access is off in Windows Settings > Privacy & security > Microphone. Turn on "Microphone access" and "Let desktop apps access your microphone", then press Check again.';
+
 /** The privacy permissions GemVoice needs, each with a link to its settings page. */
 export function PermissionsCard(props: { perms: Perms | undefined; onRefresh: () => void }) {
   return (
@@ -156,6 +160,9 @@ export function PermissionsCard(props: { perms: Perms | undefined; onRefresh: ()
           <Btn label="Open Settings" tone="quiet" onPress={() => GemVoice.openPermission(pane.key).catch(fail)} />
         </View>
       ))}
+      {IS_WINDOWS && access(props.perms, "microphone") === "denied" ? (
+        <Text class="text-xs leading-normal text-amber-ink">{MIC_OFF_WINDOWS}</Text>
+      ) : null}
     </Card>
   );
 }

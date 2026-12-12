@@ -339,6 +339,8 @@ pub struct Prefs {
     pub paste_method: String,
     /// Put the previous clipboard back after pasting.
     pub restore_clipboard: bool,
+    /// Windows: use the clipboard for fields that take no text bound to them.
+    pub clipboard_insert: bool,
     /// Lower the output volume while recording.
     pub ducking: bool,
     /// Output volume while recording, in percent of the current one.
@@ -374,6 +376,7 @@ impl From<&Settings> for Prefs {
             }
             .into(),
             restore_clipboard: s.restore_clipboard,
+            clipboard_insert: s.clipboard_insert,
             ducking: s.ducking,
             duck_percent: u32::from(s.duck_percent),
             launch_at_login: s.launch_at_login,
@@ -403,6 +406,7 @@ impl Prefs {
         };
         out.microphone = self.microphone.clone().filter(|m| !m.is_empty());
         out.restore_clipboard = self.restore_clipboard;
+        out.clipboard_insert = self.clipboard_insert;
         out.ducking = self.ducking;
         out.duck_percent = u8::try_from(self.duck_percent.min(100)).unwrap_or(100);
         out.launch_at_login = self.launch_at_login;

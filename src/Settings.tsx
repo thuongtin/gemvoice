@@ -11,6 +11,7 @@ import {
   keyChanged,
   keyRevision,
   launchAtLogin,
+  launchAtLoginBlocked,
   prefs,
   refreshLaunchAtLogin,
   setLaunchAtLogin,
@@ -224,12 +225,19 @@ function PasteCard() {
         onChange={(method) => updatePrefs({ pasteMethod: method })}
       />
       {IS_WINDOWS ? (
-        <Text class="text-xs leading-normal text-ink-3">
-          GemVoice inserts the text once, straight into the field that had the focus when you started, and never
-          touches the clipboard. This works in classic text boxes such as Notepad. Other fields (web pages, most
-          modern apps) cannot take text bound to that one field, so there, or when the field lost the focus, the text
-          waits in History and Copy puts it on the clipboard.
-        </Text>
+        <>
+          <Text class="text-xs leading-normal text-ink-3">
+            GemVoice inserts the text once, into the field that had the focus when you started. Classic text boxes
+            such as Notepad get it directly, without the clipboard. If the focus moved, nothing is typed and the text
+            waits in History.
+          </Text>
+          <Toggle
+            label="Use the clipboard for apps that need it"
+            hint="Browsers, VS Code, Slack, Windows Terminal: GemVoice saves your clipboard, pastes, then puts it back. Off: those apps keep the text in History only."
+            checked={p()?.clipboardInsert ?? true}
+            onChange={(on) => updatePrefs({ clipboardInsert: on })}
+          />
+        </>
       ) : (
         <Toggle
           label="Restore the clipboard after pasting"
@@ -278,6 +286,14 @@ function GeneralCard() {
         checked={launchAtLogin()}
         onChange={setLaunchAtLogin}
       />
+      {IS_WINDOWS && launchAtLoginBlocked() ? (
+        <View class="flex-row flex-wrap items-center gap-2.5">
+          <Text class="flex-1 text-xs leading-normal text-amber-ink">
+            Turned off in Windows Startup apps, so Windows skips GemVoice at login. Turn it on there.
+          </Text>
+          <Btn label="Open Startup apps" tone="quiet" onPress={() => GemVoice.openPermission("startup_apps").catch(fail)} />
+        </View>
+      ) : null}
     </Card>
   );
 }

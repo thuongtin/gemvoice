@@ -100,10 +100,16 @@ export function updatePrefs(patch: Partial<Prefs>): void {
 /** Whether macOS opens GemVoice at login, as the system last reported it. */
 export const launchAtLogin = signal(false);
 
-/** Asks the system again: the user may change it in System Settings. */
+/** Windows: the login entry exists but is turned off in Startup apps. */
+export const launchAtLoginBlocked = signal(false);
+
+/** Asks the system again: the user may change it in System Settings (or Startup apps). */
 export function refreshLaunchAtLogin(): void {
   GemVoice.launchAtLogin()
     .then(launchAtLogin.set)
+    .catch(() => {});
+  GemVoice.launchAtLoginBlocked()
+    .then(launchAtLoginBlocked.set)
     .catch(() => {});
 }
 

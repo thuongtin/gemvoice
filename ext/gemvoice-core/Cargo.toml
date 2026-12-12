@@ -28,6 +28,14 @@ name = "gemvoice-win-instance"
 path = "src/bin/win_instance.rs"
 required-features = ["test-hooks"]
 
+# Windows clipboard insertion harness: the real delivery into a local test
+# page in Edge (throwaway profile) on test clipboards; the user's clipboard
+# is saved first and put back.
+[[bin]]
+name = "gemvoice-win-clipboard"
+path = "src/bin/win_clipboard.rs"
+required-features = ["test-hooks"]
+
 [features]
 # Test-only seams: an injected audio source, a pinned insertion target,
 # simulated hotkey events and a loopback-only API base URL. Never in a
@@ -58,6 +66,8 @@ objc2-service-management = { version = "0.3", default-features = false, features
 security-framework = "3"
 
 [target.'cfg(windows)'.dependencies]
+# `implement` (the endpoint notification client) expands to `windows_core` paths.
+windows-core = "0.62"
 windows = { version = "0.62", features = [
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
@@ -80,6 +90,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_Storage_Xps",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
+  "Win32_UI_Accessibility",
   "Win32_UI_HiDpi",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",

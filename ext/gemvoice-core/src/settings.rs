@@ -69,6 +69,10 @@ pub struct Settings {
     pub microphone: Option<String>,
     pub paste_method: PasteMethod,
     pub restore_clipboard: bool,
+    /// Windows: fields that take no text bound to them (web pages, Electron
+    /// and WinUI apps, terminals) get the clipboard and a paste chord. Off,
+    /// they are refused and the text stays in History. Unused on macOS.
+    pub clipboard_insert: bool,
     pub ducking: bool,
     /// Output volume while recording, in percent of the current volume.
     pub duck_percent: u8,
@@ -93,6 +97,7 @@ impl Default for Settings {
             microphone: None,
             paste_method: PasteMethod::Paste,
             restore_clipboard: true,
+            clipboard_insert: true,
             ducking: false,
             duck_percent: 30,
             launch_at_login: false,
@@ -137,6 +142,7 @@ mod tests {
         assert_eq!(settings.duck_percent, 100);
         assert_eq!(settings.hotkey, Hotkey::default());
         assert_eq!(settings.hud_position, HudPosition::Bottom);
+        assert!(settings.clipboard_insert, "older files turn the clipboard insertion on");
     }
 
     #[test]

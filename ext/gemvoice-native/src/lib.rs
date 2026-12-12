@@ -54,6 +54,30 @@ fn read_launched_at_login() -> bool {
 static SHOW_REQUESTS: LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
     LazyLock::new(|| async_channel::bounded(1));
 
+/// Quit requests from the installer (Windows): the window quits the app the
+/// way the tray's Quit does.
+static QUIT_REQUESTS: LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
+    LazyLock::new(|| async_channel::bounded(1));
+
+/// How long a quit request waits for the window's own quit before the
+/// engine is stopped here and the process ends (the installer waits 10 s).
+#[cfg(windows)]
+const QUIT_FALLBACK: Duration = Duration::from_secs(5);
+
+/// A quit request from the installer: the window quits as the tray's Quit
+/// does; should it not within [`QUIT_FALLBACK`] (a busy or hung UI), the
+/// engine is stopped here (microphone closed, ducked volume back) and the
+/// process ends, so the installer never needs to kill it.
+#[cfg(windows)]
+fn quit_requested() {
+    let _ = QUIT_REQUESTS.0.try_send(());
+    gemvoice_core::platform::instance::quit_later(QUIT_FALLBACK, || {
+        if let Some(engine) = ENGINE.get() {
+            engine.shutdown(TERMINATE_LIMIT);
+        }
+    });
+}
+
 /// One GemVoice per user and session (Windows): a later launch of the app
 /// exits here, before an engine, a key hook, a tray icon or a log exists.
 /// Opened by the user it first has the running instance show its window;
@@ -66,9 +90,10 @@ fn one_instance() {
     if !std::env::current_exe().is_ok_and(|exe| login::is_app(&exe)) {
         return;
     }
-    let start = instance::enter(&Names::app(), login::started_at_login(), || {
+    let show = || {
         let _ = SHOW_REQUESTS.0.try_send(());
-    });
+    };
+    let start = instance::enter(&Names::app(), login::started_at_login(), show, quit_requested);
     if start != Start::Run {
         std::process::exit(0);
     }
@@ -419,6 +444,23 @@ impl GemVoice {
         off_main(|| engine().launch_at_login()).await
     }
 
+    /// Whether the login entry exists but is turned off in Windows' Startup
+    /// apps (always false on macOS).
+    pub async fn launch_at_login_blocked() -> Result<bool, String> {
+        #[cfg(windows)]
+        let blocked = off_main(gemvoice_core::platform::login::blocked).await;
+        #[cfg(not(windows))]
+        let blocked = Ok(false);
+        blocked
+    }
+
+    /// Marks the HUD window as one the taskbar must not treat as a
+    /// full-screen app (Windows' `NonRudeHWND`; nothing on macOS).
+    pub fn hud_ready() {
+        #[cfg(windows)]
+        gemvoice_core::platform::app::mark_non_rude("GemVoice HUD");
+    }
+
     /// Starts GemVoice at login, or stops doing so.
     pub async fn set_launch_at_login(enable: bool) -> Result<(), String> {
         off_main(move || engine().set_launch_at_login(enable)).await?
@@ -442,6 +484,12 @@ impl GemVoice {
     /// its window (Windows; never on macOS, where the system reopens the app).
     pub async fn next_show_request() -> bool {
         SHOW_REQUESTS.1.recv().await.is_ok()
+    }
+
+    /// Resolves when the installer asks this instance to quit (Windows;
+    /// never on macOS).
+    pub async fn next_quit_request() -> bool {
+        QUIT_REQUESTS.1.recv().await.is_ok()
     }
 
     /// The mouse pointer in Cocoa screen coordinates (from the primary

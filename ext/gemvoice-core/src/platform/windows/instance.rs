@@ -10,6 +10,11 @@
 //! process the user just started pass on. Started by the `Run` entry
 //! (`--login`) it exits without a word. Other sessions have their own
 //! `Local\` namespace and desktop, so they never meet.
+//!
+//! The same window hears a request to quit, sent by the installer before it
+//! replaces the program files: the instance stops the engine (microphone
+//! closed, ducked volume back, log written) and exits, so an update never
+//! has to kill it.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -38,6 +43,13 @@ const SHOW: u32 = WM_APP + 0x47;
 /// What the running instance answers to [`SHOW`] ("GVSH").
 const SHOWN: isize = 0x4756_5348;
 
+/// The message that asks the running instance to quit. The installer sends
+/// the same number (`scripts/windows/quit-running.ps1`).
+pub const QUIT: u32 = WM_APP + 0x51;
+
+/// What the running instance answers to [`QUIT`] ("GVQT").
+pub const QUITTING: isize = 0x4756_5154;
+
 /// How long a later launch looks for the running instance's window, which
 /// may still be coming up.
 pub const FIND_WAIT: Duration = Duration::from_secs(5);
@@ -62,7 +74,12 @@ impl Names {
 
     /// The app's names for the user running this process.
     pub fn app() -> Names {
-        Names::new(APP, &current_sid().unwrap_or_else(|| "unknown-user".into()))
+        Names::for_user(APP)
+    }
+
+    /// The names for `prefix` and the user running this process.
+    pub fn for_user(prefix: &str) -> Names {
+        Names::new(prefix, &current_sid().unwrap_or_else(|| "unknown-user".into()))
     }
 }
 
@@ -158,14 +175,19 @@ pub fn sid_text(authority: [u8; 6], subs: &[u32]) -> String {
 /// launches (`Run`: go on) or asks the running instance to show its window
 /// (`ShowRunning`) or does nothing (`Quit`, a login start); for those two the
 /// caller exits at once, having started nothing.
-pub fn enter(names: &Names, login: bool, on_show: impl Fn() + Send + Sync + 'static) -> Start {
+pub fn enter(
+    names: &Names,
+    login: bool,
+    on_show: impl Fn() + Send + Sync + 'static,
+    on_quit: impl Fn() + Send + Sync + 'static,
+) -> Start {
     let (found, lock) = claim(names);
     let start = decide(found, login);
     match start {
         Start::Run => {
             // Held for the life of the process; Windows closes it at exit.
             std::mem::forget(lock);
-            listen(names, on_show);
+            listen(names, on_show, on_quit);
         }
         Start::ShowRunning => {
             show_running(names, FIND_WAIT);
@@ -206,25 +228,41 @@ fn current_sid() -> Option<String> {
     sid
 }
 
-/// What the running instance does when a later launch asks it to show.
-static ON_SHOW: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+/// What the running instance does when a later launch asks it to show,
+/// and when the installer asks it to quit.
+static HANDLERS: OnceLock<(Handler, Handler)> = OnceLock::new();
+
+/// A callback of the listener window.
+type Handler = Box<dyn Fn() + Send + Sync>;
 
 unsafe extern "system" fn listener_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
     if msg == SHOW {
-        if let Some(show) = ON_SHOW.get() {
+        if let Some((show, _)) = HANDLERS.get() {
             show();
         }
         return SHOWN;
+    }
+    if msg == QUIT {
+        crate::debug_log::event("app.quit_request", serde_json::Value::Null);
+        // The answer goes back first; quitting runs on the app's own threads.
+        if let Some((_, quit)) = HANDLERS.get() {
+            quit();
+        }
+        return QUITTING;
     }
     // SAFETY: default handling of our own window's other messages.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Hears later launches of the instance of `names`: a message-only window on
-/// a thread of its own calls `on_show` for each. Once per process; whether
-/// the window is up.
-pub fn listen(names: &Names, on_show: impl Fn() + Send + Sync + 'static) -> bool {
-    if ON_SHOW.set(Box::new(on_show)).is_err() {
+/// Hears later launches of the instance of `names` and quit requests: a
+/// message-only window on a thread of its own calls `on_show` or `on_quit`
+/// for each. Once per process; whether the window is up.
+pub fn listen(
+    names: &Names,
+    on_show: impl Fn() + Send + Sync + 'static,
+    on_quit: impl Fn() + Send + Sync + 'static,
+) -> bool {
+    if HANDLERS.set((Box::new(on_show), Box::new(on_quit))).is_err() {
         return false;
     }
     let class = wide(&names.class);
@@ -300,6 +338,28 @@ pub fn show_running(names: &Names, wait: Duration) -> bool {
     }
 }
 
+/// The last resort of a quit request: after `after`, `stop` runs (the
+/// engine's shutdown) and the process ends, unless it ended before.
+pub fn quit_later(after: Duration, stop: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name("gemvoice-quit".into()).spawn(move || {
+        std::thread::sleep(after);
+        crate::debug_log::event("app.quit_fallback", serde_json::json!({ "after_ms": after.as_millis() }));
+        stop();
+        std::process::exit(0);
+    });
+}
+
+/// Asks the running instance of `names` to quit (what the installer does,
+/// for tests and the harness). Whether it agreed.
+pub fn quit_running(names: &Names) -> bool {
+    let class = wide(&names.class);
+    let Some(window) = find(&class) else { return false };
+    let mut answer = 0usize;
+    // SAFETY: a synchronous send to a window handle; `answer` is a valid out pointer.
+    unsafe { SendMessageTimeoutW(window, QUIT, 0, 0, SMTO_ABORTIFHUNG, ANSWER_WAIT_MS, &mut answer) };
+    answer as isize == QUITTING
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,13 +431,23 @@ mod tests {
         let names = test_names("show");
         assert!(!show_running(&names, Duration::from_millis(120)), "nobody listens yet");
         let shown = Arc::new(AtomicUsize::new(0));
-        let counter = shown.clone();
-        assert!(listen(&names, move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }));
+        let quits = Arc::new(AtomicUsize::new(0));
+        let (counter, quit_counter) = (shown.clone(), quits.clone());
+        assert!(!quit_running(&names), "nobody listens yet");
+        assert!(listen(
+            &names,
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            },
+            move || {
+                quit_counter.fetch_add(1, Ordering::SeqCst);
+            }
+        ));
         assert!(show_running(&names, FIND_WAIT));
         assert!(show_running(&names, FIND_WAIT));
         assert_eq!(shown.load(Ordering::SeqCst), 2);
-        assert!(!listen(&names, || {}), "one listener per process");
+        assert!(quit_running(&names), "the quit request is answered");
+        assert_eq!(quits.load(Ordering::SeqCst), 1);
+        assert!(!listen(&names, || {}, || {}), "one listener per process");
     }
 }

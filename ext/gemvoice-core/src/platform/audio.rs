@@ -285,6 +285,8 @@ impl Recorder {
             .name("gemvoice-audio".into())
             .spawn(move || owner_loop(&rx, &thread_levels))
             .ok();
+        #[cfg(windows)]
+        crate::platform::endpoint::watch();
         Recorder { commands, levels, thread }
     }
 
@@ -387,9 +389,21 @@ impl Active {
     }
 }
 
+/// Whether a recording is digital silence: every sample exactly zero, which
+/// a working microphone never delivers (Windows hands a blocked or stuck
+/// endpoint's stream over as zeros).
+#[cfg(windows)]
+pub fn digital_silence(samples: &[f32]) -> bool {
+    !samples.is_empty() && samples.iter().all(|s| *s == 0.0)
+}
+
 fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
     let mut active: Option<Active> = None;
     let mut cache = DeviceCache::default();
+    // Windows: the last recording was digital silence, so the next one
+    // looks its device up afresh (once).
+    #[cfg(windows)]
+    let mut reopen = false;
     loop {
         let command = if active.is_none() {
             Some(commands.recv().unwrap_or(Command::Shutdown))
@@ -425,6 +439,11 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 let stale = || cancelled.load(Ordering::Acquire);
                 if stale() || !preflight() || stale() {
                     continue;
+                }
+                #[cfg(windows)]
+                if std::mem::take(&mut reopen) {
+                    cache = DeviceCache::default();
+                    debug_log::event("audio.reopen_after_silence", json!({ "collect": collect }));
                 }
                 let begin = Instant::now();
                 let result = open_stream(device.as_deref(), collect, levels, requested, &mut cache);
@@ -475,6 +494,11 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                     failed |= levels.failed();
                     let Active { stream, buffer, sample_rate, channels, device, collect, .. } = a;
                     closing = Some(stream);
+                    #[cfg(windows)]
+                    if collect && digital_silence(&buffer) {
+                        reopen = true;
+                        debug_log::event("audio.digital_silence", json!({ "samples": buffer.len() }));
+                    }
                     (collect && !failed).then(|| Recording {
                         mono: downmix_owned(buffer, usize::from(channels)),
                         sample_rate,
@@ -526,13 +550,34 @@ impl DeviceCache {
         if id.is_some() && !cacheable {
             debug_log::event("audio.device_missing", json!({}));
         }
-        let device = selected.or_else(|| host.default_input_device()).ok_or("no microphone found")?;
+        let device = selected.or_else(|| system_default(&host)).ok_or("no microphone found")?;
         let name = device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| "Microphone".into());
         if cacheable {
             self.0 = Some((device.clone(), name.clone()));
         }
         Ok((device, name))
     }
+}
+
+/// The system's default microphone. On Windows it is looked up by its
+/// endpoint id from `IMMDeviceEnumerator`, so a default changed while the
+/// app was idle is the one opened (and logged as followed).
+#[cfg(windows)]
+fn system_default(host: &cpal::Host) -> Option<cpal::Device> {
+    use crate::platform::endpoint;
+    let changes = endpoint::new_changes();
+    if changes > 0 {
+        debug_log::event("audio.default_followed", json!({ "changes": changes }));
+    }
+    endpoint::default_capture_id()
+        .and_then(|id| id.parse::<cpal::DeviceId>().ok())
+        .and_then(|id| host.device_by_id(&id))
+        .or_else(|| host.default_input_device())
+}
+
+#[cfg(not(windows))]
+fn system_default(host: &cpal::Host) -> Option<cpal::Device> {
+    host.default_input_device()
 }
 
 fn open_stream(
@@ -739,6 +784,15 @@ mod tests {
         } else {
             assert_eq!(buffer, cpal::BufferSize::Default);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_exact_zeros_are_digital_silence() {
+        assert!(digital_silence(&[0.0; 480]));
+        assert!(digital_silence(&[0.0, -0.0]), "negative zero is zero");
+        assert!(!digital_silence(&[0.0, 1e-9, 0.0]), "a quiet room is not");
+        assert!(!digital_silence(&[]), "no samples is no verdict");
     }
 
     #[test]

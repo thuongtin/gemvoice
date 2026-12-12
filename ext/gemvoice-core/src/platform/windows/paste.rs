@@ -1,36 +1,33 @@
-//! Putting a transcript into the target app on Windows, without the
-//! clipboard and without global keystrokes. The target (window, focused
-//! control and its UI Automation identity) is armed when the dictation
-//! starts. Delivery checks that the same target still has the focus and
-//! then writes the text with one `EM_REPLACESEL` message sent to that
-//! control's own handle: the write is bound to the field, replaces only its
-//! selection (text before and after the caret stays), and is one undo step.
-//! Only classic Edit and RichEdit controls (Notepad's among them) take that
-//! message. Every other field (web pages, apps that draw their own text
-//! boxes) is refused: `SendInput` goes to whatever has the focus when the
-//! app reads it, so a page that moves the focus mid-way would receive
-//! characters meant for another field, and UI Automation can only replace a
-//! field's whole value (no undo, the caret jumps to the end). The text then
-//! stays in History for the user to copy.
+//! Putting a transcript into the target app on Windows. The target (window,
+//! process, focused control and its UI Automation identity) is armed when
+//! the dictation starts; delivery checks that the same target still has the
+//! focus, then writes the text in one of two ways:
 //!
-//! A Cancel (Escape, the menu bar item, the main window) that arrives before
-//! the write stops it; once the slot is taken the single message is sent
-//! and the result reported as it is. Delivery never reads or writes the
-//! clipboard; only [`copy`], run when the user presses a Copy button,
-//! writes it.
+//! - A classic Edit or RichEdit control (Notepad's among them) gets one
+//!   `EM_REPLACESEL` message at its own handle: bound to the field, replaces
+//!   only its selection, one undo step, the clipboard untouched.
+//! - Any other field (web pages, Electron, WinUI, terminals) gets the
+//!   clipboard and a paste chord when "Use the clipboard for apps that need
+//!   it" is on (the default), with the guards of `paste_clipboard.rs`: the
+//!   whole clipboard saved first or nothing done, the target and the
+//!   clipboard checked again right before the keys, and the user's
+//!   clipboard put back afterwards. With the switch off such fields are
+//!   refused and the text stays in History.
+//!
+//! The text goes in at most once per session. A Cancel (Escape, the tray, the
+//! main window) before the write (for the clipboard: before the paste keys)
+//! stops it; one after it is reported as the insertion it could not stop.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::json;
-use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
-use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW};
 
-use super::focus::{self, Decision, Probe, Target};
+use super::focus::{self, Decision, Method, Probe, Target};
+use super::paste_clipboard::{self, SystemDesk};
 use crate::debug_log;
 
 /// What happened to the text. Every outcome but `Pasted` leaves the text
@@ -40,15 +37,15 @@ use crate::debug_log;
 pub enum PasteOutcome {
     /// The text went into the captured target.
     Pasted,
-    /// Kept the variant set of macOS; delivery on Windows never copies.
+    /// Kept the variant set of macOS; delivery on Windows never only copies.
     Copied,
-    /// The control did not take the text (it timed out or refused).
+    /// The control or the clipboard did not take the text.
     Failed,
     /// "History only" is chosen in Settings: nothing is typed.
     Kept,
     /// No field had the focus when the dictation started or ended.
     NoTarget,
-    /// The focus moved to another window or field.
+    /// The focus moved to another window, process or field.
     TargetChanged,
     /// The window that had the focus closed.
     TargetGone,
@@ -56,9 +53,18 @@ pub enum PasteOutcome {
     ReadOnly,
     /// The target runs as administrator.
     Elevated,
-    /// The field takes no write bound to it (a web page, an app that draws
-    /// its own text boxes), so nothing is inserted.
+    /// The field takes no write bound to it and the clipboard insertion is
+    /// turned off, so nothing is inserted.
     Unsupported,
+    /// The clipboard holds data GemVoice cannot put back exactly, so it was
+    /// left alone.
+    ClipboardKept,
+    /// Another app wrote the clipboard before the paste keys went out.
+    ClipboardChanged,
+    /// Shift, Alt or Windows stayed down, which would change the paste keys.
+    KeysHeld,
+    /// Windows did not take the paste keys (an elevated window, security software).
+    Blocked,
     /// The user cancelled before the text was written.
     Cancelled,
 }
@@ -77,15 +83,21 @@ pub fn message(outcome: PasteOutcome) -> &'static str {
         PasteOutcome::Pasted => "Inserted into the app",
         PasteOutcome::Copied => "Copied to the clipboard",
         PasteOutcome::Kept => "Saved to History",
-        PasteOutcome::Failed => "Not typed: the field did not take the text. The text is in History",
+        PasteOutcome::Failed => "Not typed: the field or the clipboard did not take the text. The text is in History",
         PasteOutcome::NoTarget => "Not typed: no text field had the focus. The text is in History",
         PasteOutcome::TargetChanged => "Not typed: the focus moved. The text is in History",
         PasteOutcome::TargetGone => "Not typed: that window closed. The text is in History",
         PasteOutcome::ReadOnly => "Not typed: that field is read-only. The text is in History",
         PasteOutcome::Elevated => "Not typed: that app runs as administrator. The text is in History",
         PasteOutcome::Unsupported => {
-            "Not typed: GemVoice inserts only into classic text boxes (like Notepad), not this field. The text is in History"
+            "Not typed: this field needs the clipboard, which is off in Settings. The text is in History"
         }
+        PasteOutcome::ClipboardKept => {
+            "Not typed: the clipboard holds data GemVoice could not put back, so it was left alone. The text is in History"
+        }
+        PasteOutcome::ClipboardChanged => "Not typed: another app changed the clipboard. The text is in History",
+        PasteOutcome::KeysHeld => "Not typed: Shift, Alt or Windows was still held. The text is in History",
+        PasteOutcome::Blocked => "Not typed: Windows blocked the paste keys. The text is in History",
         PasteOutcome::Cancelled => "Cancelled: nothing typed. The text is in History",
     }
 }
@@ -113,12 +125,17 @@ enum Armed {
     Ready(Target),
     /// The user cancelled before the write.
     Cancelled,
+    /// A clipboard insertion is under way and its keys are not out yet;
+    /// `cancel` records a cancel that came meanwhile.
+    Writing { cancel: bool },
 }
 
 /// The insertion slot of one session: armed at the start, taken right
-/// before the single write, so a write happens at most once and a cancel
-/// either comes first (nothing written) or after the take (written, and
-/// reported so).
+/// before the write, so a write happens at most once and a cancel either
+/// comes first (nothing written) or after the take (written, and reported
+/// so). A clipboard insertion takes it in two steps: taken before the
+/// clipboard is touched, committed right before the paste keys; a cancel in
+/// between stops the keys.
 pub struct Slot(Mutex<Armed>);
 
 impl Slot {
@@ -140,15 +157,31 @@ impl Slot {
         *self.state() = Armed::Empty;
     }
 
+    /// Takes the UI Automation element of `now` for the armed target when
+    /// the window, its process and the focused control are the same and
+    /// only the element differs. Whether it did.
+    fn settle_element(&self, now: Target) -> bool {
+        let mut state = self.state();
+        match *state {
+            Armed::Ready(t) if t.window == now.window && t.pid == now.pid && t.control == now.control => {
+                let changed = t.element != now.element;
+                *state = Armed::Ready(Target { element: now.element, ..t });
+                changed
+            }
+            _ => false,
+        }
+    }
+
     /// A cancel while the text is on its way: a target not written yet is
-    /// cancelled. Whether it was (false: nothing armed, or already taken).
+    /// cancelled. Whether it was (false: nothing armed, or already written).
     pub fn cancel(&self) -> bool {
         let mut state = self.state();
-        let ready = matches!(*state, Armed::Ready(_));
-        if ready {
-            *state = Armed::Cancelled;
+        match *state {
+            Armed::Ready(_) => *state = Armed::Cancelled,
+            Armed::Writing { .. } => *state = Armed::Writing { cancel: true },
+            Armed::Empty | Armed::Cancelled => return false,
         }
-        ready
+        true
     }
 
     fn peek(&self) -> Armed {
@@ -160,12 +193,12 @@ impl Slot {
     /// after this finds nothing armed. The slot is empty afterwards.
     fn settle(&self, refused: PasteOutcome) -> PasteOutcome {
         let mut state = self.state();
-        let outcome = if *state == Armed::Cancelled { PasteOutcome::Cancelled } else { refused };
+        let cancelled = matches!(*state, Armed::Cancelled | Armed::Writing { cancel: true });
         *state = Armed::Empty;
-        outcome
+        if cancelled { PasteOutcome::Cancelled } else { refused }
     }
 
-    /// Takes `target` for the write if it is still armed.
+    /// Takes `target` for a single message write if it is still armed.
     fn take(&self, target: Target) -> Result<(), PasteOutcome> {
         let mut state = self.state();
         let taken = match *state {
@@ -175,6 +208,48 @@ impl Slot {
         };
         *state = Armed::Empty;
         taken
+    }
+
+    /// Takes `target` for a clipboard insertion: the slot stays open to a
+    /// cancel until [`Slot::commit`].
+    pub(crate) fn take_for_clipboard(&self, target: Target) -> Result<(), PasteOutcome> {
+        let mut state = self.state();
+        match *state {
+            Armed::Ready(t) if t == target => {
+                *state = Armed::Writing { cancel: false };
+                Ok(())
+            }
+            Armed::Cancelled => {
+                *state = Armed::Empty;
+                Err(PasteOutcome::Cancelled)
+            }
+            _ => {
+                *state = Armed::Empty;
+                Err(PasteOutcome::NoTarget)
+            }
+        }
+    }
+
+    /// Whether a cancel came while the clipboard insertion runs.
+    pub(crate) fn cancel_requested(&self) -> bool {
+        matches!(*self.state(), Armed::Writing { cancel: true })
+    }
+
+    /// The paste keys are about to go out: from now on a cancel is too late.
+    pub(crate) fn commit(&self) -> Result<(), PasteOutcome> {
+        let mut state = self.state();
+        let committed = match *state {
+            Armed::Writing { cancel: false } => Ok(()),
+            _ => Err(PasteOutcome::Cancelled),
+        };
+        *state = Armed::Empty;
+        committed
+    }
+
+    /// A clipboard insertion stops before its keys with `refused` (a cancel
+    /// that came first wins, as in [`Slot::settle`]).
+    pub(crate) fn abandon(&self, refused: PasteOutcome) -> PasteOutcome {
+        self.settle(refused)
     }
 }
 
@@ -187,9 +262,30 @@ impl Default for Slot {
 /// The slot of the app's sessions.
 static ARMED: Slot = Slot::new();
 
-/// Remembers where the session that starts now should insert.
+/// Whether fields without a bound write get the clipboard insertion
+/// (Settings, on by default).
+static CLIPBOARD_ALLOWED: AtomicBool = AtomicBool::new(true);
+
+/// How long after arming the focused element is read once more.
+const SETTLE: Duration = Duration::from_millis(300);
+
+/// Remembers where the session that starts now should insert. Chromium
+/// builds its accessibility tree only once a UI Automation client asks, so
+/// the element read at the start can be a placeholder that changes moments
+/// later in the same field (seen in Edge); the element is read again after
+/// [`SETTLE`] and taken over when nothing else about the target changed.
 pub fn arm(target: Option<Target>) {
     ARMED.arm(target);
+    if target.is_some_and(|t| !t.pinned) {
+        let _ = std::thread::Builder::new().name("gemvoice-arm-settle".into()).spawn(|| {
+            std::thread::sleep(SETTLE);
+            if let Some(now) = focus::capture()
+                && ARMED.settle_element(now)
+            {
+                debug_log::event("paste.arm_settled", json!({}));
+            }
+        });
+    }
 }
 
 /// Forgets the target: a cancelled or failed session inserts nothing.
@@ -202,155 +298,22 @@ pub fn cancel() -> bool {
     ARMED.cancel()
 }
 
-/// Why a Copy failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CopyError {
-    /// The text could not be prepared (no memory).
-    Alloc,
-    /// Another app kept the clipboard open.
-    Busy,
-    /// The clipboard refused the text.
-    Write,
-}
-
-/// The clipboard steps a Copy takes, so tests can stand in for Windows.
-pub trait Clipboard {
-    /// Prepares `units` (NUL-terminated UTF-16) as a block the clipboard can take.
-    fn prepare(&mut self, units: &[u16]) -> bool;
-    /// Opens the clipboard for this app's owner window.
-    fn open(&mut self) -> bool;
-    /// Empties it (this app becomes the owner).
-    fn empty(&mut self) -> bool;
-    /// Hands the prepared block over as `CF_UNICODETEXT`.
-    fn set(&mut self) -> bool;
-    /// Closes the clipboard.
-    fn close(&mut self);
-}
-
-/// The Copy sequence: the text is prepared before the clipboard is
-/// touched, so a failed allocation never empties it; every step is checked.
-pub fn copy_with(clipboard: &mut impl Clipboard, text: &str) -> Result<(), CopyError> {
-    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    if !clipboard.prepare(&units) {
-        return Err(CopyError::Alloc);
-    }
-    let opened = (0..10).any(|attempt| {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        clipboard.open()
-    });
-    if !opened {
-        return Err(CopyError::Busy);
-    }
-    let result = if clipboard.empty() && clipboard.set() { Ok(()) } else { Err(CopyError::Write) };
-    clipboard.close();
-    result
-}
-
-/// The real clipboard, owned by a message-only window of GemVoice's (a
-/// clipboard opened without an owner window cannot take data after it was
-/// emptied).
-struct SystemClipboard {
-    owner: windows_sys::Win32::Foundation::HWND,
-    block: HANDLE,
-}
-
-impl SystemClipboard {
-    fn new() -> SystemClipboard {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE};
-        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-        // SAFETY: a message-only STATIC window, destroyed in Drop.
-        let owner = unsafe {
-            CreateWindowExW(
-                0,
-                class.as_ptr(),
-                std::ptr::null(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        SystemClipboard { owner, block: std::ptr::null_mut() }
-    }
-}
-
-impl Clipboard for SystemClipboard {
-    fn prepare(&mut self, units: &[u16]) -> bool {
-        // SAFETY: a fresh movable block of the right size, filled while locked.
-        unsafe {
-            let block = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(units));
-            if block.is_null() {
-                return false;
-            }
-            let target = GlobalLock(block).cast::<u16>();
-            if target.is_null() {
-                GlobalFree(block);
-                return false;
-            }
-            std::ptr::copy_nonoverlapping(units.as_ptr(), target, units.len());
-            GlobalUnlock(block);
-            self.block = block;
-        }
-        true
-    }
-
-    fn open(&mut self) -> bool {
-        // SAFETY: the owner is this app's window (null only if it could not be made).
-        !self.owner.is_null() && unsafe { OpenClipboard(self.owner) } != 0
-    }
-
-    fn empty(&mut self) -> bool {
-        // SAFETY: the clipboard is open for `owner`.
-        unsafe { EmptyClipboard() != 0 }
-    }
-
-    fn set(&mut self) -> bool {
-        // SAFETY: on success the system owns the block; it is not freed then.
-        let ok = unsafe { !SetClipboardData(u32::from(CF_UNICODETEXT), self.block).is_null() };
-        if ok {
-            self.block = std::ptr::null_mut();
-        }
-        ok
-    }
-
-    fn close(&mut self) {
-        // SAFETY: the clipboard was opened by this thread.
-        unsafe { CloseClipboard() };
-    }
-}
-
-impl Drop for SystemClipboard {
-    fn drop(&mut self) {
-        // SAFETY: a block the clipboard did not take is still ours; the window is ours.
-        unsafe {
-            if !self.block.is_null() {
-                GlobalFree(self.block);
-            }
-            if !self.owner.is_null() {
-                windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.owner);
-            }
-        }
-    }
+/// Turns the clipboard insertion for fields without a bound write on or off.
+pub fn allow_clipboard(allowed: bool) {
+    CLIPBOARD_ALLOWED.store(allowed, Ordering::Relaxed);
 }
 
 /// Puts `text` on the clipboard as Unicode text. Called only for a Copy
 /// button the user pressed; whether it worked.
 pub fn copy(text: &str) -> bool {
-    let result = copy_with(&mut SystemClipboard::new(), text);
+    let result = super::clipboard::copy(text);
     debug_log::event(
         "clipboard.copy",
         json!({ "ok": result.is_ok(), "error": result.err(), "chars": text.chars().count() }),
     );
     result.is_ok()
 }
+
 fn replace_selection(control: isize, text: &str) -> bool {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let mut result = 0usize;
@@ -371,9 +334,9 @@ fn replace_selection(control: isize, text: &str) -> bool {
 }
 
 /// What the decision means for the text, before writing.
-fn outcome_of(decision: Decision) -> Result<Target, PasteOutcome> {
+fn outcome_of(decision: Decision) -> Result<(Target, Method), PasteOutcome> {
     match decision {
-        Decision::Insert(t) => Ok(t),
+        Decision::Insert(t, method) => Ok((t, method)),
         Decision::NoTarget => Err(PasteOutcome::NoTarget),
         Decision::TargetChanged => Err(PasteOutcome::TargetChanged),
         Decision::TargetGone => Err(PasteOutcome::TargetGone),
@@ -389,122 +352,212 @@ fn outcome_of(decision: Decision) -> Result<Target, PasteOutcome> {
 struct Delivery {
     outcome: PasteOutcome,
     pinned: Option<bool>,
+    method: Option<Method>,
 }
 
-/// The delivery steps with Windows passed in, so tests can order a cancel
-/// or a focus move against the write. `look` reads the focused target now,
-/// `probe` what Windows says about the armed one, `write` sends the text
-/// to the armed control (at most once).
+/// The two ways of writing, with Windows passed in so tests can order a
+/// cancel or a focus move against the write.
+trait Write {
+    /// One `EM_REPLACESEL` to the armed control.
+    fn replace(&mut self, target: &Target, text: &str) -> bool;
+    /// The clipboard insertion; the slot is taken for it.
+    fn clipboard(&mut self, slot: &Slot, target: &Target, text: &str) -> PasteOutcome;
+}
+
+/// The delivery steps. `look` reads the focused target now, `probe` what
+/// Windows says about the armed one; the text is written at most once.
 fn deliver_with(
     slot: &Slot,
     text: &str,
     paste: bool,
+    clipboard: bool,
     look: impl FnOnce() -> Option<Target>,
     probe: impl Fn(&Target) -> Probe,
-    write: impl FnOnce(&Target, &str) -> bool,
+    write: &mut impl Write,
 ) -> Delivery {
     if !paste {
         // History only: a cancel that came first is what the user did
         // last, as on the refusal path; one after this finds nothing armed.
-        return Delivery { outcome: slot.settle(PasteOutcome::Kept), pinned: None };
+        return Delivery { outcome: slot.settle(PasteOutcome::Kept), pinned: None, method: None };
     }
     let armed = match slot.peek() {
-        Armed::Empty => None,
+        Armed::Empty | Armed::Writing { .. } => None,
         Armed::Ready(target) => Some(target),
-        Armed::Cancelled => return Delivery { outcome: slot.settle(PasteOutcome::Cancelled), pinned: None },
+        Armed::Cancelled => {
+            return Delivery { outcome: slot.settle(PasteOutcome::Cancelled), pinned: None, method: None };
+        }
     };
     let pinned = armed.map(|t| t.pinned);
-    let outcome = match outcome_of(focus::decide(armed, look(), probe)) {
-        Ok(target) => match slot.take(target) {
-            Ok(()) if write(&target, text) => PasteOutcome::Pasted,
-            Ok(()) => PasteOutcome::Failed,
-            Err(outcome) => outcome,
+    let (outcome, method) = match outcome_of(focus::decide(armed, look(), probe, clipboard)) {
+        Ok((target, Method::Replace)) => match slot.take(target) {
+            Ok(()) if write.replace(&target, text) => (PasteOutcome::Pasted, Some(Method::Replace)),
+            Ok(()) => (PasteOutcome::Failed, Some(Method::Replace)),
+            Err(outcome) => (outcome, None),
+        },
+        Ok((target, Method::Clipboard)) => match slot.take_for_clipboard(target) {
+            Ok(()) => (write.clipboard(slot, &target, text), Some(Method::Clipboard)),
+            Err(outcome) => (outcome, None),
         },
         // A cancel that came while the checks ran is what the user did last.
-        Err(refused) => slot.settle(refused),
+        Err(refused) => (slot.settle(refused), None),
     };
-    Delivery { outcome, pinned }
+    Delivery { outcome, pinned, method }
+}
+
+/// Windows' side of the two writes; the clipboard restore that follows a
+/// paste is kept for after the outcome is reported.
+#[derive(Default)]
+struct SystemWrite {
+    desk: SystemDesk,
+    pending: Option<paste_clipboard::Pending>,
+    trace: Option<paste_clipboard::Trace>,
+}
+
+impl Write for SystemWrite {
+    fn replace(&mut self, target: &Target, text: &str) -> bool {
+        replace_selection(target.control, text)
+    }
+
+    fn clipboard(&mut self, slot: &Slot, target: &Target, text: &str) -> PasteOutcome {
+        let shape = focus::shape(target);
+        let (outcome, pending, trace) = paste_clipboard::insert(&mut self.desk, slot, *target, shape, text);
+        self.pending = pending;
+        self.trace = Some(trace);
+        outcome
+    }
 }
 
 /// Inserts `text` into the armed target, at most once per arming. `paste`
-/// false ("History only") inserts nothing and is not an error; the clipboard
-/// is never touched, so `restore_clipboard` has nothing to do.
+/// false ("History only") inserts nothing and is not an error. `done` gets
+/// the outcome as soon as it is known; a clipboard insertion then waits and
+/// puts the user's clipboard back (`restore_clipboard` is the macOS switch
+/// and has no say here: the clipboard is always restored when it may be).
 pub fn deliver(text: &str, paste: bool, restore_clipboard: bool, done: impl FnOnce(PasteOutcome)) {
-    let Delivery { outcome, pinned } =
-        deliver_with(&ARMED, text, paste, focus::capture, focus::probe, |target, text| {
-            replace_selection(target.control, text)
-        });
+    let clipboard = CLIPBOARD_ALLOWED.load(Ordering::Relaxed);
+    let mut write = SystemWrite::default();
+    let Delivery { outcome, pinned, method } =
+        deliver_with(&ARMED, text, paste, clipboard, focus::capture, focus::probe, &mut write);
     debug_log::event(
         "paste.deliver",
         json!({
             "outcome": outcome,
             "paste_wanted": paste,
             "restore_clipboard": restore_clipboard,
-            "clipboard_touched": false,
+            "clipboard_allowed": clipboard,
+            "method": method,
+            "clipboard": write.trace,
+            "saved_formats": write.desk.saved.map(|s| s.0),
+            "saved_bytes": write.desk.saved.map(|s| s.1),
+            "unrendered_formats": write.desk.saved.map(|s| s.2),
+            "carried_over": write.desk.saved.map(|s| s.3),
             "pinned": pinned,
             "chars": text.chars().count(),
         }),
     );
     done(outcome);
+    if let Some(pending) = write.pending {
+        let restored = paste_clipboard::restore(&mut write.desk, pending);
+        debug_log::event("paste.restore", json!({ "result": restored, "after_ms": pending.after.as_millis() }));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use std::cell::RefCell;
 
     fn field(element: u64) -> Target {
-        Target { window: 1, control: 2, element: Some(element), pinned: false }
+        Target { window: 1, pid: 4, control: 2, element: Some(element), pinned: false }
     }
 
     const EDIT: Probe = Probe { alive: true, bound: true, read_only: false, elevated: false };
+    const WEB: Probe = Probe { bound: false, ..EDIT };
 
-    /// Runs one delivery on its own slot; returns the outcome and what was written.
-    fn run(
+    /// Records writes; `during` runs inside the write (after the take).
+    struct Recorder<'a> {
+        slot: &'a Slot,
+        written: Vec<(Method, String)>,
+        during: Box<dyn FnMut(&Slot) + 'a>,
+    }
+
+    impl<'a> Recorder<'a> {
+        fn new(slot: &'a Slot, during: impl FnMut(&Slot) + 'a) -> Recorder<'a> {
+            Recorder { slot, written: Vec::new(), during: Box::new(during) }
+        }
+    }
+
+    impl Write for Recorder<'_> {
+        fn replace(&mut self, _: &Target, text: &str) -> bool {
+            (self.during)(self.slot);
+            self.written.push((Method::Replace, text.to_owned()));
+            true
+        }
+        fn clipboard(&mut self, slot: &Slot, _: &Target, text: &str) -> PasteOutcome {
+            (self.during)(slot);
+            match slot.commit() {
+                Ok(()) => {
+                    self.written.push((Method::Clipboard, text.to_owned()));
+                    PasteOutcome::Pasted
+                }
+                Err(outcome) => outcome,
+            }
+        }
+    }
+
+    /// Runs one delivery on `slot`; returns the outcome and what was written.
+    fn run_with(
         slot: &Slot,
         paste: bool,
+        clipboard: bool,
         now: Option<Target>,
         probe: Probe,
-        during_write: impl FnOnce(&Slot),
-    ) -> (PasteOutcome, Vec<String>) {
-        let written = RefCell::new(Vec::new());
-        let delivery = deliver_with(
-            slot,
-            "Đà Nẵng 😀",
-            paste,
-            || now,
-            |_| probe,
-            |_, text| {
-                during_write(slot);
-                written.borrow_mut().push(text.to_owned());
-                true
-            },
-        );
-        (delivery.outcome, written.into_inner())
+        during: impl FnMut(&Slot),
+    ) -> (PasteOutcome, Vec<(Method, String)>) {
+        let mut recorder = Recorder::new(slot, during);
+        let delivery = deliver_with(slot, "Đà Nẵng 😀", paste, clipboard, || now, |_| probe, &mut recorder);
+        (delivery.outcome, recorder.written)
+    }
+
+    fn run(slot: &Slot, paste: bool, now: Option<Target>, probe: Probe) -> (PasteOutcome, usize) {
+        let (outcome, written) = run_with(slot, paste, false, now, probe, |_| {});
+        (outcome, written.len())
     }
 
     #[test]
     fn the_armed_classic_field_gets_the_text_once() {
         let slot = Slot::new();
         slot.arm(Some(field(7)));
-        let (outcome, written) = run(&slot, true, Some(field(7)), EDIT, |_| {});
+        let (outcome, written) = run_with(&slot, true, true, Some(field(7)), EDIT, |_| {});
         assert_eq!(outcome, PasteOutcome::Pasted);
-        assert_eq!(written, ["Đà Nẵng 😀"]);
-        let (again, written) = run(&slot, true, Some(field(7)), EDIT, |_| {});
-        assert_eq!((again, written.len()), (PasteOutcome::NoTarget, 0), "a slot is written at most once");
+        assert_eq!(written, [(Method::Replace, "Đà Nẵng 😀".to_owned())], "classic fields never use the clipboard");
+        assert_eq!(run(&slot, true, Some(field(7)), EDIT), (PasteOutcome::NoTarget, 0), "at most once");
     }
 
     #[test]
-    fn fields_without_a_bound_write_are_refused_whatever_their_state() {
+    fn other_fields_take_the_clipboard_once_when_allowed_and_nothing_otherwise() {
+        let slot = Slot::new();
+        slot.arm(Some(field(7)));
+        let (outcome, written) = run_with(&slot, true, true, Some(field(7)), WEB, |_| {});
+        assert_eq!((outcome, written.len()), (PasteOutcome::Pasted, 1));
+        assert_eq!(written[0].0, Method::Clipboard);
+        let (again, written) = run_with(&slot, true, true, Some(field(7)), WEB, |_| {});
+        assert_eq!((again, written.len()), (PasteOutcome::NoTarget, 0), "at most once");
         for now in [Some(field(7)), Some(field(8)), None] {
-            let slot = Slot::new();
             slot.arm(Some(field(7)));
-            let web = Probe { bound: false, ..EDIT };
-            let (outcome, written) = run(&slot, true, now, web, |_| {});
-            assert_eq!(outcome, PasteOutcome::Unsupported, "{now:?}");
-            assert!(written.is_empty());
+            assert_eq!(run(&slot, true, now, WEB), (PasteOutcome::Unsupported, 0), "{now:?}");
         }
+    }
+
+    #[test]
+    fn a_cancel_during_a_clipboard_insertion_stops_it_until_the_keys_commit() {
+        let slot = Slot::new();
+        slot.arm(Some(field(7)));
+        let (outcome, written) = run_with(&slot, true, true, Some(field(7)), WEB, |slot| {
+            assert!(slot.cancel(), "before the keys: accepted");
+        });
+        assert_eq!((outcome, written.len()), (PasteOutcome::Cancelled, 0));
+        assert!(!slot.cancel(), "nothing left armed");
+        assert_eq!(slot.abandon(PasteOutcome::TargetChanged), PasteOutcome::TargetChanged);
     }
 
     #[test]
@@ -515,11 +568,12 @@ mod tests {
             (Some(field(7)), Probe { alive: false, ..EDIT }, PasteOutcome::TargetGone),
             (Some(field(7)), Probe { read_only: true, ..EDIT }, PasteOutcome::ReadOnly),
             (Some(field(7)), Probe { elevated: true, ..EDIT }, PasteOutcome::Elevated),
+            (Some(field(7)), Probe { elevated: true, ..WEB }, PasteOutcome::Elevated),
         ];
         for (now, probe, expected) in cases {
             let slot = Slot::new();
             slot.arm(Some(field(7)));
-            let (outcome, written) = run(&slot, true, now, probe, |_| {});
+            let (outcome, written) = run_with(&slot, true, true, now, probe, |_| {});
             assert_eq!(outcome, expected);
             assert!(written.is_empty(), "{expected:?}");
             assert!(outcome.refused() && message(outcome).starts_with("Not typed"));
@@ -527,81 +581,81 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_element_replaces_only_the_element_of_the_same_control() {
+        let slot = Slot::new();
+        slot.arm(Some(field(7)));
+        assert!(slot.settle_element(field(8)), "Chromium's real element after its placeholder");
+        assert_eq!(slot.peek(), Armed::Ready(field(8)));
+        assert!(!slot.settle_element(field(8)), "unchanged");
+        for other in
+            [Target { window: 9, ..field(8) }, Target { pid: 9, ..field(8) }, Target { control: 9, ..field(8) }]
+        {
+            assert!(!slot.settle_element(other));
+            assert_eq!(slot.peek(), Armed::Ready(field(8)), "another window, process or control is not taken");
+        }
+        assert!(slot.cancel());
+        assert!(!slot.settle_element(field(9)), "a cancelled session stays cancelled");
+        assert_eq!(slot.peek(), Armed::Cancelled);
+    }
+
+    #[test]
     fn a_cancel_before_the_write_writes_nothing() {
         let slot = Slot::new();
         slot.arm(Some(field(7)));
         assert!(slot.cancel());
-        let (outcome, written) = run(&slot, true, Some(field(7)), EDIT, |_| {});
-        assert_eq!((outcome, written.len()), (PasteOutcome::Cancelled, 0));
-        assert!(!outcome.refused(), "a cancel is no failure notice");
+        assert_eq!(run(&slot, true, Some(field(7)), EDIT), (PasteOutcome::Cancelled, 0));
+        assert!(!PasteOutcome::Cancelled.refused(), "a cancel is no failure notice");
     }
 
     #[test]
     fn a_cancel_during_the_checks_is_reported_over_the_refusal() {
         let slot = Slot::new();
         slot.arm(Some(field(7)));
-        let written = RefCell::new(0);
-        let outcome = deliver_with(
-            &slot,
-            "x",
-            true,
-            || {
-                assert!(slot.cancel());
-                Some(field(8))
-            },
-            |_| EDIT,
-            |_, _| {
-                *written.borrow_mut() += 1;
-                true
-            },
-        )
-        .outcome;
-        assert_eq!((outcome, *written.borrow()), (PasteOutcome::Cancelled, 0));
+        let mut recorder = Recorder::new(&slot, |_| {});
+        let look = || {
+            assert!(slot.cancel());
+            Some(field(8))
+        };
+        let outcome = deliver_with(&slot, "x", true, true, look, |_| EDIT, &mut recorder).outcome;
+        assert_eq!((outcome, recorder.written.len()), (PasteOutcome::Cancelled, 0));
         assert!(!slot.cancel(), "nothing left armed");
     }
 
     #[test]
     fn a_refusal_and_a_cancel_agree_on_either_side_of_the_settle() {
-        // Cancel first: the cancel stops the session and the delivery says so.
         let slot = Slot::new();
         slot.arm(Some(field(7)));
         assert!(slot.cancel());
         assert_eq!(slot.settle(PasteOutcome::TargetChanged), PasteOutcome::Cancelled);
         assert!(!slot.cancel(), "settled: nothing left armed");
-        // Settle first: the refusal stands and the cancel reports it came too late.
         slot.arm(Some(field(7)));
         assert_eq!(slot.settle(PasteOutcome::TargetChanged), PasteOutcome::TargetChanged);
         assert!(!slot.cancel(), "a cancel after the refusal stops nothing");
         assert_eq!(slot.peek(), Armed::Empty);
-        // Either way the next session is armed as usual.
         slot.arm(Some(field(9)));
-        let (outcome, written) = run(&slot, true, Some(field(9)), EDIT, |_| {});
-        assert_eq!((outcome, written.len()), (PasteOutcome::Pasted, 1));
+        assert_eq!(run(&slot, true, Some(field(9)), EDIT), (PasteOutcome::Pasted, 1));
     }
 
     #[test]
     fn a_cancel_after_the_take_reports_the_write_it_could_not_stop() {
         let slot = Slot::new();
         slot.arm(Some(field(7)));
-        let (outcome, written) = run(&slot, true, Some(field(7)), EDIT, |slot| {
+        let (outcome, written) = run_with(&slot, true, false, Some(field(7)), EDIT, |_| {
             assert!(!slot.cancel(), "already taken: nothing left to cancel");
         });
-        assert_eq!(outcome, PasteOutcome::Pasted);
-        assert_eq!(written.len(), 1, "written once, not undone, not retried");
+        assert_eq!((outcome, written.len()), (PasteOutcome::Pasted, 1), "written once, not undone, not retried");
     }
 
     #[test]
     fn a_late_cancel_does_not_reach_the_next_session() {
         let slot = Slot::new();
         slot.arm(Some(field(7)));
-        assert_eq!(run(&slot, true, Some(field(7)), EDIT, |_| {}).0, PasteOutcome::Pasted);
+        assert_eq!(run(&slot, true, Some(field(7)), EDIT).0, PasteOutcome::Pasted);
         assert!(!slot.cancel(), "the session is over");
         slot.arm(Some(field(9)));
-        let (outcome, written) = run(&slot, true, Some(field(9)), EDIT, |_| {});
-        assert_eq!((outcome, written.len()), (PasteOutcome::Pasted, 1));
-        // A cancel of a refused session leaves nothing behind either.
+        assert_eq!(run(&slot, true, Some(field(9)), EDIT), (PasteOutcome::Pasted, 1));
         slot.arm(Some(field(9)));
-        assert_eq!(run(&slot, true, Some(field(3)), EDIT, |_| {}).0, PasteOutcome::TargetChanged);
+        assert_eq!(run(&slot, true, Some(field(3)), EDIT).0, PasteOutcome::TargetChanged);
         assert!(!slot.cancel());
     }
 
@@ -609,48 +663,48 @@ mod tests {
     fn history_only_and_no_target_insert_nothing_and_say_why() {
         let slot = Slot::new();
         slot.arm(Some(field(7)));
-        let (outcome, written) = run(&slot, false, Some(field(7)), EDIT, |_| {});
-        assert_eq!((outcome, written.len()), (PasteOutcome::Kept, 0));
+        assert_eq!(run(&slot, false, Some(field(7)), EDIT), (PasteOutcome::Kept, 0));
         assert!(!slot.cancel(), "History only disarms");
-        assert_eq!(run(&Slot::new(), true, Some(field(7)), EDIT, |_| {}).0, PasteOutcome::NoTarget);
+        assert_eq!(run(&Slot::new(), true, Some(field(7)), EDIT).0, PasteOutcome::NoTarget);
         assert_eq!(message(PasteOutcome::Kept), "Saved to History", "History only is no error");
     }
 
     #[test]
     fn history_only_and_a_cancel_agree_on_either_side_of_the_settle() {
         let history_only = |slot: &Slot| {
-            deliver_with(slot, "x", false, || unreachable!("not read"), |_| EDIT, |_, _| unreachable!("not written"))
+            let mut recorder = Recorder::new(slot, |_| unreachable!("not written"));
+            deliver_with(slot, "x", false, true, || unreachable!("not read"), |_| EDIT, &mut recorder)
         };
-        // Cancel first: the cancel was accepted before the write, so the
-        // delivery reports it, not "Saved to History".
+        let none = |outcome| Delivery { outcome, pinned: None, method: None };
         let slot = Slot::new();
         slot.arm(Some(field(7)));
         assert!(slot.cancel());
-        assert_eq!(history_only(&slot), Delivery { outcome: PasteOutcome::Cancelled, pinned: None });
+        assert_eq!(history_only(&slot), none(PasteOutcome::Cancelled));
         assert!(!slot.cancel(), "settled: nothing left armed");
-        // Settle first: History only stands and the cancel says it came too late.
         slot.arm(Some(field(7)));
-        assert_eq!(history_only(&slot), Delivery { outcome: PasteOutcome::Kept, pinned: None });
+        assert_eq!(history_only(&slot), none(PasteOutcome::Kept));
         assert!(!slot.cancel(), "a cancel after History only stops nothing");
         assert_eq!(slot.peek(), Armed::Empty);
-        // The next session is armed as usual.
         slot.arm(Some(field(9)));
-        assert_eq!(run(&slot, true, Some(field(9)), EDIT, |_| {}).0, PasteOutcome::Pasted);
+        assert_eq!(run(&slot, true, Some(field(9)), EDIT).0, PasteOutcome::Pasted);
     }
 
     #[test]
     fn the_logged_pin_is_the_one_the_delivery_decided_on() {
         let slot = Slot::new();
         let pinned = Target { pinned: true, ..field(7) };
+        let deliver = |now: Target| {
+            let mut recorder = Recorder::new(&slot, |_| {});
+            deliver_with(&slot, "x", true, false, || Some(now), |_| EDIT, &mut recorder)
+        };
         slot.arm(Some(pinned));
-        let delivery = deliver_with(&slot, "x", true, || Some(pinned), |_| EDIT, |_, _| true);
-        assert_eq!(delivery, Delivery { outcome: PasteOutcome::Pasted, pinned: Some(true) });
-        let delivery = deliver_with(&slot, "x", true, || Some(pinned), |_| EDIT, |_, _| true);
-        assert_eq!(delivery, Delivery { outcome: PasteOutcome::NoTarget, pinned: None }, "nothing armed");
+        let pasted = Delivery { outcome: PasteOutcome::Pasted, pinned: Some(true), method: Some(Method::Replace) };
+        assert_eq!(deliver(pinned), pasted);
+        let none = Delivery { outcome: PasteOutcome::NoTarget, pinned: None, method: None };
+        assert_eq!(deliver(pinned), none, "nothing armed");
         slot.arm(Some(field(7)));
         assert!(slot.cancel());
-        let delivery = deliver_with(&slot, "x", true, || Some(field(7)), |_| EDIT, |_, _| true);
-        assert_eq!(delivery, Delivery { outcome: PasteOutcome::Cancelled, pinned: None });
+        assert_eq!(deliver(field(7)), Delivery { outcome: PasteOutcome::Cancelled, pinned: None, method: None });
     }
 
     #[test]
@@ -663,87 +717,25 @@ mod tests {
             PasteOutcome::ReadOnly,
             PasteOutcome::Elevated,
             PasteOutcome::Unsupported,
+            PasteOutcome::ClipboardKept,
+            PasteOutcome::ClipboardChanged,
+            PasteOutcome::KeysHeld,
+            PasteOutcome::Blocked,
             PasteOutcome::Cancelled,
         ] {
             assert!(message(outcome).ends_with("The text is in History"), "{outcome:?}");
-            assert!(!message(outcome).contains("clipboard"), "{outcome:?}");
+            assert_eq!(outcome.refused(), outcome != PasteOutcome::Cancelled, "{outcome:?}");
         }
         assert!(!PasteOutcome::Pasted.refused() && !PasteOutcome::Kept.refused());
     }
 
-    /// A clipboard in memory that fails at a chosen step.
-    #[derive(Default)]
-    struct FakeClipboard {
-        fail: Option<&'static str>,
-        steps: Vec<&'static str>,
-        held: Option<Vec<u16>>,
-        prepared: Option<Vec<u16>>,
-        busy_for: u32,
-    }
-
-    impl Clipboard for FakeClipboard {
-        fn prepare(&mut self, units: &[u16]) -> bool {
-            self.steps.push("prepare");
-            self.prepared = Some(units.to_vec());
-            self.fail != Some("prepare")
-        }
-        fn open(&mut self) -> bool {
-            self.steps.push("open");
-            if self.busy_for > 0 {
-                self.busy_for -= 1;
-                return false;
-            }
-            self.fail != Some("open")
-        }
-        fn empty(&mut self) -> bool {
-            self.steps.push("empty");
-            self.held = None;
-            self.fail != Some("empty")
-        }
-        fn set(&mut self) -> bool {
-            self.steps.push("set");
-            if self.fail == Some("set") {
-                return false;
-            }
-            self.held = self.prepared.take();
-            true
-        }
-        fn close(&mut self) {
-            self.steps.push("close");
-        }
-    }
-
-    #[test]
-    fn copy_prepares_first_then_writes_unicode_and_closes() {
-        let mut clip = FakeClipboard::default();
-        assert_eq!(copy_with(&mut clip, "Đà Nẵng 😀"), Ok(()));
-        assert_eq!(clip.steps, ["prepare", "open", "empty", "set", "close"]);
-        let held = clip.held.unwrap();
-        assert_eq!(String::from_utf16(&held[..held.len() - 1]).unwrap(), "Đà Nẵng 😀");
-        assert_eq!(held.last(), Some(&0));
-    }
-
-    #[test]
-    fn copy_failures_are_reported_and_never_empty_before_the_data_is_ready() {
-        let mut clip = FakeClipboard { fail: Some("prepare"), ..FakeClipboard::default() };
-        assert_eq!(copy_with(&mut clip, "x"), Err(CopyError::Alloc));
-        assert_eq!(clip.steps, ["prepare"], "the clipboard is not touched");
-        let mut clip = FakeClipboard { fail: Some("open"), ..FakeClipboard::default() };
-        assert_eq!(copy_with(&mut clip, "x"), Err(CopyError::Busy));
-        assert!(!clip.steps.contains(&"empty"));
-        let mut clip = FakeClipboard { fail: Some("set"), ..FakeClipboard::default() };
-        assert_eq!(copy_with(&mut clip, "x"), Err(CopyError::Write));
-        assert_eq!(clip.steps.last(), Some(&"close"), "a failed write still closes");
-        let mut clip = FakeClipboard { busy_for: 3, ..FakeClipboard::default() };
-        assert_eq!(copy_with(&mut clip, "x"), Ok(()), "a briefly busy clipboard is retried");
-    }
-
     proptest! {
         /// Whatever the state and the order of a cancel, the text is written
-        /// at most once, only into the armed bound field that still has the
-        /// focus, and only when no cancel came first.
+        /// at most once, only into the armed field that still has the focus,
+        /// by the clipboard only for a field without a bound write and only
+        /// when allowed, and only when no cancel came first.
         #[test]
-        fn the_write_goes_only_to_the_armed_bound_field(
+        fn the_write_goes_only_to_the_armed_field(
             armed in proptest::option::of(0u64..3),
             now in proptest::option::of(0u64..3),
             alive in any::<bool>(),
@@ -751,7 +743,9 @@ mod tests {
             read_only in any::<bool>(),
             elevated in any::<bool>(),
             cancel_first in any::<bool>(),
+            cancel_inside in any::<bool>(),
             paste in any::<bool>(),
+            clipboard in any::<bool>(),
         ) {
             let slot = Slot::new();
             slot.arm(armed.map(field));
@@ -759,12 +753,20 @@ mod tests {
                 slot.cancel();
             }
             let probe = Probe { alive, bound, read_only, elevated };
-            let (outcome, written) = run(&slot, paste, now.map(field), probe, |_| {});
-            let allowed = paste && !cancel_first && armed.is_some() && armed == now
-                && alive && bound && !read_only && !elevated;
+            let (outcome, written) = run_with(&slot, paste, clipboard, now.map(field), probe, |slot| {
+                if cancel_inside {
+                    slot.cancel();
+                }
+            });
+            let reaches = paste && !cancel_first && armed.is_some() && armed == now
+                && alive && (bound || clipboard) && !read_only && !elevated;
+            let allowed = reaches && (bound || !cancel_inside);
             prop_assert_eq!(written.len(), usize::from(allowed));
             prop_assert_eq!(outcome == PasteOutcome::Pasted, allowed);
-            prop_assert_eq!(run(&slot, true, now.map(field), probe, |_| {}).1.len(), 0, "never twice");
+            if let Some((method, _)) = written.first() {
+                prop_assert_eq!(*method == Method::Clipboard, !bound);
+            }
+            prop_assert_eq!(run_with(&slot, true, clipboard, now.map(field), probe, |_| {}).1.len(), 0, "never twice");
         }
     }
 }

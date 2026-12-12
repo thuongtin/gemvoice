@@ -74,6 +74,10 @@ function App() {
     void (async () => {
       while (await GemVoice.nextShowRequest()) show();
     })();
+    // The installer asks before it replaces the program: quit as the tray's Quit does.
+    void (async () => {
+      if (await GemVoice.nextQuitRequest()) Application.quit();
+    })();
   }
   const phase = computed(() => status().phase);
   effect(() => {

@@ -586,6 +586,8 @@ impl Engine {
                 let chars = text.chars().count();
                 #[cfg(windows)]
                 paste::arm(crate::platform::focus::capture());
+                #[cfg(windows)]
+                paste::allow_clipboard(settings.clipboard_insert);
                 paste::deliver(&text, true, settings.restore_clipboard, |outcome| {
                     debug_log::event("paste.last", json!({ "outcome": outcome, "chars": chars }));
                     #[cfg(not(windows))]
@@ -728,6 +730,8 @@ impl Engine {
                 permissions::request_input_monitoring();
             }
             permissions::Pane::Accessibility => {}
+            #[cfg(windows)]
+            permissions::Pane::StartupApps => {}
         }
         permissions::open(pane).map_err(|e| e.to_string())
     }

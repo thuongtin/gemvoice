@@ -74,6 +74,15 @@ pub(super) struct Runner {
     microphone: Option<String>,
 }
 
+/// What a recording blocked by the Windows microphone privacy switches says.
+#[cfg(windows)]
+const MIC_DENIED: &str = "Microphone access is off in Windows Settings > Privacy & security > Microphone. Turn it on for desktop apps, then try again";
+
+/// Whether a Windows microphone privacy switch blocks GemVoice.
+#[cfg(windows)]
+fn mic_blocked() -> bool {
+    crate::platform::permissions::check().microphone == crate::platform::permissions::Access::Denied
+}
 impl Runner {
     pub(super) fn new(shared: Arc<Shared>, tx: Sender<Command>, recorder: Recorder) -> Runner {
         let settings = shared.settings();
@@ -440,7 +449,14 @@ impl Runner {
                 }
                 debug_log::event("dictation.start", json!({"session":session,"ducking":settings.ducking}));
             }
-            Err(e) => self.fault("start_failed", e),
+            Err(e) => {
+                #[cfg(windows)]
+                if mic_blocked() {
+                    self.fault("mic_denied", MIC_DENIED.into());
+                    return;
+                }
+                self.fault("start_failed", e);
+            }
         }
     }
 
@@ -460,6 +476,13 @@ impl Runner {
             self.fault("no_audio", "The microphone returned no audio".into());
             return;
         };
+        // Windows hands a microphone its privacy switches block over as zeros.
+        #[cfg(windows)]
+        if crate::platform::audio::digital_silence(&recording.mono) && mic_blocked() {
+            debug_log::event("dictation.mic_denied", json!({ "session": self.machine.session() }));
+            self.fault("mic_denied", MIC_DENIED.into());
+            return;
+        }
         let settings = self.shared.settings();
         let gate = SilenceGate { threshold_dbfs: settings.silence_threshold_dbfs, ..SilenceGate::default() };
         let verdict = gate.check(&recording.mono, recording.sample_rate);
@@ -582,6 +605,8 @@ impl Runner {
             };
             let paste_now = settings.paste_method == PasteMethod::Paste;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(windows)]
+                paste::allow_clipboard(settings.clipboard_insert);
                 paste::deliver(&text, paste_now, settings.restore_clipboard, done);
             }));
             if result.is_err() && !sent.get() {

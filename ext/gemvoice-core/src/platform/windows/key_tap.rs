@@ -14,8 +14,12 @@
 //! app's menu or Start on release, so when one is completed the thread
 //! injects the unassigned key `0xE8` (marked as ours) between press and
 //! release, as AutoHotkey does. Windows removes a hook whose callback
-//! exceeds `LowLevelHooksTimeout` without telling it; a 5 s watchdog
-//! reinstalls both hooks, which costs nothing while they work.
+//! exceeds `LowLevelHooksTimeout` without telling it, and some apps (raw
+//! input, games, other hook owners) make it stop calling ours, so both
+//! hooks are reinstalled when the foreground window changes, again 1.5 s
+//! later, and every 5 s (a watchdog), as Hex does; reinstalling costs
+//! nothing while they work. A foreground window of an elevated process is
+//! skipped: UIPI keeps its input from a non-elevated hook anyway.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -27,14 +31,16 @@ use serde_json::json;
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, KillTimer, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    CallNextHookEx, EVENT_SYSTEM_FOREGROUND, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, KillTimer, MSG, PM_NOREMOVE,
+    PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP,
 };
 
 use super::SYNTHETIC_EVENT_MARK;
@@ -53,6 +59,46 @@ pub type GapSink = Arc<dyn Fn(Modifiers) + Send + Sync>;
 
 /// Posted by the keyboard callback so the mask key is injected after it returns.
 const WM_SEND_MASK: u32 = WM_APP + 0x48;
+
+/// Posted by the foreground event hook; `lParam` is the new foreground window.
+const WM_FOREGROUND: u32 = WM_APP + 0x49;
+
+/// The second reinstall after a foreground change.
+const SETTLE: Duration = Duration::from_millis(1500);
+
+/// Why the hooks were reinstalled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Rearm {
+    Foreground,
+    Settle,
+    Watchdog,
+}
+
+/// Counts reinstalls so the log gets a line per hundred, not per window switch.
+#[derive(Debug, Default)]
+struct RearmLog {
+    count: u64,
+    skipped_elevated: u64,
+    failed: u64,
+}
+
+impl RearmLog {
+    /// Records one reinstall; whether a summary line is due.
+    fn record(&mut self, installed: bool) -> bool {
+        self.count += 1;
+        if !installed {
+            self.failed += 1;
+        }
+        !installed || self.count.is_multiple_of(100)
+    }
+
+    /// Records a skip for an elevated foreground; whether it is the first (logged).
+    fn skip(&mut self) -> bool {
+        self.skipped_elevated += 1;
+        self.skipped_elevated == 1
+    }
+}
 
 /// A simulated key event posted to the hook thread (`test-hooks` only):
 /// `wParam` is the virtual key, `lParam` 1 for down.
@@ -204,8 +250,50 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
-/// Injects the mask key, marked as ours so the hook skips it.
-fn send_mask() {
+thread_local! {
+    /// The hook thread's id, read by the foreground event callback.
+    static HOOK_THREAD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+unsafe extern "system" fn foreground_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    window: windows_sys::Win32::Foundation::HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let thread = HOOK_THREAD.with(std::cell::Cell::get);
+    if thread != 0 {
+        // SAFETY: posting to this thread's own queue; the reinstall runs
+        // after this callback returns.
+        unsafe { PostThreadMessageW(thread, WM_FOREGROUND, 0, window as LPARAM) };
+    }
+}
+
+/// Listens for foreground changes (out of context: the callback runs on
+/// this thread while it pumps messages). Null when it could not be set.
+fn watch_foreground() -> HWINEVENTHOOK {
+    // SAFETY: an out-of-context hook with a procedure of this module; it is
+    // removed by the same thread in `run`.
+    unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            std::ptr::null_mut(),
+            Some(foreground_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    }
+}
+
+/// Injects the mask key, marked as ours so the hook skips it. Whether
+/// Windows took it (UIPI refuses it in front of an elevated window; the
+/// user's own key-up still goes through, as the hook never holds keys).
+fn send_mask() -> bool {
     let input = |flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -220,7 +308,7 @@ fn send_mask() {
     };
     let inputs = [input(0), input(KEYEVENTF_KEYUP)];
     // SAFETY: a valid array of two INPUTs of the stated size.
-    unsafe { SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+    unsafe { SendInput(2, inputs.as_ptr(), size_of::<INPUT>() as i32) == 2 }
 }
 
 /// A running hook thread; dropping it stops the thread.
@@ -334,6 +422,10 @@ fn run(sink: KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Con
     // SAFETY: no arguments.
     let thread_id = unsafe { GetCurrentThreadId() };
     control.thread_id.store(thread_id, Ordering::Release);
+    HOOK_THREAD.with(|t| t.set(thread_id));
+    let foreground = watch_foreground();
+    let mut log = RearmLog::default();
+    let mut masks_refused: u64 = 0;
     let mut failures: u32 = 0;
     while !control.stop.load(Ordering::Relaxed) {
         let Some(mut hooks) = Hooks::install() else {
@@ -354,11 +446,33 @@ fn run(sink: KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Con
         control.set_active(true, changed);
         debug_log::event(
             "keytap.active",
-            json!({ "after_failures": failures, "kind": "wh_keyboard_ll", "mouse": !hooks.mouse.is_null() }),
+            json!({
+                "after_failures": failures,
+                "kind": "wh_keyboard_ll",
+                "mouse": !hooks.mouse.is_null(),
+                "foreground_watch": !foreground.is_null(),
+            }),
         );
         failures = 0;
         // SAFETY: a thread timer (null window); it posts WM_TIMER to this queue.
         let timer = unsafe { SetTimer(std::ptr::null_mut(), 0, WATCHDOG.as_millis() as u32, None) };
+        let mut settle: usize = 0;
+        let rearm = |hooks: &mut Hooks, reason: Rearm, log: &mut RearmLog| {
+            // Reinstalling puts the new hooks first and replaces any that
+            // Windows removed or stopped calling; held state stays.
+            let fresh = Hooks::install();
+            let installed = fresh.is_some();
+            if let Some(fresh) = fresh {
+                *hooks = fresh;
+            }
+            if log.record(installed) {
+                debug_log::event(
+                    "keytap.rearm",
+                    json!({ "reason": reason, "installed": installed, "count": log.count, "failed": log.failed,
+                            "skipped_elevated": log.skipped_elevated }),
+                );
+            }
+        };
         while !control.stop.load(Ordering::Relaxed) {
             // SAFETY: `msg` is a valid out pointer; a null window reads thread messages too.
             let got = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
@@ -366,14 +480,36 @@ fn run(sink: KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Con
                 break;
             }
             match msg.message {
-                WM_SEND_MASK => send_mask(),
-                WM_TIMER => {
-                    // Reinstalling puts the new hooks first and replaces any
-                    // that Windows removed after a timeout; held state stays.
-                    if let Some(fresh) = Hooks::install() {
-                        hooks = fresh;
+                WM_SEND_MASK => {
+                    if !send_mask() {
+                        masks_refused += 1;
+                        if masks_refused == 1 || masks_refused.is_multiple_of(50) {
+                            debug_log::event("keytap.mask_refused", json!({ "count": masks_refused }));
+                        }
                     }
                 }
+                WM_FOREGROUND => {
+                    if super::focus::elevated(msg.lParam) {
+                        if log.skip() {
+                            debug_log::event("keytap.rearm_skipped", json!({ "reason": "elevated_foreground" }));
+                        }
+                        continue;
+                    }
+                    rearm(&mut hooks, Rearm::Foreground, &mut log);
+                    if settle != 0 {
+                        // SAFETY: a timer of this thread.
+                        unsafe { KillTimer(std::ptr::null_mut(), settle) };
+                    }
+                    // SAFETY: a thread timer (null window), as the watchdog.
+                    settle = unsafe { SetTimer(std::ptr::null_mut(), 0, SETTLE.as_millis() as u32, None) };
+                }
+                WM_TIMER if settle != 0 && msg.wParam == settle => {
+                    // SAFETY: a timer of this thread; it fires once.
+                    unsafe { KillTimer(std::ptr::null_mut(), settle) };
+                    settle = 0;
+                    rearm(&mut hooks, Rearm::Settle, &mut log);
+                }
+                WM_TIMER => rearm(&mut hooks, Rearm::Watchdog, &mut log),
                 #[cfg(feature = "test-hooks")]
                 WM_SIMULATED_KEY => {
                     dispatch(RawKey { vk: msg.wParam as u32, scan: 0, down: msg.lParam != 0, ours: false }, false);
@@ -381,11 +517,20 @@ fn run(sink: KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Con
                 _ => {}
             }
         }
-        // SAFETY: the timer was created above by this thread.
-        unsafe { KillTimer(std::ptr::null_mut(), timer) };
+        // SAFETY: the timers were created above by this thread.
+        unsafe {
+            KillTimer(std::ptr::null_mut(), timer);
+            if settle != 0 {
+                KillTimer(std::ptr::null_mut(), settle);
+            }
+        }
         CONTEXT.with(|c| *c.borrow_mut() = None);
         drop(hooks);
         control.set_active(false, changed);
+    }
+    if !foreground.is_null() {
+        // SAFETY: set by this thread above.
+        unsafe { UnhookWinEvent(foreground) };
     }
 }
 
@@ -397,6 +542,17 @@ mod tests {
     fn retries_back_off_to_a_cap() {
         let delays: Vec<u64> = (0..6).map(|n| retry_delay(n).as_secs()).collect();
         assert_eq!(delays, [2, 4, 8, 10, 10, 10]);
+    }
+
+    #[test]
+    fn rearms_log_on_failure_and_every_hundredth_and_skips_once() {
+        let mut log = RearmLog::default();
+        let due: Vec<u64> = (1..=250u64).filter(|_| log.record(true)).collect();
+        assert_eq!(due, [100, 200]);
+        assert!(log.record(false), "a failed reinstall is always logged");
+        assert!(log.skip());
+        assert!(!log.skip(), "an elevated foreground is logged once");
+        assert_eq!((log.failed, log.skipped_elevated), (1, 2));
     }
 
     #[test]

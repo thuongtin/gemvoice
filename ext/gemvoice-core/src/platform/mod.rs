@@ -32,6 +32,15 @@ pub mod terminate;
 #[path = "windows/app.rs"]
 pub mod app;
 #[cfg(windows)]
+#[path = "windows/clipboard.rs"]
+pub mod clipboard;
+#[cfg(windows)]
+#[path = "windows/clipboard_policy.rs"]
+pub mod clipboard_policy;
+#[cfg(windows)]
+#[path = "windows/endpoint.rs"]
+pub mod endpoint;
+#[cfg(windows)]
 #[path = "windows/focus.rs"]
 pub mod focus;
 #[cfg(windows)]
@@ -44,6 +53,9 @@ pub mod key_tap;
 #[path = "windows/keys.rs"]
 pub mod keys;
 #[cfg(windows)]
+#[path = "windows/keystroke.rs"]
+mod keystroke;
+#[cfg(windows)]
 #[path = "windows/login.rs"]
 pub mod login;
 #[cfg(windows)]
@@ -52,6 +64,9 @@ pub mod media;
 #[cfg(windows)]
 #[path = "windows/paste.rs"]
 pub mod paste;
+#[cfg(windows)]
+#[path = "windows/paste_clipboard.rs"]
+mod paste_clipboard;
 #[cfg(windows)]
 #[path = "windows/permissions.rs"]
 pub mod permissions;

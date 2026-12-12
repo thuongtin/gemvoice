@@ -8,7 +8,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
-use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomation2, UIA_ValueIsReadOnlyPropertyId};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomation2, UIA_EditControlTypeId, UIA_ValueIsReadOnlyPropertyId,
+};
 use windows::core::Interface;
 
 /// How long a call into a slow or hung app may take before it is given up.
@@ -74,20 +76,28 @@ pub fn focused_element() -> Option<u64> {
     }
 }
 
-/// Whether the focused element says its value is read-only (a read-only
-/// field of a web page, say). Unknown counts as writable: the window-class
+/// Whether the focused element is an edit field that says its value is
+/// read-only (`<input readonly>`, say). Only edit controls count: Chromium
+/// reports a `contenteditable` element's value as read-only although it
+/// takes typing and pasting. Unknown counts as writable: the window-class
 /// checks and the identity check still apply.
 pub fn focused_read_only() -> bool {
     let Some(automation) = automation() else { return false };
     // SAFETY: COM calls on live interfaces; the VARIANT is dropped by Rust.
     unsafe {
-        automation
-            .GetFocusedElement()
-            .and_then(|e| e.GetCurrentPropertyValue(UIA_ValueIsReadOnlyPropertyId))
+        let Ok(element) = automation.GetFocusedElement() else { return false };
+        let edit = element.CurrentControlType().is_ok_and(|t| read_only_counts(t.0));
+        edit && element
+            .GetCurrentPropertyValue(UIA_ValueIsReadOnlyPropertyId)
             .ok()
             .and_then(|v| bool::try_from(&v).ok())
             .unwrap_or(false)
     }
+}
+
+/// Whether a read-only value of an element of this control type means no typing.
+pub fn read_only_counts(control_type: i32) -> bool {
+    control_type == UIA_EditControlTypeId.0
 }
 
 #[cfg(test)]
@@ -98,6 +108,14 @@ mod tests {
     fn identities_differ_by_element() {
         assert_eq!(identity(&[42, 7, 1]), identity(&[42, 7, 1]));
         assert_ne!(identity(&[42, 7, 1]), identity(&[42, 7, 2]));
+    }
+
+    #[test]
+    fn only_edit_controls_report_read_only() {
+        use windows::Win32::UI::Accessibility::{UIA_DocumentControlTypeId, UIA_GroupControlTypeId};
+        assert!(read_only_counts(UIA_EditControlTypeId.0));
+        assert!(!read_only_counts(UIA_GroupControlTypeId.0), "a contenteditable div");
+        assert!(!read_only_counts(UIA_DocumentControlTypeId.0));
     }
 
     #[test]

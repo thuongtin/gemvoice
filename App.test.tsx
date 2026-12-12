@@ -22,6 +22,7 @@ const PREFS = {
   microphone: null,
   pasteMethod: "paste",
   restoreClipboard: true,
+  clipboardInsert: true,
   ducking: true,
   duckPercent: 50,
   launchAtLogin: false,
@@ -35,6 +36,14 @@ const PREFS = {
 
 /** Calls the app made to the faked native module, by method. */
 type Calls = Record<string, unknown[][]>;
+
+/** A faked native call that records its arguments. */
+function record(calls: Calls, name: string, answer: unknown = null) {
+  return async (...args: unknown[]) => {
+    (calls[name] ??= []).push(args);
+    return answer;
+  };
+}
 
 function fakes(calls: Calls) {
   const record =
@@ -70,6 +79,8 @@ function fakes(calls: Calls) {
       }),
       "GemVoice.keyInfo": async () => ({ source: "environment", masked: "AIza...wxyz" }),
       "GemVoice.launchAtLogin": async () => false,
+      "GemVoice.launchAtLoginBlocked": async () => false,
+      "GemVoice.hudReady": record("hudReady"),
       "GemVoice.launchedAtLogin": false,
       "GemVoice.setDockIconVisible": record("setDockIconVisible"),
       "GemVoice.captureHotkey": record("captureHotkey"),
@@ -77,6 +88,7 @@ function fakes(calls: Calls) {
       "GemVoice.pointerLocation": { x: 100, y: 100 },
       "GemVoice.logFolder": "/Users/test/Library/Application Support/com.thuongtin.gemvoice/logs",
       "GemVoice.openLogFolder": record("openLogFolder"),
+      "GemVoice.nextQuitRequest": () => new Promise(() => undefined),
     },
   };
 }
@@ -227,6 +239,40 @@ describe("GemVoice", () => {
     await app.waitUntil(() => app.windowIds().includes("main"));
     expect(asks).toBe(2);
     expect(calls.setDockIconVisible?.at(-1)).toEqual([true]);
+  });
+
+  test("on Windows Settings offers the clipboard insertion and says when Startup apps blocks GemVoice", async () => {
+    const calls: Calls = {};
+    const app = await launch(
+      calls,
+      {
+        "GemVoice.launchAtLoginBlocked": async () => true,
+        "GemVoice.openPermission": record(calls, "openPermission"),
+      },
+      "windows",
+    );
+    await app.press("id:nav-settings");
+    await app.waitFor("text:Use the clipboard for apps that need it");
+    await app.waitFor("text:Turned off in Windows Startup apps, so Windows skips GemVoice at login. Turn it on there.");
+    await app.press("role:button[Open Startup apps]");
+    await app.waitUntil(() => (calls.openPermission ?? []).length === 1);
+    expect(calls.openPermission[0]).toEqual(["startup_apps"]);
+  });
+
+  test("on Windows a blocked microphone says which switches to turn on", async () => {
+    const app = await launch(
+      {},
+      {
+        "GemVoice.permissions": async () => ({
+          microphone: "denied",
+          accessibility: "granted",
+          inputMonitoring: "granted",
+        }),
+      },
+      "windows",
+    );
+    await app.waitFor("text:Not allowed");
+    expect(app.texts().some((t) => t.startsWith("Microphone access is off in Windows Settings"))).toBe(true);
   });
 
   test("the sidebar status lines stay inside their card", async () => {

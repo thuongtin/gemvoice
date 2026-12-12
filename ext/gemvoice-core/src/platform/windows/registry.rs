@@ -4,8 +4,8 @@
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
-    RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW,
+    RegGetValueW, RegSetKeyValueW,
 };
 
 /// The hive a value lives in.
@@ -53,6 +53,26 @@ pub fn read(hive: Hive, path: &str, name: &str) -> Option<String> {
     Some(text.trim_end_matches('\0').to_owned())
 }
 
+/// A binary value (up to 64 bytes); `None` when missing or unreadable.
+pub fn read_binary(hive: Hive, path: &str, name: &str) -> Option<Vec<u8>> {
+    let (path, name) = (wide(path), wide(name));
+    let mut buffer = [0u8; 64];
+    let mut size = buffer.len() as u32;
+    // SAFETY: NUL-terminated names; the buffer size is given in bytes.
+    let status = unsafe {
+        RegGetValueW(
+            hive.key(),
+            path.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_BINARY,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    (status == ERROR_SUCCESS).then(|| buffer[..(size as usize).min(buffer.len())].to_vec())
+}
+
 /// Writes a string value in the current user's hive (the key is created when missing).
 pub fn write_user(path: &str, name: &str, value: &str) -> Result<(), String> {
     let (path, name, data) = (wide(path), wide(name), wide(value));
@@ -89,6 +109,7 @@ mod tests {
     #[test]
     fn a_missing_value_reads_as_none() {
         assert_eq!(read(Hive::CurrentUser, r"Software\GemVoiceTestDoesNotExist", "Nope"), None);
+        assert_eq!(read_binary(Hive::CurrentUser, r"Software\GemVoiceTestDoesNotExist", "Nope"), None);
     }
 
     #[test]

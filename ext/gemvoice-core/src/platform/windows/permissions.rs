@@ -35,6 +35,8 @@ pub enum Pane {
     Microphone,
     Accessibility,
     InputMonitoring,
+    /// Settings > Apps > Startup (not a permission, but the same kind of switch).
+    StartupApps,
 }
 
 impl Pane {
@@ -43,6 +45,7 @@ impl Pane {
             "microphone" => Some(Pane::Microphone),
             "accessibility" => Some(Pane::Accessibility),
             "input_monitoring" => Some(Pane::InputMonitoring),
+            "startup_apps" => Some(Pane::StartupApps),
             _ => None,
         }
     }
@@ -51,6 +54,7 @@ impl Pane {
     pub fn url(self) -> Option<&'static str> {
         match self {
             Pane::Microphone => Some("ms-settings:privacy-microphone"),
+            Pane::StartupApps => Some("ms-settings:startupapps"),
             Pane::Accessibility | Pane::InputMonitoring => None,
         }
     }
@@ -113,6 +117,7 @@ mod tests {
     fn only_the_microphone_has_a_settings_page() {
         assert_eq!(Pane::parse("microphone").and_then(Pane::url), Some("ms-settings:privacy-microphone"));
         assert_eq!(Pane::parse("accessibility").and_then(Pane::url), None);
+        assert_eq!(Pane::parse("startup_apps").and_then(Pane::url), Some("ms-settings:startupapps"));
         assert_eq!(Pane::parse("nope"), None);
     }
 }
