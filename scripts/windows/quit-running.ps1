@@ -17,7 +17,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 function Write-Note([string]$line) {
-  $stamped = "{0:u} quit-running: {1}" -f (Get-Date), $line
+  $stamped = "{0:u} quit-running: {1}" -f (Get-Date).ToUniversalTime(), $line
   Write-Output $stamped
   try { Add-Content -Path $Log -Value $stamped -Encoding UTF8 } catch { }
 }
@@ -66,7 +66,7 @@ if ($window -ne [IntPtr]::Zero) {
     Write-Note "the listening GemVoice (pid $owner) is not the one in $InstallDir; not asked"
   }
 } else {
-  Write-Note "no quit listener found (a GemVoice older than 0.2.2?)"
+  Write-Note "no quit listener found (a GemVoice from before the quit request?)"
 }
 
 if ($asked) {
