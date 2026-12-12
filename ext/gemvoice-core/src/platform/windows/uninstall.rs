@@ -284,13 +284,15 @@ fn uninstall(options: Options) -> Exit {
         }
         ok &= crate::keychain::clear().is_ok();
     }
-    let folder = entry.install_location.as_deref().map(PathBuf::from);
-    ok &= folder.as_deref().is_some_and(remove_folder_later);
     tell(
         options,
         if ok { "GemVoice was removed." } else { "GemVoice was removed, but some files may be left." },
         MB_ICONINFORMATION,
     );
+    // Last, right before this process ends: the folder can only go once
+    // nothing holds its files open (a dialog left open kept them before).
+    let folder = entry.install_location.as_deref().map(PathBuf::from);
+    ok &= folder.as_deref().is_some_and(remove_folder_later);
     if ok { Exit::Removed } else { Exit::Failed }
 }
 

@@ -5,9 +5,10 @@
 //! - `app.alive` every 10 minutes: uptime and the process's handle, USER
 //!   and GDI object counts and private memory, so a leak or the time of
 //!   death shows;
-//! - `app.exit` when the process exits through the C runtime (`atexit`):
-//!   missing after a death means it was ended from outside
-//!   (`TerminateProcess`) or by a direct `ExitProcess`;
+//! - `app.exit` from a TLS callback, which Windows runs for every
+//!   `ExitProcess` (nsh ends the app that way, past the C runtime's
+//!   `atexit`, as a test showed) but never for `TerminateProcess`: missing
+//!   after a death means the process was ended from outside;
 //! - `app.crash` from the unhandled exception filter: the exception code
 //!   and its offset in the program (Windows Error Reporting still runs);
 //! - `app.session`: session changes (lock, disconnect, logoff), shutdown
@@ -93,13 +94,23 @@ pub fn power_event(code: usize) -> &'static str {
     }
 }
 
-extern "C" fn at_exit() {
-    debug_log::try_event("app.exit", json!({ "uptime_s": uptime_s() }));
+/// `DLL_PROCESS_DETACH`: the process is ending through `ExitProcess`.
+const PROCESS_DETACH: u32 = 0;
+
+/// Called by the loader for this program's TLS directory: on every thread
+/// end and, with [`PROCESS_DETACH`], when the process exits. Other threads
+/// are gone by then and may have left the log locked, so it never waits.
+unsafe extern "system" fn on_tls(_module: *mut std::ffi::c_void, reason: u32, _reserved: *mut std::ffi::c_void) {
+    if reason == PROCESS_DETACH && STARTED.get().is_some() {
+        debug_log::try_event("app.exit", json!({ "uptime_s": uptime_s() }));
+    }
 }
 
-unsafe extern "C" {
-    fn atexit(callback: extern "C" fn()) -> i32;
-}
+/// Listed among the program's TLS callbacks (`.CRT$XL*`, which the linker
+/// gathers between `XLA` and `XLZ`, as Rust's own thread-local cleanup).
+#[used]
+#[unsafe(link_section = ".CRT$XLB")]
+static TLS_CALLBACK: unsafe extern "system" fn(*mut std::ffi::c_void, u32, *mut std::ffi::c_void) = on_tls;
 
 unsafe extern "system" fn on_crash(info: *const EXCEPTION_POINTERS) -> i32 {
     // SAFETY: the system passes valid exception pointers to the filter.
@@ -190,11 +201,8 @@ pub fn start() {
     if STARTED.set(Instant::now()).is_err() {
         return;
     }
-    // SAFETY: registers plain functions of this program.
-    unsafe {
-        atexit(at_exit);
-        SetUnhandledExceptionFilter(Some(on_crash));
-    }
+    // SAFETY: registers a plain function of this program.
+    unsafe { SetUnhandledExceptionFilter(Some(on_crash)) };
     watch_session();
     let _ = std::thread::Builder::new().name("gemvoice-alive".into()).spawn(|| {
         loop {
