@@ -23,7 +23,9 @@ pub const RESTORE_TRIES: u32 = 20;
 
 /// The file operations the clearing needs (real ones, or a test's).
 pub trait Files {
-    fn exists(&self, path: &Path) -> bool;
+    /// Whether a path exists; `None` when it cannot be told (access denied,
+    /// a sharing error): only a definite "not found" counts as gone.
+    fn exists(&self, path: &Path) -> Option<bool>;
     /// Moves a file or folder (same volume).
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// Removes a folder only when it is empty.
@@ -36,8 +38,12 @@ pub trait Files {
 pub struct Disk;
 
 impl Files for Disk {
-    fn exists(&self, path: &Path) -> bool {
-        path.symlink_metadata().is_ok()
+    fn exists(&self, path: &Path) -> Option<bool> {
+        match path.symlink_metadata() {
+            Ok(_) => Some(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        }
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         std::fs::rename(from, to)
@@ -75,7 +81,7 @@ pub fn clear(
     let mut moved: Vec<&'static str> = Vec::new();
     for item in ITEMS {
         let (from, to) = (folder.join(item), trash.join(item));
-        while files.exists(&from) {
+        while files.exists(&from) != Some(false) {
             if files.rename(&from, &to).is_ok() {
                 moved.push(item);
                 break;
@@ -89,7 +95,7 @@ pub fn clear(
         }
     }
     loop {
-        if !files.exists(folder) || files.remove_empty_dir(folder).is_ok() {
+        if files.exists(folder) == Some(false) || files.remove_empty_dir(folder).is_ok() {
             return Cleared::Done { folder_kept: false };
         }
         // Files that are not the app's keep the folder; a folder that cannot
@@ -165,8 +171,11 @@ mod tests {
     }
 
     impl Files for Fake {
-        fn exists(&self, path: &Path) -> bool {
-            self.paths.borrow().contains(path)
+        fn exists(&self, path: &Path) -> Option<bool> {
+            if self.unlistable.borrow().contains(path) {
+                return None;
+            }
+            Some(self.paths.borrow().contains(path))
         }
         fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
             if self.held.borrow().contains(from) || !self.paths.borrow_mut().remove(from) {
@@ -273,6 +282,17 @@ mod tests {
         let cleared = clear(&fake, Path::new(F), Path::new(T), || false, || ());
         assert_eq!(cleared, Cleared::Incomplete { blocked: "folder", restored: true });
         assert!(fake.has(r"C:\P\GemVoice\GemVoice.exe"));
+    }
+
+    #[test]
+    fn an_item_that_cannot_be_checked_is_held_not_gone() {
+        let fake = installed();
+        let nsh = r"C:\P\GemVoice\nsh";
+        fake.hold(nsh);
+        fake.unlistable.borrow_mut().insert(PathBuf::from(nsh));
+        let cleared = clear(&fake, Path::new(F), Path::new(T), || false, || ());
+        assert_eq!(cleared, Cleared::Incomplete { blocked: "nsh", restored: true });
+        assert!(fake.has(r"C:\P\GemVoice\GemVoice.exe") && fake.has(nsh));
     }
 
     #[test]

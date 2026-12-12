@@ -405,7 +405,19 @@ fn uninstall(options: Options, exe: &Path, entry: Option<Entry>) -> Exit {
     // left open would delay past the cleanup's tries.
     let later = remove_trash_later(&trash);
     debug_log::event("uninstall.trash", json!({ "later": later }));
-    if ok { Exit::Removed } else { Exit::Failed }
+    if !later {
+        tell(
+            options,
+            &format!(
+                "GemVoice could not start removing its temporary folder. You can delete it yourself:
+
+{}",
+                trash.display()
+            ),
+            MB_ICONWARNING,
+        );
+    }
+    if ok && later { Exit::Removed } else { Exit::Failed }
 }
 
 #[cfg(test)]
