@@ -1,7 +1,9 @@
 //! A WAV standing in for the microphone (`test-hooks` only). A player
 //! thread feeds 10 ms blocks in real time through the same [`Feeder`] a
 //! device callback uses, then silence once the clip is over, until the
-//! stream is paused or dropped. No device is opened.
+//! stream is paused or dropped. No device is opened. Stream errors can be
+//! scheduled ([`inject_errors`]): they go through the same handler cpal's
+//! error callback calls, so an overrun or a lost device can be played back.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -18,6 +20,15 @@ pub(super) struct Clip {
 }
 
 static CLIP: Mutex<Option<Arc<Clip>>> = Mutex::new(None);
+
+/// Stream errors the next opens report, by the 10 ms block they come after.
+static ERRORS: Mutex<Vec<(usize, cpal::ErrorKind)>> = Mutex::new(Vec::new());
+
+/// Makes every following injected stream report `errors` (the block index
+/// after which each comes, and its kind) as a device's callback would.
+pub fn inject_errors(errors: Vec<(usize, cpal::ErrorKind)>) {
+    *ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = errors;
+}
 
 /// Makes every following open play `clip` (mono samples, rate) instead of
 /// a device; `None` goes back to real devices.
@@ -62,10 +73,11 @@ impl Drop for Player {
 
 const BLOCK: Duration = Duration::from_millis(10);
 
-fn run(clip: &Clip, mut feeder: Feeder, flags: &Flags) {
+fn run(clip: &Clip, mut feeder: Feeder, flags: &Flags, errors: &[(usize, cpal::ErrorKind)]) {
     let block = (clip.rate as usize / 100).max(1);
     let silence = vec![0.0f32; block];
     let mut position = 0usize;
+    let mut blocks = 0usize;
     let mut next = Instant::now();
     while !flags.stop.load(Ordering::Acquire) {
         if !flags.playing.load(Ordering::Acquire) {
@@ -79,6 +91,10 @@ fn run(clip: &Clip, mut feeder: Feeder, flags: &Flags) {
             position = end;
         } else {
             feeder.feed(&silence);
+        }
+        blocks += 1;
+        for (_, kind) in errors.iter().filter(|(after, _)| *after == blocks) {
+            super::report_stream_error(&feeder.levels, *kind);
         }
         next += BLOCK;
         if let Some(wait) = next.checked_duration_since(Instant::now()) {
@@ -94,9 +110,10 @@ pub(super) fn open(clip: &Arc<Clip>, collect: bool, levels: &Arc<Levels>, reques
     let flags = Arc::new(Flags { playing: AtomicBool::new(false), stop: AtomicBool::new(false) });
     let thread_flags = flags.clone();
     let thread_clip = clip.clone();
+    let errors = ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let thread = std::thread::Builder::new()
         .name("gemvoice-injected-audio".into())
-        .spawn(move || run(&thread_clip, feeder, &thread_flags))
+        .spawn(move || run(&thread_clip, feeder, &thread_flags, &errors))
         .ok();
     let configured = Instant::now();
     Active {
