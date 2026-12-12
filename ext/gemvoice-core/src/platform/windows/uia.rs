@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
 use windows::Win32::UI::Accessibility::{
@@ -76,6 +77,23 @@ pub fn focused_element() -> Option<u64> {
     }
 }
 
+/// Whether the focused element is the root element of the window `control`
+/// itself rather than an element inside it: what Chromium hands out before
+/// its accessibility tree exists, a placeholder that may still turn into the
+/// real field. False when UI Automation cannot tell.
+pub fn focused_is_root(control: isize) -> bool {
+    let Some(automation) = automation() else { return false };
+    // SAFETY: COM calls on live interfaces; `control` is only passed on.
+    unsafe {
+        let (Ok(focused), Ok(root)) =
+            (automation.GetFocusedElement(), automation.ElementFromHandle(HWND(control as *mut _)))
+        else {
+            return false;
+        };
+        automation.CompareElements(&focused, &root).is_ok_and(|same| same.as_bool())
+    }
+}
+
 /// Whether the focused element is an edit field that says its value is
 /// read-only (`<input readonly>`, say). Only edit controls count: Chromium
 /// reports a `contenteditable` element's value as read-only although it
@@ -122,5 +140,10 @@ mod tests {
     fn the_focused_element_reads_without_panicking() {
         // A test runner may have no focused element; only the call is checked.
         let _ = focused_element();
+    }
+
+    #[test]
+    fn a_window_that_does_not_exist_is_not_a_placeholder() {
+        assert!(!focused_is_root(0), "no root element to compare with");
     }
 }

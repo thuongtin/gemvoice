@@ -274,9 +274,13 @@ const SETTLE: Duration = Duration::from_millis(300);
 /// the element read at the start can be a placeholder that changes moments
 /// later in the same field (seen in Edge); the element is read again after
 /// [`SETTLE`] and taken over when nothing else about the target changed.
+/// Only a placeholder is replaced (no element, or the window's own root
+/// element): a real field read at the start stays the target, so moving to
+/// another field of the same page within [`SETTLE`] is a target change.
 pub fn arm(target: Option<Target>) {
     ARMED.arm(target);
-    if target.is_some_and(|t| !t.pinned) {
+    let placeholder = |t: &Target| t.element.is_none() || super::uia::focused_is_root(t.control);
+    if target.is_some_and(|t| !t.pinned && placeholder(&t)) {
         let _ = std::thread::Builder::new().name("gemvoice-arm-settle".into()).spawn(|| {
             std::thread::sleep(SETTLE);
             if let Some(now) = focus::capture()
