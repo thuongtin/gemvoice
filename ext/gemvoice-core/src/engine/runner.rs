@@ -16,7 +16,7 @@ use crate::debug_log;
 use crate::dictation::{Action, action_for, escape_cancels};
 use crate::gemini::{GeminiError, Mode, TranscribeOptions};
 use crate::history::EntryKind;
-use crate::hotkey::{Capture, CaptureStep, KEY_ESCAPE, KeyInput, Matcher};
+use crate::hotkey::{Capture, CaptureStep, HotkeyEvent, KEY_ESCAPE, KeyInput, Matcher};
 use crate::platform::audio::{MAX_RECORDING_SECS, Open, Opened, Recorder, Recording};
 use crate::platform::ducking::{Ducker, Journal};
 use crate::platform::paste::{self, PasteOutcome};
@@ -252,6 +252,12 @@ impl Runner {
                 }
             }
             Some(Action::Stop) => self.stop(),
+            // A chord only cancels the Hold recording its own press started:
+            // Option+Left during a menu bar recording must keep the audio.
+            Some(Action::Cancel)
+                if mode == HotkeyMode::Hold
+                    && event == HotkeyEvent::Aborted
+                    && self.held_session != Some(self.machine.session()) => {}
             Some(Action::Cancel) => self.cancel(),
             None => {}
         }

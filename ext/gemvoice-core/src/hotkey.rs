@@ -223,9 +223,23 @@ pub fn key_name(code: u16) -> String {
 /// A raw keyboard event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyInput {
-    Down { code: u16, modifiers: Modifiers, repeat: bool },
-    Up { code: u16, modifiers: Modifiers },
-    Flags { modifiers: Modifiers },
+    Down {
+        code: u16,
+        modifiers: Modifiers,
+        repeat: bool,
+    },
+    Up {
+        code: u16,
+        modifiers: Modifiers,
+    },
+    Flags {
+        modifiers: Modifiers,
+    },
+    /// A mouse button went down or the mouse dragged while modifiers were held
+    /// (Option-drag in Finder): the modifier is part of another gesture.
+    Mouse {
+        modifiers: Modifiers,
+    },
 }
 
 /// What the hotkey did.
@@ -324,7 +338,7 @@ impl Matcher {
             }
             KeyInput::Flags { modifiers } if modifiers == required && !self.spoiled => self.press(),
             KeyInput::Flags { modifiers } if modifiers != required => self.abort(),
-            KeyInput::Down { .. } if modifiers_held(&input, required) => self.abort(),
+            KeyInput::Down { .. } | KeyInput::Mouse { .. } if modifiers_held(&input, required) => self.abort(),
             _ => None,
         }
     }
@@ -341,7 +355,7 @@ impl Matcher {
 
 /// Whether a key down came while all of `required` were held.
 fn modifiers_held(input: &KeyInput, required: Modifiers) -> bool {
-    matches!(input, KeyInput::Down { modifiers, .. } if modifiers.contains(required))
+    matches!(input, KeyInput::Down { modifiers, .. } | KeyInput::Mouse { modifiers } if modifiers.contains(required))
 }
 
 /// Result of one event while recording a new hotkey.
@@ -466,6 +480,22 @@ mod tests {
         assert_eq!(Hotkey::option().label(), "Option");
         assert!(Hotkey::option().is_valid());
         let mut m = Matcher::new(Hotkey::default());
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: OPT }), Some(HotkeyEvent::Pressed));
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), Some(HotkeyEvent::Released));
+    }
+
+    #[test]
+    fn option_drag_spoils_a_modifier_only_tap() {
+        let mut m = Matcher::new(Hotkey::option());
+        // Option down, then the drag starts: a chord, not a tap.
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: OPT }), Some(HotkeyEvent::Pressed));
+        assert_eq!(m.feed(KeyInput::Mouse { modifiers: OPT }), Some(HotkeyEvent::Aborted));
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), None);
+        // Drag first, Option pressed mid-drag: the next mouse event spoils it.
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: OPT }), Some(HotkeyEvent::Pressed));
+        assert_eq!(m.feed(KeyInput::Mouse { modifiers: OPT }), Some(HotkeyEvent::Aborted));
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), None);
+        // A plain tap still works afterwards.
         assert_eq!(m.feed(KeyInput::Flags { modifiers: OPT }), Some(HotkeyEvent::Pressed));
         assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), Some(HotkeyEvent::Released));
     }

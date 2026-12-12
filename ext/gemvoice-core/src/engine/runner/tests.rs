@@ -364,3 +364,28 @@ fn interrupted_modifier_chord_must_fully_release_before_a_real_tap() {
         }
     }
 }
+
+#[test]
+fn option_chord_keeps_a_menu_bar_recording_but_cancels_its_own_hold() {
+    let option = Modifiers { option: true, ..Modifiers::NONE };
+    let flags = |modifiers| KeyInput::Flags { modifiers };
+    let chord = KeyInput::Down { code: 123, modifiers: option, repeat: false };
+    let mut f = Fixture::new();
+    f.runner.matcher = Matcher::new(crate::hotkey::Hotkey::option());
+    // Recording started from the menu bar, then Option+Left to move a word.
+    f.runner.handle(Command::Start);
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.key(flags(option));
+    f.key(chord);
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.key(flags(Modifiers::NONE));
+    f.runner.handle(Command::Cancel);
+
+    // A recording started by the Option press itself is still cancelled by a chord.
+    let mut f = Fixture::new();
+    f.runner.matcher = Matcher::new(crate::hotkey::Hotkey::option());
+    f.key(flags(option));
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.key(chord);
+    assert_eq!(f.view().phase, Phase::Idle);
+}

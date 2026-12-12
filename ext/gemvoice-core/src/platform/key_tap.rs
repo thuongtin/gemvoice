@@ -155,6 +155,15 @@ fn to_input(kind: CGEventType, event: &CGEvent) -> Option<KeyInput> {
         }
         CGEventType::KeyUp => Some(KeyInput::Up { code, modifiers }),
         CGEventType::FlagsChanged => Some(KeyInput::Flags { modifiers }),
+        CGEventType::LeftMouseDown
+        | CGEventType::RightMouseDown
+        | CGEventType::OtherMouseDown
+        | CGEventType::LeftMouseDragged
+        | CGEventType::RightMouseDragged
+        | CGEventType::OtherMouseDragged => {
+            // Only a modified mouse gesture can spoil a modifier-only shortcut.
+            if modifiers.is_empty() { None } else { Some(KeyInput::Mouse { modifiers }) }
+        }
         _ => None,
     }
 }
@@ -169,7 +178,17 @@ fn run(sink: &KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Co
             CGEventTapLocation::Session,
             CGEventTapPlacement::TailAppendEventTap,
             CGEventTapOptions::ListenOnly,
-            vec![CGEventType::KeyDown, CGEventType::KeyUp, CGEventType::FlagsChanged],
+            vec![
+                CGEventType::KeyDown,
+                CGEventType::KeyUp,
+                CGEventType::FlagsChanged,
+                CGEventType::LeftMouseDown,
+                CGEventType::RightMouseDown,
+                CGEventType::OtherMouseDown,
+                CGEventType::LeftMouseDragged,
+                CGEventType::RightMouseDragged,
+                CGEventType::OtherMouseDragged,
+            ],
             move |_proxy, kind, event| {
                 match kind {
                     CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
