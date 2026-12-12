@@ -44,7 +44,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::SYNTHETIC_EVENT_MARK;
-use super::keys::{Filter, HookState, RawKey, RawMouse, needs_mask};
+use super::keys::{Filter, HookState, RawKey, RawMouse, needs_mask, sides_from};
 use crate::debug_log;
 use crate::hotkey::{Hotkey, KeyInput, Modifiers};
 
@@ -151,10 +151,9 @@ fn retry_delay(failures: u32) -> Duration {
 }
 
 /// The modifiers held right now, as the async key state reports them.
-fn current_modifiers() -> Modifiers {
+fn current_state() -> HookState {
     // SAFETY: GetAsyncKeyState only reads the key state.
-    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
-    Modifiers { command: down(0x5B) || down(0x5C), option: down(0x12), control: down(0x11), shift: down(0x10) }
+    HookState::with_sides(sides_from(|vk| unsafe { GetAsyncKeyState(vk as i32) } < 0))
 }
 
 struct Control {
@@ -449,11 +448,9 @@ fn run(sink: KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Con
             failures = failures.saturating_add(1);
             continue;
         };
-        let modifiers = current_modifiers();
-        CONTEXT.with(|c| {
-            *c.borrow_mut() =
-                Some(HookContext { sink: sink.clone(), state: HookState::with_modifiers(modifiers), thread_id })
-        });
+        let state = current_state();
+        let modifiers = state.modifiers();
+        CONTEXT.with(|c| *c.borrow_mut() = Some(HookContext { sink: sink.clone(), state, thread_id }));
         interrupted(modifiers);
         control.set_active(true, changed);
         debug_log::event(

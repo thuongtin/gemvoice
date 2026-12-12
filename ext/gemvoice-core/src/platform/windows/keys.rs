@@ -177,13 +177,12 @@ fn from_sides(sides: u8) -> Modifiers {
     }
 }
 
-/// The left side of each modifier in `modifiers` (where only the combined
-/// state is known, at the hook's start).
-fn left_sides(modifiers: Modifiers) -> u8 {
-    u8::from(modifiers.command)
-        | u8::from(modifiers.option) << 2
-        | u8::from(modifiers.control) << 4
-        | u8::from(modifiers.shift) << 6
+/// The physical modifier keys (left and right of each), in [`side_bit`] order.
+pub const MODIFIER_KEYS: [u32; 8] = [0x5B, 0x5C, 0xA4, 0xA5, 0xA2, 0xA3, 0xA0, 0xA1];
+
+/// The held sides given which of [`MODIFIER_KEYS`] are down.
+pub fn sides_from(down: impl Fn(u32) -> bool) -> u8 {
+    MODIFIER_KEYS.iter().filter(|&&vk| down(vk)).fold(0, |sides, &vk| sides | side_bit(vk))
 }
 
 /// Which keys keep their identity: Escape always, the configured
@@ -233,9 +232,11 @@ pub struct HookState {
 }
 
 impl HookState {
-    /// Starts from the modifiers that are down right now.
-    pub fn with_modifiers(modifiers: Modifiers) -> HookState {
-        HookState { modifiers, sides: left_sides(modifiers), ..HookState::default() }
+    /// Starts from the physical modifier keys that are down right now
+    /// ([`sides_from`]), so a right-side key held at the start is released
+    /// by its own key-up.
+    pub fn with_sides(sides: u8) -> HookState {
+        HookState { modifiers: from_sides(sides), sides, ..HookState::default() }
     }
 
     pub fn modifiers(&self) -> Modifiers {
@@ -432,6 +433,13 @@ mod tests {
         assert!(!needs_mask(alt, alt, false), "Alt+Space types a key, so the app sees no bare Alt");
         assert!(!needs_mask(ctrl_shift, ctrl_shift, true));
         assert!(!needs_mask(Modifiers { control: true, ..Modifiers::NONE }, ctrl_win, true));
+    }
+
+    #[test]
+    fn a_right_side_key_held_at_the_start_is_released_by_its_own_key_up() {
+        let mut state = HookState::with_sides(sides_from(|vk| vk == 0xA3));
+        assert_eq!(state.modifiers(), Modifiers { control: true, ..Modifiers::NONE });
+        assert_eq!(state.feed(key(0xA3, false), F18_ONLY), Some(KeyInput::Flags { modifiers: Modifiers::NONE }));
     }
 
     #[test]
