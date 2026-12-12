@@ -16,7 +16,7 @@ use crate::debug_log;
 use crate::dictation::{Action, action_for, escape_cancels};
 use crate::gemini::{GeminiError, Mode, TranscribeOptions};
 use crate::history::EntryKind;
-use crate::hotkey::{Capture, CaptureStep, KEY_ESCAPE, KeyInput, Matcher};
+use crate::hotkey::{Capture, CaptureStep, HotkeyEvent, KEY_ESCAPE, KeyInput, Matcher};
 use crate::platform::audio::{MAX_RECORDING_SECS, Open, Opened, Recorder, Recording};
 use crate::platform::ducking::{Ducker, Journal};
 use crate::platform::paste::{self, PasteOutcome};
@@ -238,10 +238,21 @@ impl Runner {
             self.cancel();
             return;
         }
+        let mode = self.shared.settings().hotkey_mode;
+        // Clicking into the target field while this Hold press is recording
+        // must not throw the dictation away. A drag (Option-drag in Finder)
+        // still cancels it, and a click still disarms a press that did not
+        // start the recording (menu bar start) so its release stops nothing.
+        if matches!(input, KeyInput::Mouse { drag: false, .. })
+            && mode == HotkeyMode::Hold
+            && phase == Phase::Recording
+            && self.held_session == Some(self.machine.session())
+        {
+            return;
+        }
         let Some(event) = self.matcher.feed(input) else {
             return;
         };
-        let mode = self.shared.settings().hotkey_mode;
         let modifier_only = self.matcher.hotkey().key_code.is_none();
         let action = action_for(mode, phase, event, modifier_only);
         match action {
@@ -252,6 +263,12 @@ impl Runner {
                 }
             }
             Some(Action::Stop) => self.stop(),
+            // A chord only cancels the Hold recording its own press started:
+            // Option+Left during a menu bar recording must keep the audio.
+            Some(Action::Cancel)
+                if mode == HotkeyMode::Hold
+                    && event == HotkeyEvent::Aborted
+                    && self.held_session != Some(self.machine.session()) => {}
             Some(Action::Cancel) => self.cancel(),
             None => {}
         }

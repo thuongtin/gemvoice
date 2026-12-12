@@ -219,11 +219,11 @@ impl GemVoice {
         engine().capture_hotkey(on);
     }
 
-    /// Puts the hotkey back to F18.
+    /// Puts the hotkey back to the default, Option.
     pub fn reset_hotkey() -> Result<(), String> {
         let engine = engine();
         let mut settings = engine.settings();
-        settings.hotkey = Hotkey::f18();
+        settings.hotkey = Hotkey::default();
         engine.update_settings(settings).map(|_| ())
     }
 

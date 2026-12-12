@@ -3,7 +3,7 @@
 ## Project Overview
 - Native macOS voice dictation and file transcription app built with `longbridge/nsh` 0.9.0 (TSX UI at the root, Rust `nshm` extension in `ext/`).
 - Speech-to-text backend: Google `gemini-transcribe-1` on the Gemini Developer API (`customVocabulary` for dictation, timestamps and diarization for files).
-- UX follows `anomalyco/hex`: global shortcut including F18, Hold/Toggle, floating HUD, menu bar item, history, vocabulary, Hex import, smart paste.
+- UX follows `anomalyco/hex`: global shortcut (Option by default, F18 optional), Hold/Toggle, floating HUD, menu bar item, history, vocabulary, Hex import, smart paste.
 
 ## Architecture
 - `ext/gemvoice-core` (library + `gemvoice` CLI, no UI dependency):
@@ -33,7 +33,7 @@
 
 ## nsh limitations and workarounds
 - Performance and reliability rules (2026-12-12 audit): one `Client` (one pooled TLS connection) lives in `Shared` and is rebuilt only after `save_key`/`clear_key` or a rejected key; the pooled connection is refreshed (`Client::warm_up`) while the user speaks. The dictation thread blocks in `recv()` when nothing is timed (`wait_for`). The audio callback reuses chunk buffers through a recycle channel and never allocates in steady state. `dictation_wav` is one pass (resample, PCM, bytes) and the inline request body is base64-encoded straight into one buffer. `Pasted` is sent before the clipboard restore, which runs on after it. Transcription and paste workers catch panics and report an error, so the phase cannot stay stuck. The key tap sleeps in its run loop (5 s watchdog), re-enables on notification and recreates itself if `CGEventTapIsEnabled` stays false. A duck writes `ducked-volume.txt` and the next start restores a volume a crash left ducked. The native release profile uses thin LTO. The packaged nsh runner uses its generated fat LTO profile and the size setting in .cargo/config.toml, retaining speed optimization for the core and base64. Keep unwinding on.
-- `GlobalShortcut` reports only the press, not the release, so Hold mode and F18 use a listen-only `CGEventTap` in `platform/key_tap.rs` (needs Input Monitoring). The paste's own Cmd+V carries `SYNTHETIC_EVENT_MARK` in `EVENT_SOURCE_USER_DATA` and the tap skips it, so an automatic paste never spoils a modifier-only shortcut.
+- `GlobalShortcut` reports only the press, not the release, so Hold mode and modifier-only or F18 shortcuts use a listen-only `CGEventTap` in `platform/key_tap.rs` (needs Input Monitoring). The paste's own Cmd+V carries `SYNTHETIC_EVENT_MARK` in `EVENT_SOURCE_USER_DATA` and the tap skips it, so an automatic paste never spoils a modifier-only shortcut.
 - In nsh 0.9, `spawn_future` detaches the task. Dropping `Spawned` alone does not cancel it. Call `Spawned::cancel` explicitly to stop the meter; the pump handle guards against duplicate registration in `gemvoice-native/src/lib.rs`.
 - Native calls run on the UI thread. Recording, uploads and file jobs live on engine threads; TSX only sees a status signal and `version` counter that triggers list and prefs reloads.
 - The overlay window kind is click-through and never takes focus, so the HUD is display only. Cancel with Esc, the menu bar item or the main window.
@@ -66,7 +66,7 @@
 - Self update: `nsh.json` `updater` points at GitHub releases of `thuongtin/gemvoice` with the public key; `src/updates.ts` checks quietly at launch and on "Check for Updates...". `--publish` builds the update archive, writes `latest.json` + `latest.json.sig` with `nsh update-manifest --key ~/.config/gemvoice-release/update.secret` (never commit `*.secret`), and uploads them to the `v<version>` release. Bump `version` and `build` in `nsh.json` before every release.
 - Brand mark: a cut-gem outline holding a sound wave, teal on graphite. `assets/brand/icon.svg` is the source of `assets/AppIcon.png` (1024, Big Sur grid: 824 px body, transparent margin; regenerate with `rsvg-convert -w 1024 -h 1024 assets/brand/icon.svg -o assets/AppIcon.png`). The sidebar logo (`src/icons/logo.svg`) and the menu bar template icon (`src/tray.svg`, black only) draw the same mark.
 - A Developer ID signature keeps the TCC grants (Microphone, Accessibility, Input Monitoring) across updates, unlike ad hoc builds.
-- Hex also defaults to F18: quit Hex (or change one hotkey) before dictating with GemVoice.
+- Hex defaults to a different shortcut, but if both apps use the same one, quit Hex (or change one hotkey) before dictating with GemVoice. Saved shortcuts (such as F18) survive the Option default.
 
 ## Pull request review
 - Two bots review PRs here. The Codex connector (`chatgpt-codex-connector[bot]`) reviews every push by itself within about 5 to 10 minutes and opens P1/P2 inline threads. Devin (`devin-ai-integration[bot]`) reviews only after a top-level `/devin review` comment and signals clean with a thumbs-up on that comment.

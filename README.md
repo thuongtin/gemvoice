@@ -16,7 +16,7 @@ and the app icon.
 
 ## Features
 
-- **Dictation**: global shortcut (any key combo, F18 by default) in Hold or
+- **Dictation**: global shortcut (any key combo, Option by default; F18 works well for a Stream Deck button) in Hold or
   Toggle mode, Esc cancels. A modifier-only shortcut in Toggle mode fires
   on a clean tap, so Cmd+Tab, Cmd+Shift+Tab and other chords leave it
   alone; adding an extra modifier while it is held cancels instead. A floating pill HUD (Top, Bottom, Pointer or

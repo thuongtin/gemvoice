@@ -23,7 +23,10 @@ impl Fixture {
         let (wake, wakes) = mpsc::channel();
         let shared = super::super::test_shared(&recorder);
         assert!(shared.wake.set(Box::new(move || wake.send(()).unwrap())).is_ok());
-        Self { runner: Runner::new(shared, tx, recorder), commands, audio: Box::new(audio), wakes }
+        let mut runner = Runner::new(shared, tx, recorder);
+        // These scenarios press F18; the product default is Option.
+        runner.matcher = Matcher::new(crate::hotkey::Hotkey::f18());
+        Self { runner, commands, audio: Box::new(audio), wakes }
     }
 
     fn view(&self) -> View {
@@ -360,4 +363,62 @@ fn interrupted_modifier_chord_must_fully_release_before_a_real_tap() {
             assert_eq!(f.view().phase, Phase::Recording);
         }
     }
+}
+
+#[test]
+fn option_chord_keeps_a_menu_bar_recording_but_cancels_its_own_hold() {
+    let option = Modifiers { option: true, ..Modifiers::NONE };
+    let flags = |modifiers| KeyInput::Flags { modifiers };
+    let chord = KeyInput::Down { code: 123, modifiers: option, repeat: false };
+    let mut f = Fixture::new();
+    f.runner.matcher = Matcher::new(crate::hotkey::Hotkey::option());
+    // Recording started from the menu bar, then Option+Left to move a word.
+    f.runner.handle(Command::Start);
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.key(flags(option));
+    f.key(chord);
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.key(flags(Modifiers::NONE));
+    f.runner.handle(Command::Cancel);
+
+    // A recording started by the Option press itself is still cancelled by a chord.
+    let mut f = Fixture::new();
+    f.runner.matcher = Matcher::new(crate::hotkey::Hotkey::option());
+    f.key(flags(option));
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.key(chord);
+    assert_eq!(f.view().phase, Phase::Idle);
+}
+
+#[test]
+fn clicking_while_hold_is_down_keeps_the_dictation() {
+    let option = Modifiers { option: true, ..Modifiers::NONE };
+    let mut f = Fixture::new();
+    f.runner.matcher = Matcher::new(crate::hotkey::Hotkey::option());
+    f.key(KeyInput::Flags { modifiers: option });
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.key(KeyInput::Mouse { modifiers: option, drag: false });
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.key(KeyInput::Flags { modifiers: Modifiers::NONE });
+    assert_ne!(f.view().phase, Phase::Recording);
+}
+
+#[test]
+fn option_click_disarms_a_menu_bar_recording_and_option_drag_cancels_a_hold() {
+    let option = Modifiers { option: true, ..Modifiers::NONE };
+    let flags = |modifiers| KeyInput::Flags { modifiers };
+    let mut f = Fixture::new();
+    f.runner.matcher = Matcher::new(crate::hotkey::Hotkey::option());
+    f.runner.handle(Command::Start);
+    f.key(flags(option));
+    f.key(KeyInput::Mouse { modifiers: option, drag: false });
+    f.key(flags(Modifiers::NONE));
+    assert_eq!(f.view().phase, Phase::Recording);
+
+    let mut f = Fixture::new();
+    f.runner.matcher = Matcher::new(crate::hotkey::Hotkey::option());
+    f.key(flags(option));
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.key(KeyInput::Mouse { modifiers: option, drag: true });
+    assert_eq!(f.view().phase, Phase::Idle);
 }
