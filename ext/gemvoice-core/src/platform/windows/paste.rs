@@ -383,6 +383,14 @@ fn outcome_of(decision: Decision) -> Result<Target, PasteOutcome> {
     }
 }
 
+/// How one delivery ended, and whether its target was a pinned one, as the
+/// delivery itself read the slot (`None`: History only, or nothing armed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Delivery {
+    outcome: PasteOutcome,
+    pinned: Option<bool>,
+}
+
 /// The delivery steps with Windows passed in, so tests can order a cancel
 /// or a focus move against the write. `look` reads the focused target now,
 /// `probe` what Windows says about the armed one, `write` sends the text
@@ -394,36 +402,38 @@ fn deliver_with(
     look: impl FnOnce() -> Option<Target>,
     probe: impl Fn(&Target) -> Probe,
     write: impl FnOnce(&Target, &str) -> bool,
-) -> PasteOutcome {
+) -> Delivery {
     if !paste {
-        slot.disarm();
-        return PasteOutcome::Kept;
+        // History only: a cancel that came first is what the user did
+        // last, as on the refusal path; one after this finds nothing armed.
+        return Delivery { outcome: slot.settle(PasteOutcome::Kept), pinned: None };
     }
     let armed = match slot.peek() {
         Armed::Empty => None,
         Armed::Ready(target) => Some(target),
-        Armed::Cancelled => return slot.settle(PasteOutcome::Cancelled),
+        Armed::Cancelled => return Delivery { outcome: slot.settle(PasteOutcome::Cancelled), pinned: None },
     };
-    let target = match outcome_of(focus::decide(armed, look(), probe)) {
-        Ok(target) => target,
+    let pinned = armed.map(|t| t.pinned);
+    let outcome = match outcome_of(focus::decide(armed, look(), probe)) {
+        Ok(target) => match slot.take(target) {
+            Ok(()) if write(&target, text) => PasteOutcome::Pasted,
+            Ok(()) => PasteOutcome::Failed,
+            Err(outcome) => outcome,
+        },
         // A cancel that came while the checks ran is what the user did last.
-        Err(refused) => return slot.settle(refused),
+        Err(refused) => slot.settle(refused),
     };
-    match slot.take(target) {
-        Ok(()) if write(&target, text) => PasteOutcome::Pasted,
-        Ok(()) => PasteOutcome::Failed,
-        Err(outcome) => outcome,
-    }
+    Delivery { outcome, pinned }
 }
 
 /// Inserts `text` into the armed target, at most once per arming. `paste`
 /// false ("History only") inserts nothing and is not an error; the clipboard
 /// is never touched, so `restore_clipboard` has nothing to do.
 pub fn deliver(text: &str, paste: bool, restore_clipboard: bool, done: impl FnOnce(PasteOutcome)) {
-    let pinned = matches!(ARMED.peek(), Armed::Ready(t) if t.pinned);
-    let outcome = deliver_with(&ARMED, text, paste, focus::capture, focus::probe, |target, text| {
-        replace_selection(target.control, text)
-    });
+    let Delivery { outcome, pinned } =
+        deliver_with(&ARMED, text, paste, focus::capture, focus::probe, |target, text| {
+            replace_selection(target.control, text)
+        });
     debug_log::event(
         "paste.deliver",
         json!({
@@ -459,7 +469,7 @@ mod tests {
         during_write: impl FnOnce(&Slot),
     ) -> (PasteOutcome, Vec<String>) {
         let written = RefCell::new(Vec::new());
-        let outcome = deliver_with(
+        let delivery = deliver_with(
             slot,
             "Đà Nẵng 😀",
             paste,
@@ -471,7 +481,7 @@ mod tests {
                 true
             },
         );
-        (outcome, written.into_inner())
+        (delivery.outcome, written.into_inner())
     }
 
     #[test]
@@ -544,7 +554,8 @@ mod tests {
                 *written.borrow_mut() += 1;
                 true
             },
-        );
+        )
+        .outcome;
         assert_eq!((outcome, *written.borrow()), (PasteOutcome::Cancelled, 0));
         assert!(!slot.cancel(), "nothing left armed");
     }
@@ -603,6 +614,43 @@ mod tests {
         assert!(!slot.cancel(), "History only disarms");
         assert_eq!(run(&Slot::new(), true, Some(field(7)), EDIT, |_| {}).0, PasteOutcome::NoTarget);
         assert_eq!(message(PasteOutcome::Kept), "Saved to History", "History only is no error");
+    }
+
+    #[test]
+    fn history_only_and_a_cancel_agree_on_either_side_of_the_settle() {
+        let history_only = |slot: &Slot| {
+            deliver_with(slot, "x", false, || unreachable!("not read"), |_| EDIT, |_, _| unreachable!("not written"))
+        };
+        // Cancel first: the cancel was accepted before the write, so the
+        // delivery reports it, not "Saved to History".
+        let slot = Slot::new();
+        slot.arm(Some(field(7)));
+        assert!(slot.cancel());
+        assert_eq!(history_only(&slot), Delivery { outcome: PasteOutcome::Cancelled, pinned: None });
+        assert!(!slot.cancel(), "settled: nothing left armed");
+        // Settle first: History only stands and the cancel says it came too late.
+        slot.arm(Some(field(7)));
+        assert_eq!(history_only(&slot), Delivery { outcome: PasteOutcome::Kept, pinned: None });
+        assert!(!slot.cancel(), "a cancel after History only stops nothing");
+        assert_eq!(slot.peek(), Armed::Empty);
+        // The next session is armed as usual.
+        slot.arm(Some(field(9)));
+        assert_eq!(run(&slot, true, Some(field(9)), EDIT, |_| {}).0, PasteOutcome::Pasted);
+    }
+
+    #[test]
+    fn the_logged_pin_is_the_one_the_delivery_decided_on() {
+        let slot = Slot::new();
+        let pinned = Target { pinned: true, ..field(7) };
+        slot.arm(Some(pinned));
+        let delivery = deliver_with(&slot, "x", true, || Some(pinned), |_| EDIT, |_, _| true);
+        assert_eq!(delivery, Delivery { outcome: PasteOutcome::Pasted, pinned: Some(true) });
+        let delivery = deliver_with(&slot, "x", true, || Some(pinned), |_| EDIT, |_, _| true);
+        assert_eq!(delivery, Delivery { outcome: PasteOutcome::NoTarget, pinned: None }, "nothing armed");
+        slot.arm(Some(field(7)));
+        assert!(slot.cancel());
+        let delivery = deliver_with(&slot, "x", true, || Some(field(7)), |_| EDIT, |_, _| true);
+        assert_eq!(delivery, Delivery { outcome: PasteOutcome::Cancelled, pinned: None });
     }
 
     #[test]
