@@ -10,9 +10,11 @@
 //! running version. Other entries and other copies are never touched.
 //!
 //! `--uninstall` asks a copy running from this program file to quit (never
-//! kills it; when it does not end in time nothing is removed), then removes
-//! the Start menu shortcut, this copy's `Run` value, the uninstall entry
-//! and, last, the program folder. History, vocabulary, settings and the API
+//! kills it; when it, or a copy in another session, does not end in time
+//! nothing is removed), then removes the Start menu shortcut and this copy's
+//! `Run` value. Once the process has ended, a detached `cmd` removes the
+//! program files and, only when `GemVoice.exe` is gone, the uninstall entry,
+//! so a failed cleanup can be run again from Installed apps. History, vocabulary, settings and the API
 //! key stay unless the user chooses to remove them (`--delete-data` when
 //! quiet). `--quiet` asks nothing.
 
@@ -210,34 +212,51 @@ fn data_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(instance::APP))
 }
 
-/// Removes the program folder once this process has ended: a detached
-/// `cmd` waits a moment, deletes the files Setup and updates put there and
-/// then the folder if it is empty (nothing else in it is touched).
-fn remove_folder_later(folder: &Path) -> bool {
-    let f = folder.to_string_lossy();
-    let script = format!(
-        "/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"{f}\\GemVoice.exe\" \"{f}\\Uninstall.exe\" & rmdir /s /q \"{f}\\nsh\" & rmdir \"{f}\""
-    );
+/// The environment variable that carries the program folder to the cleanup
+/// `cmd`: expanded once, so a folder name with `%` in it stays literal.
+const FOLDER_VAR: &str = "GEMVOICE_UNINSTALL_DIR";
+
+/// The cleanup command line: after a moment, deletes the files Setup and
+/// updates put in the folder, then the folder if it is empty (nothing else
+/// in it is touched), and the entry `id` only when `GemVoice.exe` is gone.
+fn cleanup_script(id: &str) -> String {
+    let f = format!("%{FOLDER_VAR}%");
+    format!(
+        "/d /v:off /c ping -n 3 127.0.0.1 >nul & del /f /q \"{f}\\GemVoice.exe\" \"{f}\\Uninstall.exe\" & rmdir /s /q \"{f}\\nsh\" & rmdir \"{f}\" & if not exist \"{f}\\GemVoice.exe\" \"%SystemRoot%\\System32\\reg.exe\" delete \"HKCU\\{}\" /f >nul",
+        key(id)
+    )
+}
+
+/// Starts the cleanup of [`cleanup_script`] for `folder`, to run once this
+/// process has ended.
+fn remove_folder_later(folder: &Path, id: &str) -> bool {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     std::process::Command::new("cmd.exe")
-        .raw_arg(script)
+        .raw_arg(cleanup_script(id))
+        .env(FOLDER_VAR, folder)
         .current_dir(std::env::temp_dir())
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()
         .is_ok()
 }
 
-/// Runs `--uninstall`; the process's exit code.
-pub fn run(options: Options) -> Exit {
-    let exit = uninstall(options);
+/// Runs `--uninstall`; the process's exit code. Logs into `log_dir`,
+/// except for an install test's entry without `GEMVOICE_DATA_DIR`, which
+/// leaves the user's data folder alone.
+pub fn run(options: Options, log_dir: impl FnOnce() -> PathBuf) -> Exit {
+    let Ok(exe) = std::env::current_exe() else { return Exit::Failed };
+    let entry = own_entry(&exe);
+    if !entry.as_ref().is_some_and(|e| e.test) || std::env::var_os("GEMVOICE_DATA_DIR").is_some() {
+        debug_log::init(log_dir(), true);
+    }
+    let exit = uninstall(options, &exe, entry);
     debug_log::event("uninstall.run", json!({ "quiet": options.quiet, "exit": exit }));
     exit
 }
 
-fn uninstall(options: Options) -> Exit {
-    let Ok(exe) = std::env::current_exe() else { return Exit::Failed };
-    let Some(entry) = own_entry(&exe) else {
+fn uninstall(options: Options, exe: &Path, entry: Option<Entry>) -> Exit {
+    let Some(entry) = entry else {
         tell(
             options,
             "This GemVoice was not installed by Setup here. To remove it, delete its folder.",
@@ -259,9 +278,13 @@ fn uninstall(options: Options) -> Exit {
             delete_data = data == IDYES;
         }
     }
-    match instance::quit_copy(&Names::app(), &exe, QUIT_WAIT) {
+    match instance::quit_copy(&Names::app(), exe, QUIT_WAIT) {
         CopyQuit::StillRunning => {
-            tell(options, "GemVoice is still running. Quit it from the tray icon and try again.", MB_ICONWARNING);
+            tell(
+                options,
+                "GemVoice is still running. Quit it from the tray icon (in every signed-in session) and try again.",
+                MB_ICONWARNING,
+            );
             return Exit::StillRunning;
         }
         CopyQuit::NotRunning | CopyQuit::Elsewhere | CopyQuit::Quit => {}
@@ -276,7 +299,6 @@ fn uninstall(options: Options) -> Exit {
     {
         ok &= std::fs::remove_file(&link).is_ok();
     }
-    ok &= registry::delete_user_key(&key(&entry.id)).is_ok();
     if delete_data {
         debug_log::event("uninstall.data", json!({ "removed": true }));
         if let Some(dir) = data_dir() {
@@ -291,8 +313,9 @@ fn uninstall(options: Options) -> Exit {
     );
     // Last, right before this process ends: the folder can only go once
     // nothing holds its files open (a dialog left open kept them before).
+    // The entry goes with the program file, so a cleanup that fails keeps it.
     let folder = entry.install_location.as_deref().map(PathBuf::from);
-    ok &= folder.as_deref().is_some_and(remove_folder_later);
+    ok &= folder.as_deref().is_some_and(|f| remove_folder_later(f, &entry.id));
     if ok { Exit::Removed } else { Exit::Failed }
 }
 
@@ -351,6 +374,23 @@ mod tests {
         assert_eq!(program("  "), None);
         assert!(same_folder(r"C:\A\B\", "c:/a/b"));
         assert!(!same_folder(r"C:\A\B", r"C:\A\BC"));
+    }
+
+    #[test]
+    fn the_cleanup_keeps_the_folder_literal_and_the_entry_until_the_program_is_gone() {
+        let script = cleanup_script("com.thuongtin.gemvoice");
+        assert!(!script.contains(r"C:\"), "the folder never enters the command text");
+        assert!(script.contains("/v:off"), "no delayed expansion of `!`");
+        let entry = script.find("reg.exe").unwrap();
+        assert!(script.find("rmdir").unwrap() < entry, "the entry goes after the files");
+        assert!(
+            script[..entry]
+                .ends_with(r#"if not exist "%GEMVOICE_UNINSTALL_DIR%\GemVoice.exe" "%SystemRoot%\System32\"#),
+            "and only when the program is gone"
+        );
+        assert!(script.ends_with(
+            r#"delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.thuongtin.gemvoice" /f >nul"#
+        ));
     }
 
     #[test]

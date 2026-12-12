@@ -1,12 +1,12 @@
 //! Reading and writing string values of the registry, for the microphone
 //! privacy switches (read only), the opt-in `Run` entry of launch at login,
 //! and the uninstall entry of an installed copy (kept in step with the app,
-//! removed by `--uninstall`).
+//! removed by the cleanup of `--uninstall`).
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW,
-    RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
+    RegGetValueW, RegSetKeyValueW,
 };
 
 /// The hive a value lives in.
@@ -96,19 +96,6 @@ pub fn delete_user(path: &str, name: &str) -> Result<(), String> {
     let (path, name) = (wide(path), wide(name));
     // SAFETY: NUL-terminated strings.
     let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, path.as_ptr(), name.as_ptr()) };
-    if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
-        Ok(())
-    } else {
-        Err(format!("registry error {status}"))
-    }
-}
-
-/// Deletes a key and everything under it in the current user's hive; a
-/// missing one is fine.
-pub fn delete_user_key(path: &str) -> Result<(), String> {
-    let path = wide(path);
-    // SAFETY: a NUL-terminated subkey of HKCU.
-    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr()) };
     if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
         Ok(())
     } else {

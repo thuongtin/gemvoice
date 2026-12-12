@@ -20,16 +20,17 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
 };
 use windows_sys::Win32::Security::{
     GetSidIdentifierAuthority, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_QUERY,
     TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetMessageW,
@@ -373,7 +374,8 @@ pub enum CopyQuit {
     Elsewhere,
     /// It was asked and ended.
     Quit,
-    /// It was asked (or could not be checked) and still runs.
+    /// It was asked (or could not be checked, or runs where it cannot be
+    /// asked, such as another session) and still runs.
     StillRunning,
 }
 
@@ -387,7 +389,7 @@ fn program_of(pid: u32) -> Option<(HANDLE, String)> {
     // SAFETY: a limited query handle, closed by the caller; the buffer
     // length is passed in and out in characters.
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() {
             return None;
         }
@@ -401,32 +403,63 @@ fn program_of(pid: u32) -> Option<(HANDLE, String)> {
     }
 }
 
+/// The other processes (any session, this one excluded) that run `exe`.
+fn copies_of(exe: &str) -> Vec<u32> {
+    let mut pids = vec![0u32; 4096];
+    let mut bytes = 0u32;
+    // SAFETY: the buffer length is passed in bytes; `bytes` is a valid out pointer.
+    let listed = unsafe { K32EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut bytes) };
+    if listed == 0 {
+        return Vec::new();
+    }
+    pids.truncate(bytes as usize / 4);
+    let own = std::process::id();
+    pids.into_iter()
+        .filter(|&pid| pid != own && pid != 0)
+        .filter(|&pid| {
+            program_of(pid).is_some_and(|(process, program)| {
+                // SAFETY: opened in `program_of`.
+                unsafe { CloseHandle(process) };
+                same_program(&program, exe)
+            })
+        })
+        .collect()
+}
+
 /// Asks the instance of `names` to quit, as the installer does, but only
 /// when it runs from `exe` (another copy is left alone), and waits up to
-/// `wait` for its process to end. Never kills it.
+/// `wait` until no process runs `exe` any more. A copy in another session
+/// has no window this session can reach: it is not asked, and while it runs
+/// the result is [`CopyQuit::StillRunning`]. Never kills anything.
 pub fn quit_copy(names: &Names, exe: &std::path::Path, wait: Duration) -> CopyQuit {
-    let class = wide(&names.class);
-    let Some(window) = find(&class) else { return CopyQuit::NotRunning };
-    let mut pid = 0u32;
-    // SAFETY: a window handle and a valid out pointer.
-    unsafe { GetWindowThreadProcessId(window, &mut pid) };
-    let Some((process, program)) = program_of(pid) else { return CopyQuit::StillRunning };
-    let ours = same_program(&program, &exe.to_string_lossy());
-    let result = if !ours {
-        CopyQuit::Elsewhere
-    } else {
-        let mut answer = 0usize;
-        // SAFETY: a synchronous send to a window handle; `answer` is a valid
-        // out pointer; the process handle is waited on, then closed below.
-        let ended = unsafe {
-            SendMessageTimeoutW(window, QUIT, 0, 0, SMTO_ABORTIFHUNG, ANSWER_WAIT_MS, &mut answer);
-            WaitForSingleObject(process, wait.as_millis() as u32) == WAIT_OBJECT_0
+    let deadline = Instant::now() + wait;
+    let exe = exe.to_string_lossy();
+    let mut found = CopyQuit::NotRunning;
+    if let Some(window) = find(&wide(&names.class)) {
+        let mut pid = 0u32;
+        // SAFETY: a window handle and a valid out pointer.
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        let Some((process, program)) = program_of(pid) else { return CopyQuit::StillRunning };
+        // SAFETY: opened in `program_of`.
+        unsafe { CloseHandle(process) };
+        found = if same_program(&program, &exe) {
+            let mut answer = 0usize;
+            // SAFETY: a synchronous send to a window handle; `answer` is a valid out pointer.
+            unsafe { SendMessageTimeoutW(window, QUIT, 0, 0, SMTO_ABORTIFHUNG, ANSWER_WAIT_MS, &mut answer) };
+            CopyQuit::Quit
+        } else {
+            CopyQuit::Elsewhere
         };
-        if ended { CopyQuit::Quit } else { CopyQuit::StillRunning }
-    };
-    // SAFETY: opened in `program_of`.
-    unsafe { CloseHandle(process) };
-    result
+    }
+    loop {
+        if copies_of(&exe).is_empty() {
+            return found;
+        }
+        if found != CopyQuit::Quit || Instant::now() >= deadline {
+            return CopyQuit::StillRunning;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[cfg(test)]

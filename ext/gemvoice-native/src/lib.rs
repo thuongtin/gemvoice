@@ -95,8 +95,7 @@ fn one_instance() {
     // engine or a window.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(options) = gemvoice_core::platform::uninstall::options(&args) {
-        gemvoice_core::debug_log::init(Store::default_dir().join("logs"), true);
-        let exit = gemvoice_core::platform::uninstall::run(options);
+        let exit = gemvoice_core::platform::uninstall::run(options, || Store::default_dir().join("logs"));
         std::process::exit(exit as i32);
     }
     let show = || {
