@@ -176,6 +176,7 @@ mod tests {
                         prop_assert!(code == OTHER_KEY || code == KEY_ESCAPE || MAC_F13_TO_F20.contains(&code));
                     }
                     Some(KeyInput::Flags { .. }) => prop_assert!(matches!(classify(vk), Class::Modifier(_))),
+                    Some(KeyInput::Mouse { .. }) => prop_assert!(false, "a key became a mouse event"),
                     None => prop_assert!(false, "a user event was dropped"),
                 }
             }
