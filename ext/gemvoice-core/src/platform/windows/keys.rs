@@ -23,6 +23,8 @@ pub const VK_F13: u32 = 0x7C;
 pub const VK_F18: u32 = 0x81;
 /// `VK_LCONTROL`.
 pub const VK_LCONTROL: u32 = 0xA2;
+/// `VK_RMENU` (Right Alt, AltGr on some layouts).
+pub const VK_RMENU: u32 = 0xA5;
 /// The scan code of the Left Control that Windows synthesizes in front of
 /// Right Alt on AltGr layouts; it is not a key the user pressed.
 pub const ALTGR_FAKE_CONTROL_SCAN: u32 = 0x21D;
@@ -180,9 +182,12 @@ fn from_sides(sides: u8) -> Modifiers {
 /// The physical modifier keys (left and right of each), in [`side_bit`] order.
 pub const MODIFIER_KEYS: [u32; 8] = [0x5B, 0x5C, 0xA4, 0xA5, 0xA2, 0xA3, 0xA0, 0xA1];
 
-/// The held sides given which of [`MODIFIER_KEYS`] are down.
+/// The held sides given which of [`MODIFIER_KEYS`] are down. While Right
+/// Alt is down, a Left Control is taken for the one AltGr layouts fake
+/// (which [`HookState::feed`] ignores too) and left out.
 pub fn sides_from(down: impl Fn(u32) -> bool) -> u8 {
-    MODIFIER_KEYS.iter().filter(|&&vk| down(vk)).fold(0, |sides, &vk| sides | side_bit(vk))
+    let sides = MODIFIER_KEYS.iter().filter(|&&vk| down(vk)).fold(0, |sides, &vk| sides | side_bit(vk));
+    if sides & side_bit(VK_RMENU) != 0 { sides & !side_bit(VK_LCONTROL) } else { sides }
 }
 
 /// Which keys keep their identity: Escape always, the configured
@@ -244,6 +249,10 @@ impl HookState {
     /// forgets held shortcut keys that `down` says are up. Whether anything
     /// differed, so the shortcut matcher can be told.
     pub fn reconcile(&mut self, sides: u8, down: impl Fn(u16) -> bool) -> bool {
+        // A real Left Control the hook saw stays while Right Alt hides it in `sides`.
+        let lctrl = side_bit(VK_LCONTROL);
+        let hidden = if sides & side_bit(VK_RMENU) != 0 { self.sides & lctrl } else { 0 };
+        let sides = sides | hidden;
         let held = self.held.len();
         self.held.retain(|&code| code == OTHER_KEY || down(code));
         let changed = sides != self.sides || self.held.len() != held;
@@ -446,6 +455,19 @@ mod tests {
         assert!(!needs_mask(alt, alt, false), "Alt+Space types a key, so the app sees no bare Alt");
         assert!(!needs_mask(ctrl_shift, ctrl_shift, true));
         assert!(!needs_mask(Modifiers { control: true, ..Modifiers::NONE }, ctrl_win, true));
+    }
+
+    #[test]
+    fn altgrs_fake_left_control_is_never_taken_for_a_held_control() {
+        let altgr = |vk| vk == VK_RMENU || vk == VK_LCONTROL;
+        assert_eq!(from_sides(sides_from(altgr)), Modifiers { option: true, ..Modifiers::NONE });
+        let mut state = HookState::default();
+        state.feed(key(VK_RMENU, true), F18_ONLY);
+        assert!(!state.reconcile(sides_from(altgr), |_| true), "an Alt hold with AltGr stays as it is");
+        let mut real = HookState::default();
+        real.feed(key(VK_LCONTROL, true), F18_ONLY);
+        real.feed(key(VK_RMENU, true), F18_ONLY);
+        assert!(!real.reconcile(sides_from(altgr), |_| true), "a Left Control the hook saw is kept");
     }
 
     #[test]
