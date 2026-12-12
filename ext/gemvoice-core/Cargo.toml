@@ -36,6 +36,14 @@ name = "gemvoice-win-clipboard"
 path = "src/bin/win_clipboard.rs"
 required-features = ["test-hooks"]
 
+# Self test on real apps: one case per run against a window the tester
+# opened, through the engine (injected WAV, the app's own key) or the
+# delivery, on a test clipboard; holds and puts back the user's clipboard.
+[[bin]]
+name = "gemvoice-win-selftest"
+path = "src/bin/win_selftest.rs"
+required-features = ["test-hooks"]
+
 [features]
 # Test-only seams: an injected audio source, a pinned insertion target,
 # simulated hotkey events and a loopback-only API base URL. Never in a
