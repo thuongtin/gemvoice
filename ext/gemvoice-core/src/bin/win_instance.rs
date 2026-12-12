@@ -7,6 +7,13 @@
 //! start its engine and its key hook) and each show request it hears.
 //!
 //! gemvoice-win-instance --out <dir>
+//! gemvoice-win-instance --hold-app <dir> [--secs 60]
+//!
+//! `--hold-app` holds the app's own lock and hears its show requests,
+//! recording them in `<dir>/holder.txt`, for up to `--secs` or until
+//! `<dir>/holder.quit` exists, so a packaged `GemVoice.exe` can be seen to
+//! stop before it starts anything. It refuses when an instance holds the
+//! lock already.
 //!
 //! Cases: N simultaneous starts, a reopen while the instance runs, a login
 //! start while it runs, a reopen after it quit, a start after it was killed.
@@ -126,8 +133,39 @@ mod windows_main {
         lines.iter().filter(|l| *l == line).count()
     }
 
+    /// Holds the app's lock as a running GemVoice would, without its engine.
+    fn hold_app(dir: &Path, secs: u64) -> ExitCode {
+        let file = dir.join("holder.txt");
+        let note = move |line: &str| {
+            use std::io::Write;
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&file) {
+                let _ = writeln!(f, "{line}");
+            }
+        };
+        let names = Names::app();
+        let (found, lock) = instance::claim(&names);
+        if found != instance::Found::Created {
+            note(&format!("refused {found:?}"));
+            return ExitCode::FAILURE;
+        }
+        let shows = note.clone();
+        let listening = instance::listen(&names, move || shows("show"));
+        note(&format!("holding listening={listening}"));
+        let quit = dir.join("holder.quit");
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end && !quit.exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(lock);
+        note("released");
+        ExitCode::SUCCESS
+    }
+
     pub fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().collect();
+        if let Some(dir) = arg("--hold-app") {
+            return hold_app(Path::new(&dir), arg("--secs").and_then(|s| s.parse().ok()).unwrap_or(60));
+        }
         if let (Some(tag), Some(dir)) = (arg("--child"), arg("--dir")) {
             let life = Duration::from_millis(arg("--life").and_then(|l| l.parse().ok()).unwrap_or(0));
             return child(Path::new(&dir), &tag, args.iter().any(|a| a == "--login"), life);

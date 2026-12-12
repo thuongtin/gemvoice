@@ -190,7 +190,7 @@ function Sidebar() {
 function StatusLine(props: { ok: boolean; text: string; tone?: "rec" }) {
   return (
     <View class="flex-row items-start gap-2">
-      <View class="h-[18px] justify-center">
+      <View class="h-5 justify-center">
         <Dot tone={props.tone ?? (props.ok ? "gem" : "amber")} />
       </View>
       <Text testID="status-line" class="flex-1 text-[13px] leading-normal text-ink">
