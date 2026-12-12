@@ -157,7 +157,10 @@ fn run_lease(
         journal.write(saved, target);
         if set(target) {
             let _ = lease.recv();
-            set(saved);
+            // A failed restore keeps the note so the next start retries it.
+            if !set(saved) {
+                return;
+            }
         }
         journal.clear();
     }
@@ -288,6 +291,28 @@ mod tests {
         drop(tx);
         run_lease(30, rx, &journal, || panic!("never read"), |_| panic!("never set"));
         assert_eq!(std::fs::read_to_string(dir.path().join("duck.txt")).unwrap(), "80 24");
+    }
+
+    #[test]
+    fn a_failed_restore_after_a_duck_keeps_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::at(dir.path().join("duck.txt"));
+        let (tx, rx) = mpsc::channel::<()>();
+        let mut lease = Some(tx);
+        let mut calls = 0;
+        run_lease(
+            30,
+            rx,
+            &journal,
+            || Some(80),
+            |_| {
+                calls += 1;
+                lease.take();
+                calls == 1
+            },
+        );
+        assert_eq!(calls, 2);
+        assert!(journal.pending());
     }
 
     #[test]

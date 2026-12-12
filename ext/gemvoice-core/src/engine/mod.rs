@@ -102,11 +102,48 @@ struct Shared {
     file_cancel: Mutex<Arc<AtomicBool>>,
     /// One client (and so one TLS connection pool) for every request; it is
     /// rebuilt only after the key changes or is rejected.
-    client: Mutex<Option<Arc<Client>>>,
+    client: Mutex<Option<CachedClient>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How long a resolved key is trusted before the Keychain is read again.
+const KEY_RECHECK: Duration = Duration::from_secs(30);
+
+/// A pooled client with the key it was built from.
+struct CachedClient {
+    client: Arc<Client>,
+    secret: String,
+    checked: Instant,
+}
+
+/// Returns the cached client while its key is fresh or unchanged, and builds
+/// a new one (a new connection pool) when the key changed or none is cached.
+fn refresh_client(
+    slot: &mut Option<CachedClient>,
+    now: Instant,
+    resolve: impl FnOnce() -> Option<String>,
+) -> Result<Arc<Client>, GeminiError> {
+    if let Some(cached) = slot.as_ref()
+        && now.saturating_duration_since(cached.checked) < KEY_RECHECK
+    {
+        return Ok(cached.client.clone());
+    }
+    let Some(secret) = resolve() else {
+        *slot = None;
+        return Err(GeminiError::MissingKey);
+    };
+    if let Some(cached) = slot.as_mut()
+        && cached.secret == secret
+    {
+        cached.checked = now;
+        return Ok(cached.client.clone());
+    }
+    let client = Arc::new(Client::new(secret.clone(), ClientConfig::default())?);
+    *slot = Some(CachedClient { client: client.clone(), secret, checked: now });
+    Ok(client)
 }
 
 impl Shared {
@@ -137,16 +174,10 @@ impl Shared {
         lock(&self.data).settings.clone()
     }
 
-    /// The shared client, resolving the key only when none is cached.
+    /// The shared client. The key is read again after `KEY_RECHECK`, so a
+    /// key saved from another instance or the CLI is picked up.
     fn client(&self) -> Result<Arc<Client>, GeminiError> {
-        let mut slot = lock(&self.client);
-        if let Some(client) = slot.as_ref() {
-            return Ok(client.clone());
-        }
-        let key = keychain::resolve().ok_or(GeminiError::MissingKey)?;
-        let client = Arc::new(Client::new(key.secret, ClientConfig::default())?);
-        *slot = Some(client.clone());
-        Ok(client)
+        refresh_client(&mut lock(&self.client), Instant::now(), || keychain::resolve().map(|key| key.secret))
     }
 
     /// Forgets the cached client so the next request reads the key again.
@@ -632,5 +663,45 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.shutdown(Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh(slot: &mut Option<CachedClient>, now: Instant, key: &str) -> Arc<Client> {
+        refresh_client(slot, now, || Some(key.to_string())).unwrap()
+    }
+
+    #[test]
+    fn a_fresh_client_is_reused_without_reading_the_key() {
+        let mut slot = None;
+        let start = Instant::now();
+        let first = fresh(&mut slot, start, "k1");
+        let again = refresh_client(&mut slot, start + Duration::from_secs(1), || panic!("no read")).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+    }
+
+    #[test]
+    fn an_unchanged_key_keeps_the_connection_after_the_recheck() {
+        let mut slot = None;
+        let start = Instant::now();
+        let first = fresh(&mut slot, start, "k1");
+        let later = fresh(&mut slot, start + KEY_RECHECK + Duration::from_secs(1), "k1");
+        assert!(Arc::ptr_eq(&first, &later));
+    }
+
+    #[test]
+    fn a_rotated_key_builds_a_new_client_and_a_removed_key_fails() {
+        let mut slot = None;
+        let start = Instant::now();
+        let first = fresh(&mut slot, start, "k1");
+        let due = start + KEY_RECHECK + Duration::from_secs(1);
+        let second = fresh(&mut slot, due, "k2");
+        assert!(!Arc::ptr_eq(&first, &second));
+        let gone = refresh_client(&mut slot, due + KEY_RECHECK + Duration::from_secs(1), || None);
+        assert!(matches!(gone, Err(GeminiError::MissingKey)));
+        assert!(slot.is_none());
     }
 }
