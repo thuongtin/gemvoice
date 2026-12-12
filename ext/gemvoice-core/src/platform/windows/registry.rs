@@ -1,6 +1,7 @@
 //! Reading and writing string values of the registry, for the microphone
-//! privacy switches (read only) and the opt-in `Run` entry of launch at
-//! login (the only value GemVoice writes).
+//! privacy switches (read only), the opt-in `Run` entry of launch at login,
+//! and the uninstall entry of an installed copy (kept in step with the app,
+//! removed by the cleanup of `--uninstall`).
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{

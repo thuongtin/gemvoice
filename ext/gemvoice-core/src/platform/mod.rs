@@ -38,6 +38,9 @@ pub mod clipboard;
 #[path = "windows/clipboard_policy.rs"]
 pub mod clipboard_policy;
 #[cfg(windows)]
+#[path = "windows/diagnostics.rs"]
+pub mod diagnostics;
+#[cfg(windows)]
 #[path = "windows/endpoint.rs"]
 pub mod endpoint;
 #[cfg(windows)]
@@ -82,6 +85,9 @@ pub mod terminate;
 #[cfg(windows)]
 #[path = "windows/uia.rs"]
 mod uia;
+#[cfg(windows)]
+#[path = "windows/uninstall.rs"]
+pub mod uninstall;
 #[cfg(windows)]
 #[path = "windows/volume.rs"]
 pub mod volume;

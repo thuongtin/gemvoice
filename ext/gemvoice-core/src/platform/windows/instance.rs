@@ -27,7 +27,11 @@ use windows_sys::Win32::Security::{
     TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetMessageW,
     GetWindowThreadProcessId, HWND_MESSAGE, MSG, RegisterClassW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_APP,
@@ -360,6 +364,104 @@ pub fn quit_running(names: &Names) -> bool {
     answer as isize == QUITTING
 }
 
+/// What asking the copy of the app that runs from one program file to quit came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopyQuit {
+    /// No instance of the app runs.
+    NotRunning,
+    /// The instance runs from another program file (another copy): not asked.
+    Elsewhere,
+    /// It was asked and ended.
+    Quit,
+    /// It was asked (or could not be checked, or runs where it cannot be
+    /// asked, such as another session) and still runs.
+    StillRunning,
+}
+
+/// Whether two program paths name the same file (Windows paths ignore case).
+pub fn same_program(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// The program file of process `pid`, when it can be read.
+fn program_of(pid: u32) -> Option<(HANDLE, String)> {
+    // SAFETY: a limited query handle, closed by the caller; the buffer
+    // length is passed in and out in characters.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut buffer = [0u16; 1024];
+        let mut len = buffer.len() as u32;
+        if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut len) == 0 {
+            CloseHandle(process);
+            return None;
+        }
+        Some((process, String::from_utf16_lossy(&buffer[..len as usize])))
+    }
+}
+
+/// The other processes (any session, this one excluded) that run `exe`.
+fn copies_of(exe: &str) -> Vec<u32> {
+    let mut pids = vec![0u32; 4096];
+    let mut bytes = 0u32;
+    // SAFETY: the buffer length is passed in bytes; `bytes` is a valid out pointer.
+    let listed = unsafe { K32EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut bytes) };
+    if listed == 0 {
+        return Vec::new();
+    }
+    pids.truncate(bytes as usize / 4);
+    let own = std::process::id();
+    pids.into_iter()
+        .filter(|&pid| pid != own && pid != 0)
+        .filter(|&pid| {
+            program_of(pid).is_some_and(|(process, program)| {
+                // SAFETY: opened in `program_of`.
+                unsafe { CloseHandle(process) };
+                same_program(&program, exe)
+            })
+        })
+        .collect()
+}
+
+/// Asks the instance of `names` to quit, as the installer does, but only
+/// when it runs from `exe` (another copy is left alone), and waits up to
+/// `wait` until no process runs `exe` any more. A copy in another session
+/// has no window this session can reach: it is not asked, and while it runs
+/// the result is [`CopyQuit::StillRunning`]. Never kills anything.
+pub fn quit_copy(names: &Names, exe: &std::path::Path, wait: Duration) -> CopyQuit {
+    let deadline = Instant::now() + wait;
+    let exe = exe.to_string_lossy();
+    let mut found = CopyQuit::NotRunning;
+    if let Some(window) = find(&wide(&names.class)) {
+        let mut pid = 0u32;
+        // SAFETY: a window handle and a valid out pointer.
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        let Some((process, program)) = program_of(pid) else { return CopyQuit::StillRunning };
+        // SAFETY: opened in `program_of`.
+        unsafe { CloseHandle(process) };
+        found = if same_program(&program, &exe) {
+            let mut answer = 0usize;
+            // SAFETY: a synchronous send to a window handle; `answer` is a valid out pointer.
+            unsafe { SendMessageTimeoutW(window, QUIT, 0, 0, SMTO_ABORTIFHUNG, ANSWER_WAIT_MS, &mut answer) };
+            CopyQuit::Quit
+        } else {
+            CopyQuit::Elsewhere
+        };
+    }
+    loop {
+        if copies_of(&exe).is_empty() {
+            return found;
+        }
+        if found != CopyQuit::Quit || Instant::now() >= deadline {
+            return CopyQuit::StillRunning;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,5 +551,15 @@ mod tests {
         assert!(quit_running(&names), "the quit request is answered");
         assert_eq!(quits.load(Ordering::SeqCst), 1);
         assert!(!listen(&names, || {}, || {}), "one listener per process");
+    }
+
+    #[test]
+    fn a_copy_is_asked_only_when_it_runs_from_the_same_program() {
+        let exe = r"C:\Users\A\AppData\Local\Programs\GemVoice\GemVoice.exe";
+        assert!(same_program(exe, &exe.to_ascii_uppercase()), "paths compare without case");
+        assert!(!same_program(exe, r"C:\Users\A\Downloads\GemVoice\GemVoice.exe"), "a portable copy");
+        let names = test_names("copy");
+        let this = std::env::current_exe().unwrap();
+        assert_eq!(quit_copy(&names, &this, Duration::from_millis(50)), CopyQuit::NotRunning);
     }
 }
