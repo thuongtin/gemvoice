@@ -68,6 +68,13 @@ function App() {
   Application.on("quitRequest", hide);
   // Opening the app again (Dock, Finder, Spotlight) brings the window back.
   Application.on("reopen", () => show());
+  // On Windows a second GemVoice.exe exits before it starts anything and
+  // asks this one to show its window instead.
+  if (IS_WINDOWS) {
+    void (async () => {
+      while (await GemVoice.nextShowRequest()) show();
+    })();
+  }
   const phase = computed(() => status().phase);
   effect(() => {
     const current = phase();
@@ -150,7 +157,7 @@ function Sidebar() {
         ))}
       </View>
       <View class="flex-1" />
-      <View class="gap-2.5 rounded-[10px] border border-line bg-rail-box p-3.5">
+      <View testID="status-card" class="gap-2.5 rounded-[10px] border border-line bg-rail-box p-3.5">
         <StatusLine
           ok={listening()}
           text={
@@ -178,11 +185,17 @@ function Sidebar() {
   );
 }
 
+// A long line ("Gemini key in Credential Manager", large text scaling) wraps inside the card; the
+// dot stays with its first line.
 function StatusLine(props: { ok: boolean; text: string; tone?: "rec" }) {
   return (
-    <View class="flex-row items-center gap-2">
-      <Dot tone={props.tone ?? (props.ok ? "gem" : "amber")} />
-      <Text class="text-[13px] text-ink">{props.text}</Text>
+    <View class="flex-row items-start gap-2">
+      <View class="h-[18px] justify-center">
+        <Dot tone={props.tone ?? (props.ok ? "gem" : "amber")} />
+      </View>
+      <Text testID="status-line" class="flex-1 text-[13px] leading-normal text-ink">
+        {props.text}
+      </Text>
     </View>
   );
 }

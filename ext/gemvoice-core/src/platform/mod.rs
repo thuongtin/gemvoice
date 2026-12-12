@@ -35,6 +35,9 @@ pub mod app;
 #[path = "windows/focus.rs"]
 pub mod focus;
 #[cfg(windows)]
+#[path = "windows/instance.rs"]
+pub mod instance;
+#[cfg(windows)]
 #[path = "windows/key_tap.rs"]
 pub mod key_tap;
 #[cfg(windows)]

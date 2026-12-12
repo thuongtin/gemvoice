@@ -81,10 +81,10 @@ function fakes(calls: Calls) {
   };
 }
 
-async function launch(calls: Calls, native: Record<string, unknown> = {}) {
+async function launch(calls: Calls, native: Record<string, unknown> = {}, platform: "macos" | "windows" = "macos") {
   const modules = fakes(calls);
   Object.assign(modules["gemvoice-native"], native);
-  return open("./App.tsx", { platform: "macos", width: 1100, height: 800, modules });
+  return open("./App.tsx", { platform, width: 1100, height: 800, modules });
 }
 
 describe("GemVoice", () => {
@@ -210,6 +210,41 @@ describe("GemVoice", () => {
     await app.waitUntil(() => (calls.setDockIconVisible ?? []).length > 0);
     expect(app.windowIds()).not.toContain("main");
     expect(calls.setDockIconVisible?.at(-1)).toEqual([false]);
+  });
+
+  test("on Windows a second launch shows the window of a login start", async () => {
+    const calls: Calls = {};
+    let asks = 0;
+    const app = await launch(
+      calls,
+      {
+        "GemVoice.launchedAtLogin": true,
+        // One later launch, then none: the next wait never ends.
+        "GemVoice.nextShowRequest": () => (asks++ === 0 ? Promise.resolve(true) : new Promise(() => undefined)),
+      },
+      "windows",
+    );
+    await app.waitUntil(() => app.windowIds().includes("main"));
+    expect(asks).toBe(2);
+    expect(calls.setDockIconVisible?.at(-1)).toEqual([true]);
+  });
+
+  test("the sidebar status lines stay inside their card", async () => {
+    const app = await launch(
+      {},
+      { "GemVoice.keyInfo": async () => ({ source: "keychain", masked: "AIza...wxyz" }) },
+      "windows",
+    );
+    await app.waitFor("text:Gemini key in Credential Manager");
+    const card = app.layout("id:status-card");
+    const line = app.layout("text:Gemini key in Credential Manager");
+    expect(card).not.toBeNull();
+    expect(line).not.toBeNull();
+    if (!card || !line) return;
+    // 14 pt padding and a hairline border inside the card.
+    expect(line.x + line.width).toBeLessThanOrEqual(card.x + card.width - 14);
+    expect(line.y + line.height).toBeLessThanOrEqual(card.y + card.height - 14);
+    expect(line.clipped).toBe(false);
   });
 
   test("transcribe file offers both modes", async () => {

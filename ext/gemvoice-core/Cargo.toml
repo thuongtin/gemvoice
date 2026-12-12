@@ -21,6 +21,13 @@ name = "gemvoice-win-harness"
 path = "src/bin/win_harness/main.rs"
 required-features = ["test-hooks"]
 
+# Windows single-instance harness: real processes run the app's start
+# decision under a test's own names (never the app's lock).
+[[bin]]
+name = "gemvoice-win-instance"
+path = "src/bin/win_instance.rs"
+required-features = ["test-hooks"]
+
 [features]
 # Test-only seams: an injected audio source, a pinned insertion target,
 # simulated hotkey events and a loopback-only API base URL. Never in a

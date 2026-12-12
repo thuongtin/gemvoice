@@ -8,7 +8,7 @@ mod types;
 use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 use gemvoice_core::engine::Engine;
@@ -47,6 +47,31 @@ fn read_launched_at_login() -> bool {
 #[cfg(windows)]
 fn read_launched_at_login() -> bool {
     gemvoice_core::platform::login::started_at_login()
+}
+
+/// Later launches of the app that asked this instance to show its window
+/// (Windows): at most one waits, as one show covers any number.
+static SHOW_REQUESTS: LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
+    LazyLock::new(|| async_channel::bounded(1));
+
+/// One GemVoice per user and session (Windows): a later launch of the app
+/// exits here, before an engine, a key hook, a tray icon or a log exists.
+/// Opened by the user it first has the running instance show its window;
+/// started at login it exits quietly. nsh's own tools and `nsh run` load this
+/// module too, under another program name: only `GemVoice.exe` takes part.
+#[cfg(windows)]
+fn one_instance() {
+    use gemvoice_core::platform::instance::{self, Names, Start};
+    use gemvoice_core::platform::login;
+    if !std::env::current_exe().is_ok_and(|exe| login::is_app(&exe)) {
+        return;
+    }
+    let start = instance::enter(&Names::app(), login::started_at_login(), || {
+        let _ = SHOW_REQUESTS.0.try_send(());
+    });
+    if start != Start::Run {
+        std::process::exit(0);
+    }
 }
 
 thread_local! {
@@ -413,6 +438,12 @@ impl GemVoice {
             .map_err(|e| format!("Could not change the Dock icon: {e}"))
     }
 
+    /// Resolves when a later launch of the app asks this instance to show
+    /// its window (Windows; never on macOS, where the system reopens the app).
+    pub async fn next_show_request() -> bool {
+        SHOW_REQUESTS.1.recv().await.is_ok()
+    }
+
     /// The mouse pointer in Cocoa screen coordinates (from the primary
     /// display's bottom left corner, y up), to place the HUD.
     pub fn pointer_location() -> ScreenPoint {
@@ -455,6 +486,8 @@ fn write_text(path: PathBuf, text: &str) -> Result<(), String> {
 
 #[native_module("gemvoice-native")]
 fn native(registry: &mut Registry) {
+    #[cfg(windows)]
+    one_instance();
     LAUNCHED_AT_LOGIN.get_or_init(read_launched_at_login);
     registry.module::<GemVoice>();
 }
