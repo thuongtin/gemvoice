@@ -12,9 +12,10 @@
 //! `--uninstall` asks a copy running from this program file to quit (never
 //! kills it; when it, or a copy in another session, does not end in time
 //! nothing is removed), then removes the Start menu shortcut and this copy's
-//! `Run` value. Once the process has ended, a detached `cmd` removes the
-//! program files and, only when `GemVoice.exe` is gone, the uninstall entry,
-//! so a failed cleanup can be run again from Installed apps. History, vocabulary, settings and the API
+//! `Run` value. Once the process has ended, a detached `cmd` deletes
+//! `GemVoice.exe` and, only when it is gone, the other program files, the
+//! folder and the uninstall entry, so a failed cleanup can be run again
+//! from Installed apps. History, vocabulary, settings and the API
 //! key stay unless the user chooses to remove them (`--delete-data` when
 //! quiet). `--quiet` asks nothing.
 
@@ -216,13 +217,15 @@ fn data_dir() -> Option<PathBuf> {
 /// `cmd`: expanded once, so a folder name with `%` in it stays literal.
 const FOLDER_VAR: &str = "GEMVOICE_UNINSTALL_DIR";
 
-/// The cleanup command line: after a moment, deletes the files Setup and
-/// updates put in the folder, then the folder if it is empty (nothing else
-/// in it is touched), and the entry `id` only when `GemVoice.exe` is gone.
+/// The cleanup command line: after a moment, deletes `GemVoice.exe`; only
+/// once it is gone, the rest of what Setup and updates put in the folder,
+/// the folder if it is then empty (nothing else in it is touched) and the
+/// entry `id`. A program that cannot be deleted keeps everything it needs
+/// to run the uninstall again.
 fn cleanup_script(id: &str) -> String {
     let f = format!("%{FOLDER_VAR}%");
     format!(
-        "/d /v:off /c ping -n 3 127.0.0.1 >nul & del /f /q \"{f}\\GemVoice.exe\" \"{f}\\Uninstall.exe\" & rmdir /s /q \"{f}\\nsh\" & rmdir \"{f}\" & if not exist \"{f}\\GemVoice.exe\" \"%SystemRoot%\\System32\\reg.exe\" delete \"HKCU\\{}\" /f >nul",
+        "/d /v:off /c ping -n 3 127.0.0.1 >nul & del /f /q \"{f}\\GemVoice.exe\" & if not exist \"{f}\\GemVoice.exe\" (del /f /q \"{f}\\Uninstall.exe\" & rmdir /s /q \"{f}\\nsh\" & rmdir \"{f}\" & \"%SystemRoot%\\System32\\reg.exe\" delete \"HKCU\\{}\" /f >nul)",
         key(id)
     )
 }
@@ -377,19 +380,18 @@ mod tests {
     }
 
     #[test]
-    fn the_cleanup_keeps_the_folder_literal_and_the_entry_until_the_program_is_gone() {
+    fn the_cleanup_keeps_the_folder_literal_and_everything_until_the_program_is_gone() {
         let script = cleanup_script("com.thuongtin.gemvoice");
         assert!(!script.contains(r"C:\"), "the folder never enters the command text");
         assert!(script.contains("/v:off"), "no delayed expansion of `!`");
-        let entry = script.find("reg.exe").unwrap();
-        assert!(script.find("rmdir").unwrap() < entry, "the entry goes after the files");
-        assert!(
-            script[..entry]
-                .ends_with(r#"if not exist "%GEMVOICE_UNINSTALL_DIR%\GemVoice.exe" "%SystemRoot%\System32\"#),
-            "and only when the program is gone"
-        );
+        let gate = r#"del /f /q "%GEMVOICE_UNINSTALL_DIR%\GemVoice.exe" & if not exist "%GEMVOICE_UNINSTALL_DIR%\GemVoice.exe" ("#;
+        let guarded = script.find(gate).expect("the program goes first, the rest only once it is gone") + gate.len();
+        for later in ["Uninstall.exe", "rmdir", "reg.exe"] {
+            assert!(script.find(later).unwrap() > guarded, "{later} waits for the program");
+        }
+        assert!(script.rfind("rmdir").unwrap() < script.find("reg.exe").unwrap(), "the entry goes after the files");
         assert!(script.ends_with(
-            r#"delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.thuongtin.gemvoice" /f >nul"#
+            r#"delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.thuongtin.gemvoice" /f >nul)"#
         ));
     }
 
