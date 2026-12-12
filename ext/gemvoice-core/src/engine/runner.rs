@@ -131,8 +131,8 @@ impl Runner {
     fn handle(&mut self, command: Command) {
         match command {
             Command::Key(input, at) => self.key(input, at),
-            Command::TapInterrupted => {
-                self.matcher = Matcher::new(self.matcher.hotkey());
+            Command::TapInterrupted(flags) => {
+                self.matcher.interrupt(flags);
                 if self.capture.is_some() {
                     self.capture = Some(Capture::default());
                 }

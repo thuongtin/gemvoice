@@ -255,6 +255,13 @@ impl Matcher {
         self.held
     }
 
+    /// Reconcile lost edges with the current session. A modifier that
+    /// survived a tap gap cannot be a new standalone press on release.
+    pub fn interrupt(&mut self, current: Modifiers) {
+        self.held = false;
+        self.spoiled = self.hotkey.key_code.is_none() && current.intersects(self.hotkey.modifiers);
+    }
+
     /// Changes the hotkey; a held one is released first.
     pub fn set_hotkey(&mut self, hotkey: Hotkey) -> Option<HotkeyEvent> {
         self.hotkey = hotkey;

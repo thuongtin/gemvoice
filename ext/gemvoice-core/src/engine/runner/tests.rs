@@ -213,7 +213,7 @@ fn tap_gap_revokes_only_hold_and_allows_a_new_press_without_a_release() {
         if opened {
             f.deliver(req, true);
         }
-        f.runner.handle(Command::TapInterrupted);
+        f.runner.handle(Command::TapInterrupted(Modifiers::NONE));
         assert!(cancelled.load(Ordering::Acquire));
         assert_eq!(f.view().phase, Phase::Idle);
         assert!((f.audio)().is_none());
@@ -227,7 +227,7 @@ fn tap_gap_revokes_only_hold_and_allows_a_new_press_without_a_release() {
         } else {
             f.runner.handle(Command::Start);
         }
-        f.runner.handle(Command::TapInterrupted);
+        f.runner.handle(Command::TapInterrupted(Modifiers::NONE));
         assert_eq!(f.view().phase, Phase::Recording);
         assert!(!f.runner.matcher.is_held());
     }
@@ -335,4 +335,29 @@ fn a_fresh_preflight_needs_no_worker_and_a_cold_one_reports_missing_key() {
         Some(super::super::CachedClient { client: client.clone(), secret: "test".into(), checked: Instant::now() });
     let cached = shared.preflight_with(&token, || panic!("no read")).unwrap();
     assert!(Arc::ptr_eq(&client, &cached));
+}
+
+#[test]
+fn interrupted_modifier_chord_must_fully_release_before_a_real_tap() {
+    let option = Modifiers { option: true, ..Modifiers::NONE };
+    let chord = Modifiers { shift: true, ..option };
+    for mode in [HotkeyMode::Toggle, HotkeyMode::Hold] {
+        for interrupted in [chord, option] {
+            let mut f = Fixture::new();
+            lock(&f.runner.shared.data).settings.hotkey_mode = mode;
+            f.runner.matcher = Matcher::new(crate::hotkey::Hotkey { key_code: None, modifiers: option });
+            let flags = |modifiers| KeyInput::Flags { modifiers };
+            f.key(flags(chord));
+            f.runner.handle(Command::TapInterrupted(interrupted));
+            f.key(flags(option));
+            assert_eq!(f.view().phase, Phase::Idle);
+            f.key(flags(Modifiers::NONE));
+            assert_eq!(f.view().phase, Phase::Idle);
+            f.key(flags(option));
+            if mode == HotkeyMode::Toggle {
+                f.key(flags(Modifiers::NONE));
+            }
+            assert_eq!(f.view().phase, Phase::Recording);
+        }
+    }
 }

@@ -5,8 +5,6 @@ use serde_json::{Value, json};
 
 use super::Data;
 use crate::debug_log;
-use crate::platform::audio::list_inputs;
-use crate::platform::permissions;
 use crate::settings::Settings;
 
 /// The settings as logged: every field (none is secret) plus the hotkey label.
@@ -16,11 +14,6 @@ pub(super) fn settings_summary(settings: &Settings) -> Value {
         map.insert("hotkey_label".into(), Value::String(settings.hotkey.label()));
     }
     value
-}
-
-fn os_version() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 /// Starts the log for the data in `dir` and records how the app starts.
@@ -44,14 +37,4 @@ pub(super) fn startup(dir: &std::path::Path, data: &Data) {
             "vocabulary_total": data.vocabulary.entries.len(),
         }),
     );
-    let _ = std::thread::Builder::new().name("gemvoice-diagnostics".into()).spawn(|| {
-        debug_log::event(
-            "app.platform",
-            json!({
-                "os": os_version(),
-                "permissions": permissions::check(),
-                "microphone_count": list_inputs().len(),
-            }),
-        );
-    });
 }

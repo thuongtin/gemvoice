@@ -100,14 +100,14 @@ fn start_pump(state: Signal<Status>) {
 }
 
 /// Whether the status moves on its own, so the meter timer must run.
-fn meter_needed(phase: &str, monitoring: bool) -> bool {
-    phase == "recording" || monitoring
+fn meter_needed(phase: &str, monitoring: bool, opened: bool) -> bool {
+    if phase == "recording" { opened } else { monitoring }
 }
 
 /// Starts or stops the meter timer to match the status. Called from the
 /// change listener, never from inside the tick itself.
 fn sync_meter(state: Signal<Status>) {
-    let needed = state.with(|s| meter_needed(&s.phase, s.monitoring));
+    let needed = state.with(|s| meter_needed(&s.phase, s.monitoring, s.device.is_some()));
     METER.with(|m| {
         let mut meter = m.borrow_mut();
         match (needed, meter.is_some()) {
@@ -123,7 +123,7 @@ fn sync_meter(state: Signal<Status>) {
 fn refresh(state: Signal<Status>, tick: bool) {
     let engine = engine();
     let (version, active, moving) =
-        state.with(|s| (s.version as u64, s.key_tap_active, meter_needed(&s.phase, s.monitoring)));
+        state.with(|s| (s.version as u64, s.key_tap_active, meter_needed(&s.phase, s.monitoring, s.device.is_some())));
     if version == engine.version() && active == engine.key_tap_active() {
         if !tick || !moving {
             return;
@@ -447,10 +447,12 @@ mod tests {
 
     #[test]
     fn the_meter_runs_only_while_something_moves() {
-        assert!(meter_needed("recording", false));
-        assert!(meter_needed("idle", true));
+        assert!(!meter_needed("recording", false, false));
+        assert!(!meter_needed("recording", true, false));
+        assert!(meter_needed("recording", false, true));
+        assert!(meter_needed("idle", true, false));
         for phase in ["idle", "transcribing", "pasting", "cancelling", "error"] {
-            assert!(!meter_needed(phase, false), "{phase}");
+            assert!(!meter_needed(phase, false, true), "{phase}");
         }
     }
 }

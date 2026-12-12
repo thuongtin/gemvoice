@@ -41,7 +41,7 @@ use crate::vocab::{ImportSummary, MAX_TERMS, VocabEntry, VocabSource, Vocabulary
 /// Messages for the dictation thread.
 enum Command {
     Key(KeyInput, Instant),
-    TapInterrupted,
+    TapInterrupted(crate::hotkey::Modifiers),
     Opened { session: u64, result: Result<audio::Opened, String> },
     MissingKey(u64),
     MonitorFailed(Arc<AtomicBool>, String),
@@ -415,8 +415,8 @@ impl Engine {
             Arc::new(move || tap_shared.notify()),
             {
                 let tx = tx.clone();
-                Arc::new(move || {
-                    let _ = tx.send(Command::TapInterrupted);
+                Arc::new(move |flags| {
+                    let _ = tx.send(Command::TapInterrupted(flags));
                 })
             },
         );

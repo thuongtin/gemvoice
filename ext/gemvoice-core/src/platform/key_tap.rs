@@ -23,6 +23,7 @@ use core_graphics::event::{
     EventField,
 };
 
+use core_graphics::event_source::CGEventSourceStateID;
 use serde_json::json;
 
 use super::SYNTHETIC_EVENT_MARK;
@@ -40,7 +41,15 @@ const WATCHDOG: Duration = Duration::from_secs(5);
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
+    fn CGEventSourceFlagsState(state: CGEventSourceStateID) -> u64;
     fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
+}
+
+pub type GapSink = Arc<dyn Fn(Modifiers) + Send + Sync>;
+
+fn session_modifiers() -> Modifiers {
+    // SAFETY: querying an aggregate session state has no pointer arguments.
+    Modifiers::from_cg_flags(unsafe { CGEventSourceFlagsState(CGEventSourceStateID::CombinedSessionState) })
 }
 
 /// Delay before the next attempt to create a tap that could not be created.
@@ -88,7 +97,7 @@ impl std::fmt::Debug for KeyTap {
 impl KeyTap {
     /// Starts listening; `sink` runs on the tap thread and must be quick.
     /// `changed` runs when the tap becomes (in)active.
-    pub fn start(sink: KeySink, changed: ChangeSink, interrupted: ChangeSink) -> KeyTap {
+    pub fn start(sink: KeySink, changed: ChangeSink, interrupted: GapSink) -> KeyTap {
         let control = Arc::new(Control {
             stop: AtomicBool::new(false),
             active: AtomicBool::new(false),
@@ -150,7 +159,7 @@ fn to_input(kind: CGEventType, event: &CGEvent) -> Option<KeyInput> {
     }
 }
 
-fn run(sink: &KeySink, changed: &ChangeSink, interrupted: &ChangeSink, control: &Control) {
+fn run(sink: &KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Control) {
     let mut failures: u32 = 0;
     while !control.stop.load(Ordering::Relaxed) {
         let disabled = Arc::new(AtomicBool::new(false));
@@ -198,6 +207,7 @@ fn run(sink: &KeySink, changed: &ChangeSink, interrupted: &ChangeSink, control: 
         run_loop.add_source(&source, unsafe { kCFRunLoopCommonModes });
         *control.run_loop.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run_loop.clone());
         tap.enable();
+        interrupted(session_modifiers());
         control.set_active(true, changed);
         debug_log::event("keytap.active", json!({ "after_failures": failures }));
         failures = 0;
@@ -213,8 +223,8 @@ fn run(sink: &KeySink, changed: &ChangeSink, interrupted: &ChangeSink, control: 
                 continue;
             }
             // The release edge may have been lost even if re-enabling succeeds.
-            interrupted();
             tap.enable();
+            interrupted(session_modifiers());
             if enabled() {
                 debug_log::event("keytap.reenabled", json!({ "notified": notified }));
             } else {
