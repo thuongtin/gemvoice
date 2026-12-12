@@ -10,9 +10,12 @@
 //!     [--copy-during] [--cancel] [--clipboard-off]
 //! ```
 //! `hold-clipboard` saves the user's clipboard (refusing to run when it
-//! cannot be saved exactly), writes `held.json` and waits for a `release`
-//! file in `--out`; then it puts the clipboard back and writes
-//! `restored.json`. The clipboard stays in memory only.
+//! cannot be saved exactly, a format that renders no data included), writes
+//! `held.json` and waits for a `release` file in `--out`; then it puts the
+//! clipboard back and writes `restored.json`. The clipboard stays in memory
+//! only. `shot` refuses to run unless that hold is active in the same `--out`.
+//! Reports and output give the text of a case as counts only, and stuck keys
+//! as a count, never which keys.
 //!
 //! `shot` with `--wav` starts the engine on a throwaway `GEMVOICE_DATA_DIR`
 //! with the WAV injected as the microphone; the Gemini key is the one the
@@ -178,14 +181,26 @@ mod windows_main {
         unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) }
     }
 
-    /// Modifier keys Windows still sees down (a stuck key after a paste).
-    fn keys_down() -> Vec<&'static str> {
-        [(0x10, "shift"), (0x11, "ctrl"), (0x12, "alt"), (0x5B, "lwin"), (0x5C, "rwin"), (0x56, "v")]
+    /// How many of the paste's keys (Shift, Ctrl, Alt, Windows, V) Windows
+    /// still sees down: a stuck key after a paste. Only the count is kept,
+    /// never which keys.
+    fn keys_down() -> usize {
+        [0x10, 0x11, 0x12, 0x5B, 0x5C, 0x56]
             .into_iter()
             // SAFETY: a plain virtual-key query.
-            .filter(|(vk, _)| unsafe { GetAsyncKeyState(*vk) } as u16 & 0x8000 != 0)
-            .map(|(_, name)| name)
-            .collect()
+            .filter(|vk| unsafe { GetAsyncKeyState(*vk) } as u16 & 0x8000 != 0)
+            .count()
+    }
+
+    /// The text of a case as counts only, never the text itself.
+    fn text_summary(text: Option<&str>) -> Value {
+        text.map_or(Value::Null, |t| json!({ "chars": t.chars().count(), "words": t.split_whitespace().count() }))
+    }
+
+    /// Whether a `hold-clipboard` for `out` holds the user's clipboard now
+    /// (saved, not yet released or restored).
+    fn clipboard_held(out: &Path) -> bool {
+        out.join("held.json").exists() && !out.join("release").exists() && !out.join("restored.json").exists()
     }
 
     fn load_clip(path: &Path) -> Result<(Vec<f32>, u32), String> {
@@ -226,7 +241,14 @@ mod windows_main {
 
     fn hold_clipboard(out: &Path) -> ExitCode {
         let users = match clipboard::read_snapshot() {
-            Ok(users) => users,
+            Ok(users) if users.unrendered() == 0 => users,
+            Ok(users) => {
+                eprintln!(
+                    "{} clipboard format(s) gave no data and could not be saved; nothing was run",
+                    users.unrendered()
+                );
+                return ExitCode::FAILURE;
+            }
             Err(why) => {
                 eprintln!("the clipboard cannot be saved exactly ({why:?}); nothing was run");
                 return ExitCode::FAILURE;
@@ -403,6 +425,12 @@ mod windows_main {
             eprintln!("shot needs --name and --target");
             return ExitCode::FAILURE;
         };
+        // A shot replaces the clipboard with test data: only while
+        // hold-clipboard keeps the user's own clipboard safe.
+        if !clipboard_held(out) {
+            eprintln!("run hold-clipboard --out {} first; nothing was run", out.display());
+            return ExitCode::FAILURE;
+        }
         let move_to = arg("--move-to").as_deref().and_then(hwnd);
         let started = Instant::now();
         let before = put(&test_clipboard(&name));
@@ -438,7 +466,7 @@ mod windows_main {
                     result["phase"] = json!(d.phase);
                     result["error"] = json!(d.error);
                     result["message"] = json!(d.message);
-                    result["transcript"] = json!(d.transcript);
+                    result["transcript"] = text_summary(d.transcript.as_deref());
                     result["outcome"] = d.outcome.unwrap_or(Value::Null);
                     result["hold_ms"] = json!(d.hold_ms);
                     result["release_to_idle_ms"] = json!(d.release_to_idle_ms);
@@ -455,7 +483,7 @@ mod windows_main {
             let outcome = direct(&text, move_to, theirs.clone(), flag("--cancel"));
             result["mode"] = json!("direct delivery");
             result["outcome"] = json!(outcome);
-            result["transcript"] = json!(text);
+            result["transcript"] = text_summary(Some(&text));
         }
         // Past the restore delay (500 ms, 3 s for a remote desktop target).
         std::thread::sleep(Duration::from_millis(3600));
