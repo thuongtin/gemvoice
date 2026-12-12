@@ -393,6 +393,9 @@ impl Engine {
             vocabulary: store.load_vocabulary(),
         };
         diag::startup(store.dir(), &data);
+        // Counts and codes that tell an end without a word apart (see the module).
+        #[cfg(windows)]
+        crate::platform::diagnostics::start();
         let shared = Arc::new(Shared {
             store,
             data: Mutex::new(data),

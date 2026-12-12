@@ -565,6 +565,10 @@ fn run(sink: KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Con
         // SAFETY: set by this thread above.
         unsafe { UnhookWinEvent(foreground) };
     }
+    // Thread ids are reused system-wide once a thread ends: a later
+    // `request_stop` (Drop after an explicit stop) must not post WM_QUIT to
+    // whatever thread, in any process, gets this id next.
+    control.thread_id.store(0, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -612,5 +616,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(tap.stopped());
+        assert_eq!(tap.control.thread_id.load(Ordering::Acquire), 0, "no id of an ended thread is kept");
     }
 }

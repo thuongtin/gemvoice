@@ -38,6 +38,9 @@ pub mod clipboard;
 #[path = "windows/clipboard_policy.rs"]
 pub mod clipboard_policy;
 #[cfg(windows)]
+#[path = "windows/diagnostics.rs"]
+pub mod diagnostics;
+#[cfg(windows)]
 #[path = "windows/endpoint.rs"]
 pub mod endpoint;
 #[cfg(windows)]

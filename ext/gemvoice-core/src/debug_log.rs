@@ -80,6 +80,16 @@ pub fn event(name: &str, fields: Value) {
     logger.write(&line(name, fields, SystemTime::now()));
 }
 
+/// Appends one event unless the log is busy right now: for places that must
+/// never wait (a crash, the process exiting, a panic while logging).
+pub fn try_event(name: &str, fields: Value) -> bool {
+    let Some(mutex) = LOGGER.get() else { return false };
+    let Ok(mut guard) = mutex.try_lock() else { return false };
+    let Some(logger) = guard.as_mut().filter(|l| l.enabled) else { return false };
+    logger.write(&line(name, fields, SystemTime::now()));
+    true
+}
+
 /// Number of words in `text`, for logging a transcript's size without it.
 pub fn word_count(text: &str) -> usize {
     text.split_whitespace().count()
@@ -174,14 +184,8 @@ fn install_panic_hook() {
             // private values, and the location is enough to find the bug.
             let location = info.location().map(|l| format!("{}:{}", l.file(), l.line()));
             let thread = std::thread::current().name().map(str::to_owned);
-            // `try_lock` semantics: a panic while logging must not deadlock.
-            if let Some(mutex) = LOGGER.get()
-                && let Ok(mut guard) = mutex.try_lock()
-                && let Some(logger) = guard.as_mut().filter(|l| l.enabled)
-            {
-                let fields = serde_json::json!({ "location": location, "thread": thread });
-                logger.write(&line("panic", fields, SystemTime::now()));
-            }
+            // A panic while logging must not deadlock.
+            try_event("panic", serde_json::json!({ "location": location, "thread": thread }));
             previous(info);
         }));
     });
