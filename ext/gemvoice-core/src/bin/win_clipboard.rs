@@ -38,8 +38,10 @@ mod windows_main {
 
     use gemvoice_core::platform::clipboard::{self, Snapshot};
     use gemvoice_core::platform::focus;
+    use gemvoice_core::platform::key_tap::KeyTap;
     use gemvoice_core::platform::paste::{self, PasteOutcome};
     use serde_json::{Value, json};
+    use std::sync::Arc;
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -286,6 +288,9 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
         let _ = std::fs::write(&page, PAGE);
         let mut run = Run { cases: Vec::new(), failed: 0 };
         let started = Instant::now();
+        // The app's key hook, listening only (its events are dropped), to see
+        // it reinstalled as the harness brings windows to the front.
+        let tap = KeyTap::start(Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|_| {}));
 
         let mut opened = Vec::new();
         for field in ["a", "b", "c"] {
@@ -402,6 +407,13 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
             );
         }
 
+        let rearms = tap.foreground_rearms();
+        run.case(
+            "H the key hook is reinstalled when the foreground window changes",
+            tap.is_active() && rearms >= 4,
+            json!({ "foreground_rearms": rearms, "active": tap.is_active() }),
+        );
+        drop(tap);
         for window in &opened {
             // SAFETY: closing the harness's own Edge windows.
             unsafe { PostMessageW(*window, WM_CLOSE, 0, 0) };

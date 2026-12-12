@@ -162,6 +162,8 @@ struct Control {
     active: AtomicBool,
     /// The hook thread's id, so `request_stop` can post `WM_QUIT`; 0 until known.
     thread_id: AtomicU32,
+    /// Reinstalls after a foreground change (and its settle), for the harness.
+    foreground_rearms: std::sync::atomic::AtomicU64,
 }
 
 impl Control {
@@ -326,8 +328,12 @@ impl std::fmt::Debug for KeyTap {
 impl KeyTap {
     /// Starts listening; `sink` runs on the hook thread and must be quick.
     pub fn start(sink: KeySink, changed: ChangeSink, interrupted: GapSink) -> KeyTap {
-        let control =
-            Arc::new(Control { stop: AtomicBool::new(false), active: AtomicBool::new(false), thread_id: 0.into() });
+        let control = Arc::new(Control {
+            stop: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            thread_id: 0.into(),
+            foreground_rearms: 0.into(),
+        });
         let thread_control = control.clone();
         let thread = std::thread::Builder::new()
             .name("gemvoice-keyhook".into())
@@ -339,6 +345,12 @@ impl KeyTap {
     /// Whether the keyboard hook is installed.
     pub fn is_active(&self) -> bool {
         self.control.active.load(Ordering::Relaxed)
+    }
+
+    /// How many times the hooks were reinstalled because the foreground
+    /// window changed (each change and its 1.5 s settle count).
+    pub fn foreground_rearms(&self) -> u64 {
+        self.control.foreground_rearms.load(Ordering::Relaxed)
     }
 
     pub(crate) fn request_stop(&self) {
@@ -464,6 +476,9 @@ fn run(sink: KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Con
             let installed = fresh.is_some();
             if let Some(fresh) = fresh {
                 *hooks = fresh;
+            }
+            if installed && reason != Rearm::Watchdog {
+                control.foreground_rearms.fetch_add(1, Ordering::Relaxed);
             }
             if log.record(installed) {
                 debug_log::event(
