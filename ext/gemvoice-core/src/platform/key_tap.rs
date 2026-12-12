@@ -155,14 +155,12 @@ fn to_input(kind: CGEventType, event: &CGEvent) -> Option<KeyInput> {
         }
         CGEventType::KeyUp => Some(KeyInput::Up { code, modifiers }),
         CGEventType::FlagsChanged => Some(KeyInput::Flags { modifiers }),
-        CGEventType::LeftMouseDown
-        | CGEventType::RightMouseDown
-        | CGEventType::OtherMouseDown
-        | CGEventType::LeftMouseDragged
-        | CGEventType::RightMouseDragged
-        | CGEventType::OtherMouseDragged => {
+        CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown => {
             // Only a modified mouse gesture can spoil a modifier-only shortcut.
-            if modifiers.is_empty() { None } else { Some(KeyInput::Mouse { modifiers }) }
+            if modifiers.is_empty() { None } else { Some(KeyInput::Mouse { modifiers, drag: false }) }
+        }
+        CGEventType::LeftMouseDragged | CGEventType::RightMouseDragged | CGEventType::OtherMouseDragged => {
+            if modifiers.is_empty() { None } else { Some(KeyInput::Mouse { modifiers, drag: true }) }
         }
         _ => None,
     }

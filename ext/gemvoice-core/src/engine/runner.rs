@@ -239,11 +239,14 @@ impl Runner {
             return;
         }
         let mode = self.shared.settings().hotkey_mode;
-        // Clicking into the target field while Hold is down must not throw the
-        // dictation away; a mouse gesture only spoils a tap that has not started.
-        if matches!(input, KeyInput::Mouse { .. })
+        // Clicking into the target field while this Hold press is recording
+        // must not throw the dictation away. A drag (Option-drag in Finder)
+        // still cancels it, and a click still disarms a press that did not
+        // start the recording (menu bar start) so its release stops nothing.
+        if matches!(input, KeyInput::Mouse { drag: false, .. })
             && mode == HotkeyMode::Hold
-            && !matches!(phase, Phase::Idle | Phase::Error)
+            && phase == Phase::Recording
+            && self.held_session == Some(self.machine.session())
         {
             return;
         }

@@ -397,8 +397,28 @@ fn clicking_while_hold_is_down_keeps_the_dictation() {
     f.runner.matcher = Matcher::new(crate::hotkey::Hotkey::option());
     f.key(KeyInput::Flags { modifiers: option });
     assert_eq!(f.view().phase, Phase::Recording);
-    f.key(KeyInput::Mouse { modifiers: option });
+    f.key(KeyInput::Mouse { modifiers: option, drag: false });
     assert_eq!(f.view().phase, Phase::Recording);
     f.key(KeyInput::Flags { modifiers: Modifiers::NONE });
     assert_ne!(f.view().phase, Phase::Recording);
+}
+
+#[test]
+fn option_click_disarms_a_menu_bar_recording_and_option_drag_cancels_a_hold() {
+    let option = Modifiers { option: true, ..Modifiers::NONE };
+    let flags = |modifiers| KeyInput::Flags { modifiers };
+    let mut f = Fixture::new();
+    f.runner.matcher = Matcher::new(crate::hotkey::Hotkey::option());
+    f.runner.handle(Command::Start);
+    f.key(flags(option));
+    f.key(KeyInput::Mouse { modifiers: option, drag: false });
+    f.key(flags(Modifiers::NONE));
+    assert_eq!(f.view().phase, Phase::Recording);
+
+    let mut f = Fixture::new();
+    f.runner.matcher = Matcher::new(crate::hotkey::Hotkey::option());
+    f.key(flags(option));
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.key(KeyInput::Mouse { modifiers: option, drag: true });
+    assert_eq!(f.view().phase, Phase::Idle);
 }
