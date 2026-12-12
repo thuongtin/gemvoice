@@ -88,7 +88,8 @@ function fakes(calls: Calls) {
       "GemVoice.pointerLocation": { x: 100, y: 100 },
       "GemVoice.logFolder": "/Users/test/Library/Application Support/com.thuongtin.gemvoice/logs",
       "GemVoice.openLogFolder": record("openLogFolder"),
-      "GemVoice.nextQuitRequest": () => new Promise(() => undefined),
+      // No quit request: the wait ends at once instead of pending when the test stops.
+      "GemVoice.nextQuitRequest": async () => false,
     },
   };
 }
