@@ -27,6 +27,11 @@ export function MicrophoneCard() {
           />
         ))}
       </View>
+      {microphones().length === 0 ? (
+        <Text class="text-xs leading-normal text-amber-ink">
+          No microphone found. Connect one, then press Refresh.
+        </Text>
+      ) : null}
       <View class="flex-row items-center gap-3">
         <Meter percent={live() ? meterPercent(status().level) : 0} tone={status().peakDbfs > -1 ? "rec" : "gem"} />
         <Text class="w-16 text-right text-xs text-ink-3">{live() ? decibels(status().rmsDbfs) : "off"}</Text>
@@ -86,8 +91,8 @@ export function HotkeyCard() {
         {capturing()
           ? "Press the new shortcut. Escape cancels."
           : prefs()?.hotkeyMode === "toggle"
-            ? "Press once to start recording and again to transcribe and paste."
-            : "Hold to record; release to transcribe and paste."}
+            ? `Press once to start recording and again to transcribe and ${IS_WINDOWS ? "type" : "paste"}.`
+            : `Hold to record; release to transcribe and ${IS_WINDOWS ? "type" : "paste"}.`}
       </Text>
       <View class="flex-row flex-wrap gap-2.5">
         <Btn label={capturing() ? "Cancel" : "Change shortcut"} onPress={() => GemVoice.captureHotkey(!capturing())} />

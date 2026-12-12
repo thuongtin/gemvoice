@@ -20,9 +20,9 @@ use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HWND_TOPMOST, IsWindowVisible, LWA_ALPHA,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+    GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, LWA_ALPHA, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SendMessageTimeoutW, SendMessageW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
     TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP,
     WS_VISIBLE, WS_VSCROLL,
@@ -95,14 +95,27 @@ impl Ui {
         ex & WS_EX_NOACTIVATE != 0 && ex & WS_EX_TRANSPARENT != 0 && ex & WS_EX_TOOLWINDOW != 0
     }
 
-    /// The text of one of our Edit controls.
+    /// The text of an edit control, ours or the tester's (`WM_GETTEXT`
+    /// works across processes, unlike `GetWindowTextW`).
     pub fn text(control: isize) -> String {
-        // SAFETY: our own control; the buffer has room for the NUL.
+        const WM_GETTEXT: u32 = 0x000D;
+        const WM_GETTEXTLENGTH: u32 = 0x000E;
+        let mut len = 0usize;
+        // SAFETY: plain messages with a timeout; the buffer has room for the NUL.
         unsafe {
-            let len = GetWindowTextLengthW(control as HWND).max(0) as usize;
+            SendMessageTimeoutW(control as HWND, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG, 2000, &mut len);
             let mut buffer = vec![0u16; len + 1];
-            let got = GetWindowTextW(control as HWND, buffer.as_mut_ptr(), buffer.len() as i32).max(0) as usize;
-            String::from_utf16_lossy(&buffer[..got])
+            let mut got = 0usize;
+            SendMessageTimeoutW(
+                control as HWND,
+                WM_GETTEXT,
+                buffer.len(),
+                buffer.as_mut_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                2000,
+                &mut got,
+            );
+            String::from_utf16_lossy(&buffer[..got.min(len)])
         }
     }
 

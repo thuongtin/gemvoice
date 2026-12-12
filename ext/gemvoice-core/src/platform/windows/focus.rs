@@ -89,9 +89,20 @@ fn class_name(window: isize) -> String {
     String::from_utf16_lossy(&buffer[..usize::try_from(len).unwrap_or(0)])
 }
 
+/// Whether a window class is a classic Edit or RichEdit control (Notepad's
+/// `RichEditD2DPT` too), which takes `EM_REPLACESEL` in one message.
+pub fn is_text_control(class: &str) -> bool {
+    class.eq_ignore_ascii_case("Edit") || class.to_ascii_lowercase().starts_with("richedit")
+}
+
+/// Whether `target`'s focused control is a classic text control.
+pub fn takes_replace_selection(target: &Target) -> bool {
+    is_text_control(&class_name(target.control))
+}
+
 /// Whether a window class (and its style) cannot take typed text.
 pub fn refuses_typing(class: &str, style: isize) -> bool {
-    let edit = class.eq_ignore_ascii_case("Edit") || class.to_ascii_lowercase().starts_with("richedit");
+    let edit = is_text_control(class);
     let shell = matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd");
     shell || (edit && style & ES_READONLY != 0)
 }
@@ -264,6 +275,16 @@ mod tests {
         assert!(refuses_typing("Progman", 0));
         assert!(refuses_typing("Shell_TrayWnd", 0));
         assert!(!refuses_typing("Chrome_RenderWidgetHostHWND", ES_READONLY), "the style bit means nothing elsewhere");
+    }
+
+    #[test]
+    fn classic_text_controls_are_recognized() {
+        for class in ["Edit", "RichEdit20W", "RICHEDIT50W", "RichEditD2DPT"] {
+            assert!(is_text_control(class), "{class}");
+        }
+        for class in ["Chrome_RenderWidgetHostHWND", "Windows.UI.Core.CoreWindow", "Scintilla"] {
+            assert!(!is_text_control(class), "{class}");
+        }
     }
 
     #[test]

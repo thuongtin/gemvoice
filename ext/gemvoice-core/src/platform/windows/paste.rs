@@ -3,7 +3,9 @@
 //! dictation starts; delivery takes it (so a session can insert at most
 //! once), checks that the same target still has the focus and can take
 //! typing, and only then types the text as `KEYEVENTF_UNICODE` input marked
-//! as GemVoice's own. A cancelled or failed session disarms, so a late
+//! as GemVoice's own (a classic Edit or RichEdit control, Notepad's among
+//! them, gets the text in one `EM_REPLACESEL` message instead). A
+//! cancelled or failed session disarms, so a late
 //! delivery inserts nothing. Delivery never reads or writes the clipboard;
 //! only [`copy`], run when the user presses a Copy button, writes it.
 //!
@@ -52,6 +54,8 @@ pub enum PasteOutcome {
     ReadOnly,
     /// The target runs as administrator.
     Elevated,
+    /// The focus moved while the text was being typed; the rest was not typed.
+    Interrupted,
 }
 
 /// The line shown after a dictation.
@@ -66,6 +70,7 @@ pub fn message(outcome: PasteOutcome) -> &'static str {
         PasteOutcome::TargetGone => "Not typed: that window closed. The text is in History",
         PasteOutcome::ReadOnly => "Not typed: that field is read-only. The text is in History",
         PasteOutcome::Elevated => "Not typed: that app runs as administrator. The text is in History",
+        PasteOutcome::Interrupted => "Partly typed: the focus moved. The text is in History",
     }
 }
 
@@ -148,6 +153,40 @@ pub fn unicode_events(text: &str) -> Vec<(u16, bool)> {
     text.encode_utf16().flat_map(|unit| [(unit, true), (unit, false)]).collect()
 }
 
+/// The pause after each character. Many apps (Windows 11 Notepad among
+/// them) translate a `VK_PACKET` key only when they get to it, and then
+/// read the character of the newest one: a burst types the last character
+/// over and over. Measured on Notepad: a burst and 10 to 15 ms lose
+/// characters every time, 25 ms now and then under load (`WaitForInputIdle`
+/// does not help: the text service lags behind the message loop), so 40 ms.
+const CHARACTER_PACE: Duration = Duration::from_millis(40);
+
+/// The text in pieces of one character (one or two UTF-16 units).
+pub fn characters(text: &str) -> Vec<String> {
+    text.chars().map(String::from).collect()
+}
+
+/// Types `text` one character at a time, checking before each one that
+/// `still_there` holds: when the user moves the focus mid-way, the rest is
+/// not typed. Returns how many characters went in, or `None` when `send`
+/// (Windows) refused one.
+fn type_paced(text: &str, still_there: impl Fn() -> bool, mut send: impl FnMut(&str) -> bool) -> Option<usize> {
+    let mut typed = 0;
+    for (i, piece) in characters(text).iter().enumerate() {
+        if i > 0 {
+            std::thread::sleep(CHARACTER_PACE);
+            if !still_there() {
+                return Some(typed);
+            }
+        }
+        if !send(piece) {
+            return None;
+        }
+        typed += 1;
+    }
+    Some(typed)
+}
+
 fn send_unicode(text: &str) -> bool {
     let inputs: Vec<INPUT> = unicode_events(text)
         .into_iter()
@@ -199,7 +238,20 @@ fn insert(target: Target, text: &str) -> PasteOutcome {
         if focus::capture() != Some(target) {
             return PasteOutcome::TargetChanged;
         }
-        send_unicode(text)
+        // A classic Edit or RichEdit control (Notepad) takes the whole text in
+        // one message: exact, atomic and undoable in one step.
+        if focus::takes_replace_selection(&target) {
+            return if replace_selection(target.control, text) { PasteOutcome::Pasted } else { PasteOutcome::Failed };
+        }
+        let total = text.chars().count();
+        match type_paced(text, || focus::capture() == Some(target), send_unicode) {
+            Some(typed) if typed == total => true,
+            Some(typed) => {
+                debug_log::event("paste.interrupted", json!({ "typed": typed, "chars": total }));
+                return PasteOutcome::Interrupted;
+            }
+            None => false,
+        }
     };
     if ok { PasteOutcome::Pasted } else { PasteOutcome::Failed }
 }
@@ -286,6 +338,7 @@ mod tests {
             PasteOutcome::TargetGone,
             PasteOutcome::ReadOnly,
             PasteOutcome::Elevated,
+            PasteOutcome::Interrupted,
         ] {
             assert!(message(outcome).ends_with("The text is in History"), "{outcome:?}");
             assert!(!message(outcome).contains("clipboard"), "{outcome:?}");
@@ -298,6 +351,37 @@ mod tests {
         assert_eq!(outcome_of(Decision::Insert(t)), Ok(t));
         assert_eq!(outcome_of(Decision::ReadOnly), Err(PasteOutcome::ReadOnly));
         assert_eq!(outcome_of(Decision::Elevated), Err(PasteOutcome::Elevated));
+    }
+
+    #[test]
+    fn typing_stops_when_the_focus_moves() {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let record = |piece: &str| {
+            sent.borrow_mut().push(piece.to_owned());
+            true
+        };
+        assert_eq!(type_paced("", || false, record), Some(0));
+        let checks = std::cell::Cell::new(0);
+        let typed = type_paced(
+            "ạb",
+            || {
+                checks.set(checks.get() + 1);
+                false
+            },
+            record,
+        );
+        assert_eq!(typed, Some(1), "the focus left before the second character");
+        assert_eq!(checks.get(), 1);
+        assert_eq!(*sent.borrow(), ["ạ"]);
+        assert_eq!(type_paced("xy", || true, |_| false), None, "a refused event is a failure");
+        sent.borrow_mut().clear();
+        assert_eq!(type_paced("Đà", || true, record), Some(2));
+        assert_eq!(*sent.borrow(), ["Đ", "à"]);
+    }
+    #[test]
+    fn a_surrogate_pair_stays_in_one_piece() {
+        assert_eq!(characters("ạ😀b"), ["ạ", "😀", "b"]);
+        assert_eq!(unicode_events("😀").len(), 4);
     }
 
     proptest! {

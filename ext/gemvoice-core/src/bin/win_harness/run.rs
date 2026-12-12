@@ -33,6 +33,19 @@ static ENGINE: OnceLock<Engine> = OnceLock::new();
 static HOLD: OnceLock<Duration> = OnceLock::new();
 /// The virtual keys of the shortcut under test, pressed in order and released in reverse.
 static SHORTCUT: OnceLock<Vec<u32>> = OnceLock::new();
+/// `--foreground <hwnd>`: a window the tester opened and put in front (Notepad). Then the text goes
+/// through the real focus capture and `SendInput` instead of the harness's pinned Edit control,
+/// and a cycle is skipped unless that window is in the foreground.
+static FOREGROUND: OnceLock<Option<isize>> = OnceLock::new();
+
+fn foreground_target() -> Option<isize> {
+    FOREGROUND.get().copied().flatten()
+}
+
+/// The control that has the focus in the tester's window, when that window is in front.
+fn foreground_control(window: isize) -> Option<isize> {
+    (ui::foreground() == window).then(focus::capture).flatten().filter(|t| t.window == window).map(|t| t.control)
+}
 
 fn engine() -> &'static Engine {
     ENGINE.get().expect("engine started")
@@ -72,6 +85,7 @@ struct Cycle {
     final_phase: String,
     message: Option<String>,
     pass: bool,
+    skipped: bool,
 }
 
 fn phase() -> String {
@@ -123,12 +137,25 @@ fn tap(vk: u32) {
 }
 
 fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -> Cycle {
-    focus::pin(Some(Some(ui.edit_a)));
+    // In foreground mode the target is the tester's focused control, read through the real capture.
+    let target_a = match foreground_target() {
+        Some(window) => {
+            focus::pin(None);
+            match foreground_control(window) {
+                Some(control) => control,
+                None => return Cycle::skipped(n, kind),
+            }
+        }
+        None => {
+            focus::pin(Some(Some(ui.edit_a)));
+            ui.edit_a
+        }
+    };
     mock.set(
         if kind == Kind::NetworkError { Mode::Drop } else { Mode::Answer },
         if kind == Kind::EscWhileTranscribing { Duration::from_millis(1500) } else { Duration::from_millis(120) },
     );
-    let (a0, b0, r0) = (count(&Ui::text(ui.edit_a)), count(&Ui::text(ui.edit_b)), mock.requests());
+    let (a0, b0, r0) = (count(&Ui::text(target_a)), count(&Ui::text(ui.edit_b)), mock.requests());
     *ui.shown.lock().unwrap() = None;
     let pressed = Instant::now();
     press_shortcut();
@@ -183,8 +210,8 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
     }
     let snapshot = engine().snapshot();
     let streams_after = wait_streams_closed();
-    let inserted_a = count(&Ui::text(ui.edit_a)) - a0;
-    let inserted_b = count(&Ui::text(ui.edit_b)) - b0;
+    let inserted_a = count(&Ui::text(target_a)).saturating_sub(a0);
+    let inserted_b = count(&Ui::text(ui.edit_b)).saturating_sub(b0);
     let requests = mock.requests() - r0;
     let expected = kind.expected_inserts();
     let hud_ok = hud.is_some_and(|(ms, kept)| ms <= HUD_MAX_MS && kept);
@@ -218,6 +245,30 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
         final_phase: snapshot.phase.to_owned(),
         message: snapshot.message,
         pass,
+        skipped: false,
+    }
+}
+
+impl Cycle {
+    /// The tester's window was not in front: nothing was pressed or typed.
+    fn skipped(n: usize, kind: Kind) -> Cycle {
+        Cycle {
+            n,
+            kind,
+            hud_ms: None,
+            hud_kept_foreground: false,
+            streams_while_recording: 0,
+            streams_after: 0,
+            inserted_a: 0,
+            inserted_b: 0,
+            expected: kind.expected_inserts(),
+            requests: 0,
+            release_to_idle_ms: 0.0,
+            final_phase: "skipped".into(),
+            message: Some("the test window was not in the foreground".into()),
+            pass: false,
+            skipped: true,
+        }
     }
 }
 
@@ -256,7 +307,9 @@ fn logs_are_clean(dir: &Path, key: &str) -> (bool, usize) {
 
 pub fn main() -> ExitCode {
     let (Some(wav), Some(out)) = (arg("--wav"), arg("--out")) else {
-        eprintln!("usage: gemvoice-win-harness --wav <speech.wav> --out <dir> [--cycles 10] [--hotkey default|f18]");
+        eprintln!(
+            "usage: gemvoice-win-harness --wav <speech.wav> --out <dir> [--cycles 10] [--hotkey default|f18] [--foreground <hwnd>]"
+        );
         return ExitCode::FAILURE;
     };
     let cycles: usize = arg("--cycles").and_then(|c| c.parse().ok()).unwrap_or(10);
@@ -285,6 +338,8 @@ pub fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    let _ =
+        FOREGROUND.set(arg("--foreground").and_then(|h| isize::from_str_radix(h.trim_start_matches("0x"), 16).ok()));
     let _ = SHORTCUT.set(if f18 { vec![keys::VK_F18] } else { vec![keys::VK_LCONTROL, VK_LWIN] });
     let silence = (vec![0.0f32; speech.1 as usize * 3], speech.1);
     let dummy_key = "offline-dummy-key-not-a-real-key";
@@ -314,11 +369,14 @@ pub fn main() -> ExitCode {
     println!("hook installed (WH_KEYBOARD_LL): {hook_installed}");
     println!("HUD never activates (NOACTIVATE|TRANSPARENT|TOOLWINDOW): {}", ui.hud_never_activates());
 
+    // A real window has one field and is never moved by the harness, so the target and focus
+    // cases stay with the pinned controls.
+    let foreground = foreground_target().is_some();
     let plan = |n: usize| match n % 10 {
         6 => Kind::EscWhileRecording,
         7 => Kind::EscWhileTranscribing,
-        8 => Kind::TargetChanged,
-        9 => Kind::FocusLost,
+        8 if !foreground => Kind::TargetChanged,
+        9 if !foreground => Kind::FocusLost,
         _ => Kind::Normal,
     };
     let mut results = Vec::new();
