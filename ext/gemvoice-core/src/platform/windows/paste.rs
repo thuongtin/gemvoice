@@ -437,6 +437,8 @@ impl Write for SystemWrite {
 /// puts the user's clipboard back (`restore_clipboard` is the macOS switch
 /// and has no say here: the clipboard is always restored when it may be).
 pub fn deliver(text: &str, paste: bool, restore_clipboard: bool, done: impl FnOnce(PasteOutcome)) {
+    // From before the clipboard can be touched until its restore is done.
+    let _in_flight = InFlight::enter();
     let clipboard = CLIPBOARD_ALLOWED.load(Ordering::Relaxed);
     let mut write = SystemWrite::default();
     let Delivery { outcome, pinned, method } =
@@ -458,27 +460,41 @@ pub fn deliver(text: &str, paste: bool, restore_clipboard: bool, done: impl FnOn
             "chars": text.chars().count(),
         }),
     );
-    if write.pending.is_some() {
-        // Counted before the outcome goes out, so a quit that follows it waits.
-        RESTORES.fetch_add(1, Ordering::SeqCst);
-    }
     done(outcome);
     if let Some(pending) = write.pending {
         let restored = paste_clipboard::restore(&mut write.desk, pending);
-        RESTORES.fetch_sub(1, Ordering::SeqCst);
         debug_log::event("paste.restore", json!({ "result": restored, "after_ms": pending.after.as_millis() }));
     }
 }
 
-/// Clipboard restores waiting for their moment (500 ms, 3 s for Remote Desktop).
-static RESTORES: AtomicUsize = AtomicUsize::new(0);
+/// Deliveries running now, each from before it can touch the clipboard
+/// until the user's clipboard is back (500 ms, 3 s for Remote Desktop).
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// Waits up to `limit` for pending clipboard restores, so quitting right
-/// after a paste does not leave the transcript where the user's clipboard
-/// was. Whether none is left.
-pub fn wait_for_restores(limit: Duration) -> bool {
+/// Counts one delivery while it lives, also when it unwinds.
+struct InFlight;
+
+impl InFlight {
+    fn enter() -> InFlight {
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        InFlight
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Quitting: cancels a delivery whose keys are not out yet (its clipboard
+/// comes back at once) and waits up to `limit` for running deliveries and
+/// their restores, so quitting right after a paste never leaves the
+/// transcript where the user's clipboard was. Whether none is left.
+pub fn finish_for_quit(limit: Duration) -> bool {
+    cancel();
     let deadline = Instant::now() + limit;
-    while RESTORES.load(Ordering::SeqCst) > 0 {
+    while IN_FLIGHT.load(Ordering::SeqCst) > 0 {
         if Instant::now() >= deadline {
             return false;
         }

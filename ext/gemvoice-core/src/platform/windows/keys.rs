@@ -124,31 +124,19 @@ const OEM_MAP: [(u32, u16); 11] = [
 /// What one virtual key is to GemVoice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
-    /// A modifier; the bit it sets.
-    Modifier(Modifier),
+    /// A modifier (its side is read from the key itself, see [`side_bit`]).
+    /// Windows key = command, Alt = option, as the hotkey names them.
+    Modifier,
     /// A key a shortcut may use, as its macOS key code.
     Key(u16),
     /// Anything else (media keys, IME keys, numpad, ...).
     Other,
 }
 
-/// The four modifiers, mapped onto the macOS names the hotkey uses:
-/// Windows key = command, Alt = option.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Modifier {
-    Command,
-    Option,
-    Control,
-    Shift,
-}
-
 /// Classifies a virtual key code.
 pub fn classify(vk: u32) -> Class {
     match vk {
-        0x5B | 0x5C => Class::Modifier(Modifier::Command),
-        0x12 | 0xA4 | 0xA5 => Class::Modifier(Modifier::Option),
-        0x11 | 0xA2 | 0xA3 => Class::Modifier(Modifier::Control),
-        0x10 | 0xA0 | 0xA1 => Class::Modifier(Modifier::Shift),
+        _ if side_bit(vk) != 0 => Class::Modifier,
         VK_ESCAPE => Class::Key(KEY_ESCAPE),
         _ => KEY_MAP.iter().chain(OEM_MAP.iter()).find(|(v, _)| *v == vk).map_or(Class::Other, |(_, c)| Class::Key(*c)),
     }
@@ -162,13 +150,40 @@ pub fn virtual_key(code: u16) -> Option<u32> {
     KEY_MAP.iter().chain(OEM_MAP.iter()).find(|(_, c)| *c == code).map(|(v, _)| *v)
 }
 
-fn set(modifiers: &mut Modifiers, which: Modifier, down: bool) {
-    match which {
-        Modifier::Command => modifiers.command = down,
-        Modifier::Option => modifiers.option = down,
-        Modifier::Control => modifiers.control = down,
-        Modifier::Shift => modifiers.shift = down,
+/// One bit per physical modifier key, so releasing one side of a modifier
+/// held on both sides keeps it down. The side-less codes (only injected
+/// events carry them) count as the left key.
+fn side_bit(vk: u32) -> u8 {
+    match vk {
+        0x5B => 1,
+        0x5C => 1 << 1,
+        0x12 | 0xA4 => 1 << 2,
+        0xA5 => 1 << 3,
+        0x11 | 0xA2 => 1 << 4,
+        0xA3 => 1 << 5,
+        0x10 | 0xA0 => 1 << 6,
+        0xA1 => 1 << 7,
+        _ => 0,
     }
+}
+
+/// The modifiers the held sides add up to.
+fn from_sides(sides: u8) -> Modifiers {
+    Modifiers {
+        command: sides & 0b0000_0011 != 0,
+        option: sides & 0b0000_1100 != 0,
+        control: sides & 0b0011_0000 != 0,
+        shift: sides & 0b1100_0000 != 0,
+    }
+}
+
+/// The left side of each modifier in `modifiers` (where only the combined
+/// state is known, at the hook's start).
+fn left_sides(modifiers: Modifiers) -> u8 {
+    u8::from(modifiers.command)
+        | u8::from(modifiers.option) << 2
+        | u8::from(modifiers.control) << 4
+        | u8::from(modifiers.shift) << 6
 }
 
 /// Which keys keep their identity: Escape always, the configured
@@ -208,6 +223,8 @@ pub enum RawMouse {
 #[derive(Debug, Default, Clone)]
 pub struct HookState {
     modifiers: Modifiers,
+    /// Held physical modifier keys ([`side_bit`]).
+    sides: u8,
     /// Held keys (macOS codes); `OTHER_KEY` stands for any other.
     held: Vec<u16>,
     buttons: u8,
@@ -218,7 +235,7 @@ pub struct HookState {
 impl HookState {
     /// Starts from the modifiers that are down right now.
     pub fn with_modifiers(modifiers: Modifiers) -> HookState {
-        HookState { modifiers, ..HookState::default() }
+        HookState { modifiers, sides: left_sides(modifiers), ..HookState::default() }
     }
 
     pub fn modifiers(&self) -> Modifiers {
@@ -232,8 +249,10 @@ impl HookState {
             return None;
         }
         match classify(key.vk) {
-            Class::Modifier(which) => {
-                set(&mut self.modifiers, which, key.down);
+            Class::Modifier => {
+                let bit = side_bit(key.vk);
+                self.sides = if key.down { self.sides | bit } else { self.sides & !bit };
+                self.modifiers = from_sides(self.sides);
                 Some(KeyInput::Flags { modifiers: self.modifiers })
             }
             Class::Key(code) if filter.keeps(code) => Some(self.edge(code, key.down)),
@@ -415,6 +434,22 @@ mod tests {
         assert!(!needs_mask(Modifiers { control: true, ..Modifiers::NONE }, ctrl_win, true));
     }
 
+    #[test]
+    fn releasing_one_side_keeps_a_modifier_held_on_the_other() {
+        let mut state = HookState::default();
+        state.feed(key(0xA2, true), F18_ONLY);
+        state.feed(key(0xA3, true), F18_ONLY);
+        state.feed(key(0x5B, true), F18_ONLY);
+        let both = Modifiers { control: true, command: true, ..Modifiers::NONE };
+        assert_eq!(
+            state.feed(key(0xA2, false), F18_ONLY),
+            Some(KeyInput::Flags { modifiers: both }),
+            "Right Ctrl still down"
+        );
+        let win = Modifiers { command: true, ..Modifiers::NONE };
+        assert_eq!(state.feed(key(0xA3, false), F18_ONLY), Some(KeyInput::Flags { modifiers: win }));
+    }
+
     proptest! {
         /// Whatever is typed, no key outside the filter ever reaches the
         /// engine with its own code.
@@ -430,7 +465,7 @@ mod tests {
                     Some(KeyInput::Down { code, .. } | KeyInput::Up { code, .. }) => {
                         prop_assert!(code == OTHER_KEY || code == KEY_ESCAPE || Some(code) == shortcut);
                     }
-                    Some(KeyInput::Flags { .. }) => prop_assert!(matches!(classify(vk), Class::Modifier(_))),
+                    Some(KeyInput::Flags { .. }) => prop_assert!(matches!(classify(vk), Class::Modifier)),
                     Some(KeyInput::Mouse { .. }) => prop_assert!(false, "a key became a mouse event"),
                     None => prop_assert!(false, "a user event was dropped"),
                 }
