@@ -132,8 +132,16 @@ fn refresh_client(
         return Ok(cached.client.clone());
     }
     let Some(secret) = resolve() else {
-        *slot = None;
-        return Err(GeminiError::MissingKey);
+        // An unreadable Keychain (a denied prompt) must not lose a recording
+        // that already started: keep the client and ask again later. A cleared
+        // key drops the cache through `clear_key`, a rejected one through `note_error`.
+        return match slot.as_mut() {
+            Some(cached) => {
+                cached.checked = now;
+                Ok(cached.client.clone())
+            }
+            None => Err(GeminiError::MissingKey),
+        };
     };
     if let Some(cached) = slot.as_mut()
         && cached.secret == secret
@@ -693,15 +701,16 @@ mod tests {
     }
 
     #[test]
-    fn a_rotated_key_builds_a_new_client_and_a_removed_key_fails() {
+    fn a_rotated_key_builds_a_new_client_and_an_unreadable_key_keeps_it() {
         let mut slot = None;
         let start = Instant::now();
         let first = fresh(&mut slot, start, "k1");
         let due = start + KEY_RECHECK + Duration::from_secs(1);
         let second = fresh(&mut slot, due, "k2");
         assert!(!Arc::ptr_eq(&first, &second));
-        let gone = refresh_client(&mut slot, due + KEY_RECHECK + Duration::from_secs(1), || None);
-        assert!(matches!(gone, Err(GeminiError::MissingKey)));
-        assert!(slot.is_none());
+        let unreadable = refresh_client(&mut slot, due + KEY_RECHECK + Duration::from_secs(1), || None).unwrap();
+        assert!(Arc::ptr_eq(&second, &unreadable), "an unreadable key keeps the client");
+        let mut empty = None;
+        assert!(matches!(refresh_client(&mut empty, due, || None), Err(GeminiError::MissingKey)));
     }
 }
