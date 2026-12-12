@@ -3,10 +3,18 @@
 ;   makensis /DVERSION=0.2.1 /DSRC=<packaged GemVoice folder> /DOUTFILE=<setup.exe> gemvoice.nsi
 ;
 ; Install: %LOCALAPPDATA%\Programs\GemVoice, a Start menu shortcut and an uninstall entry under
-; HKCU. Upgrade: the same folder; a running copy started from it is stopped first; the user's data
-; (%APPDATA%\com.thuongtin.gemvoice) is never touched. Uninstall: removes the program, the shortcut,
-; the uninstall entry and the opt-in "launch at login" value; the data and the API key in the
-; Credential Manager stay unless "Remove my GemVoice data" is checked (or /DELETEDATA when silent).
+; HKCU. Upgrade: the same folder; a running copy started from it is asked to quit first (the tray's
+; Quit, through its single-instance window: microphone closed, volume restored, log written) and
+; never killed: if it still runs after 10 s, Setup says so and offers Retry (silent: exit code 3,
+; details in %TEMP%\GemVoice-setup.log, no file replaced). The user's data
+; (%APPDATA%\com.thuongtin.gemvoice) is never touched. Uninstall: asks the running copy to quit the
+; same way, then removes the program, the shortcut, the uninstall entry and the opt-in "launch at
+; login" value; the data and the API key in the Credential Manager stay unless "Remove my GemVoice
+; data" is checked (or /DELETEDATA when silent).
+;
+; /DTEST_ID=1 builds a test installer that never meets the real one: its own uninstall entry,
+; shortcut and quit-request id, no "launch at login" value and no user data touched. Install it only
+; into a scratch folder (/D=...).
 
 Unicode true
 RequestExecutionLevel user
@@ -24,16 +32,25 @@ SetCompressor /SOLID lzma
 
 !define APP "GemVoice"
 !define APP_ID "com.thuongtin.gemvoice"
-!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define CREDENTIAL "${APP_ID}/GEMINI_API_KEY"
+!ifdef TEST_ID
+  !define ENTRY_ID "${APP_ID}.installtest"
+  !define SHORTCUT "${APP} (install test)"
+  !define DEFAULT_DIR "$TEMP\GemVoice-install-test"
+!else
+  !define ENTRY_ID "${APP_ID}"
+  !define SHORTCUT "${APP}"
+  !define DEFAULT_DIR "$LOCALAPPDATA\Programs\${APP}"
+!endif
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${ENTRY_ID}"
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 
 Name "${APP}"
 OutFile "${OUTFILE}"
-InstallDir "$LOCALAPPDATA\Programs\${APP}"
+InstallDir "${DEFAULT_DIR}"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 BrandingText "${APP} ${VERSION}"
 VIProductVersion "${VERSION}.0"
@@ -55,19 +72,30 @@ VIAddVersionKey "LegalCopyright" "Thuong Tin"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-; Stops a GemVoice started from $INSTDIR (and only that one), so its files can be replaced. The
-; installer is 32-bit and so is the PowerShell it starts, which cannot read a 64-bit process's Path;
-; Win32_Process.ExecutablePath works from both.
-!macro StopRunning
-  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq '${APP}.exe' -and $$_.ExecutablePath -eq '$INSTDIR\${APP}.exe' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"`
+; Asks a GemVoice started from $INSTDIR (and only that one) to quit, so its files can be replaced,
+; and waits up to 10 s. It is never killed: when it does not quit, the user gets Retry or Cancel; a
+; silent run stops with exit code 3 before any file is touched. quit-running.ps1 matches the process
+; by Win32_Process.ExecutablePath, which the 32-bit installer's PowerShell can read for a 64-bit app.
+!macro QuitRunning ID
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\quit-running.ps1" "quit-running.ps1"
+  quit_retry_${ID}:
+  nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\quit-running.ps1" -InstallDir "$INSTDIR" -Prefix "${ENTRY_ID}" -WaitSeconds 10`
   Pop $0
-  Sleep 800
+  StrCmp $0 "0" quit_done_${ID}
+  IfSilent quit_silent_${ID}
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${APP} is still running and did not quit. Choose Quit ${APP} in its tray menu, then click Retry." IDRETRY quit_retry_${ID}
+  quit_silent_${ID}:
+  DetailPrint "${APP} is still running; nothing was changed (see $TEMP\GemVoice-setup.log)."
+  SetErrorLevel 3
+  Abort "${APP} is still running"
+  quit_done_${ID}:
 !macroend
 
 Section "${APP}" SecApp
   SectionIn RO
   SetShellVarContext current
-  !insertmacro StopRunning
+  !insertmacro QuitRunning install
   SetOutPath "$INSTDIR"
   ; An upgrade replaces the program files only; stale bundle files go first.
   RMDir /r "$INSTDIR\nsh"
@@ -77,8 +105,8 @@ Section "${APP}" SecApp
     MessageBox MB_ICONSTOP "${APP} is still running and could not be replaced. Quit it from the tray and run Setup again." /SD IDOK
     Abort
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${APP}.exe" "" "$INSTDIR\${APP}.exe" 0
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP}"
+  CreateShortcut "$SMPROGRAMS\${SHORTCUT}.lnk" "$INSTDIR\${APP}.exe" "" "$INSTDIR\${APP}.exe" 0
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${SHORTCUT}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "Thuong Tin"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\${APP}.exe"
@@ -95,10 +123,12 @@ SectionEnd
 Section "un.${APP}" UnSecApp
   SectionIn RO
   SetShellVarContext current
-  !insertmacro StopRunning
+  !insertmacro QuitRunning uninstall
+!ifndef TEST_ID
   ; Launch at login is opt-in; its value goes with the program.
   DeleteRegValue HKCU "${RUN_KEY}" "${APP}"
-  Delete "$SMPROGRAMS\${APP}.lnk"
+!endif
+  Delete "$SMPROGRAMS\${SHORTCUT}.lnk"
   RMDir /r "$INSTDIR\nsh"
   Delete "$INSTDIR\${APP}.exe"
   Delete "$INSTDIR\Uninstall.exe"
@@ -109,9 +139,11 @@ SectionEnd
 ; Off by default: history, vocabulary, settings, logs and the saved API key stay for a reinstall.
 Section /o "un.Remove my GemVoice data and API key" UnSecData
   SetShellVarContext current
+!ifndef TEST_ID
   RMDir /r "$APPDATA\${APP_ID}"
   nsExec::Exec 'cmdkey.exe /delete:${CREDENTIAL}'
   Pop $0
+!endif
 SectionEnd
 
 Function un.onInit

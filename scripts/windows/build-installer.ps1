@@ -1,8 +1,12 @@
 # Builds the Windows x64 release of GemVoice: the packaged app folder, a portable ZIP and a per-user
 # NSIS installer, with SHA-256 sums. No feature flags (the release never has `test-hooks`); nothing
 # is installed. NSIS 3 (makensis) must be on PATH or in its default folder.
-#   powershell -ExecutionPolicy Bypass -File scripts\windows\build-installer.ps1 [-Out <dir>]
-param([string]$Out = "")
+#   powershell -ExecutionPolicy Bypass -File scripts\windows\build-installer.ps1 [-Out <dir>] [-TestSetup]
+# -TestSetup also builds GemVoice-<version>-windows-x86_64-setup-INSTALLTEST.exe (makensis /DTEST_ID=1):
+# its own uninstall entry, shortcut and quit-request id, no login value or user data touched, for
+# installing into a scratch folder (/D=...) next to a GemVoice in use. It is not part of the release
+# and stays out of SHA256SUMS.
+param([string]$Out = "", [switch]$TestSetup)
 $ErrorActionPreference = "Stop"
 $root = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 if (-not $Out) { $Out = Join-Path $root ".nsh\out\windows-release" }
@@ -29,6 +33,11 @@ if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive -Path $app -DestinationPath $zip
 & $makensis /V2 "/DVERSION=$version" "/DSRC=$app" "/DOUTFILE=$setup" (Join-Path $PSScriptRoot "gemvoice.nsi")
 if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+if ($TestSetup) {
+  $testSetup = Join-Path $Out "GemVoice-$version-windows-x86_64-setup-INSTALLTEST.exe"
+  & $makensis /V2 "/DVERSION=$version" "/DSRC=$app" "/DOUTFILE=$testSetup" "/DTEST_ID=1" (Join-Path $PSScriptRoot "gemvoice.nsi")
+  if ($LASTEXITCODE -ne 0) { throw "makensis (test setup) failed" }
+}
 
 $sums = foreach ($file in @((Join-Path $app "GemVoice.exe"), $zip, $setup)) {
   "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower(), (Split-Path -Leaf $file)
