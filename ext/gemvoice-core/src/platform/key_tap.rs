@@ -252,17 +252,24 @@ fn run(sink: &KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Co
             // SAFETY: the mach port is live for as long as `tap` is.
             unsafe { CGEventTapIsEnabled(tap.mach_port().as_concrete_TypeRef()) }
         };
+        let mouse_enabled = || {
+            // SAFETY: the mach port is live for as long as `mouse_tap` is.
+            mouse_tap.as_ref().is_none_or(|t| unsafe { CGEventTapIsEnabled(t.mach_port().as_concrete_TypeRef()) })
+        };
         while !control.stop.load(Ordering::Relaxed) {
             // SAFETY: reading an immutable CoreFoundation constant.
             CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, WATCHDOG, false);
             let notified = disabled.swap(false, Ordering::Relaxed);
-            if control.stop.load(Ordering::Relaxed) || (!notified && enabled()) {
+            if control.stop.load(Ordering::Relaxed) || (!notified && enabled() && mouse_enabled()) {
                 continue;
             }
             // The release edge may have been lost even if re-enabling succeeds.
             tap.enable();
+            if let Some(t) = &mouse_tap {
+                t.enable();
+            }
             interrupted(session_modifiers());
-            if enabled() {
+            if enabled() && mouse_enabled() {
                 debug_log::event("keytap.reenabled", json!({ "notified": notified }));
             } else {
                 // Re-enabling did not stick: build a fresh tap.
