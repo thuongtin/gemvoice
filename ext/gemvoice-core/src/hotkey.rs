@@ -610,7 +610,10 @@ mod tests {
         let mut m = Matcher::new(hotkey);
         assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers { control: true, ..Modifiers::NONE } }), None);
         assert_eq!(m.feed(KeyInput::Flags { modifiers: both }), Some(HotkeyEvent::Pressed));
-        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers { command: true, ..Modifiers::NONE } }), Some(HotkeyEvent::Released));
+        assert_eq!(
+            m.feed(KeyInput::Flags { modifiers: Modifiers { command: true, ..Modifiers::NONE } }),
+            Some(HotkeyEvent::Released)
+        );
     }
 
     #[test]
