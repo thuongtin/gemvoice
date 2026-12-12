@@ -155,6 +155,16 @@ impl Slot {
         *self.state()
     }
 
+    /// Ends a delivery that writes nothing, under one lock: a cancel that
+    /// came first is what the user did last and wins over `refused`; a cancel
+    /// after this finds nothing armed. The slot is empty afterwards.
+    fn settle(&self, refused: PasteOutcome) -> PasteOutcome {
+        let mut state = self.state();
+        let outcome = if *state == Armed::Cancelled { PasteOutcome::Cancelled } else { refused };
+        *state = Armed::Empty;
+        outcome
+    }
+
     /// Takes `target` for the write if it is still armed.
     fn take(&self, target: Target) -> Result<(), PasteOutcome> {
         let mut state = self.state();
@@ -392,19 +402,12 @@ fn deliver_with(
     let armed = match slot.peek() {
         Armed::Empty => None,
         Armed::Ready(target) => Some(target),
-        Armed::Cancelled => {
-            slot.disarm();
-            return PasteOutcome::Cancelled;
-        }
+        Armed::Cancelled => return slot.settle(PasteOutcome::Cancelled),
     };
     let target = match outcome_of(focus::decide(armed, look(), probe)) {
         Ok(target) => target,
-        Err(refused) => {
-            // A cancel that came while the checks ran is what the user did last.
-            let cancelled = slot.peek() == Armed::Cancelled;
-            slot.disarm();
-            return if cancelled { PasteOutcome::Cancelled } else { refused };
-        }
+        // A cancel that came while the checks ran is what the user did last.
+        Err(refused) => return slot.settle(refused),
     };
     match slot.take(target) {
         Ok(()) if write(&target, text) => PasteOutcome::Pasted,
@@ -544,6 +547,25 @@ mod tests {
         );
         assert_eq!((outcome, *written.borrow()), (PasteOutcome::Cancelled, 0));
         assert!(!slot.cancel(), "nothing left armed");
+    }
+
+    #[test]
+    fn a_refusal_and_a_cancel_agree_on_either_side_of_the_settle() {
+        // Cancel first: the cancel stops the session and the delivery says so.
+        let slot = Slot::new();
+        slot.arm(Some(field(7)));
+        assert!(slot.cancel());
+        assert_eq!(slot.settle(PasteOutcome::TargetChanged), PasteOutcome::Cancelled);
+        assert!(!slot.cancel(), "settled: nothing left armed");
+        // Settle first: the refusal stands and the cancel reports it came too late.
+        slot.arm(Some(field(7)));
+        assert_eq!(slot.settle(PasteOutcome::TargetChanged), PasteOutcome::TargetChanged);
+        assert!(!slot.cancel(), "a cancel after the refusal stops nothing");
+        assert_eq!(slot.peek(), Armed::Empty);
+        // Either way the next session is armed as usual.
+        slot.arm(Some(field(9)));
+        let (outcome, written) = run(&slot, true, Some(field(9)), EDIT, |_| {});
+        assert_eq!((outcome, written.len()), (PasteOutcome::Pasted, 1));
     }
 
     #[test]
