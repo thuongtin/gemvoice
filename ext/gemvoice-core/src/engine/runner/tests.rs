@@ -23,7 +23,10 @@ impl Fixture {
         let (wake, wakes) = mpsc::channel();
         let shared = super::super::test_shared(&recorder);
         assert!(shared.wake.set(Box::new(move || wake.send(()).unwrap())).is_ok());
-        Self { runner: Runner::new(shared, tx, recorder), commands, audio: Box::new(audio), wakes }
+        let mut runner = Runner::new(shared, tx, recorder);
+        // These scenarios press F18; the product default is Option.
+        runner.matcher = Matcher::new(crate::hotkey::Hotkey::f18());
+        Self { runner, commands, audio: Box::new(audio), wakes }
     }
 
     fn view(&self) -> View {

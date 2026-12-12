@@ -88,7 +88,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            hotkey: Hotkey::f18(),
+            hotkey: Hotkey::default(),
             hotkey_mode: HotkeyMode::Hold,
             microphone: None,
             paste_method: PasteMethod::Paste,
@@ -135,8 +135,15 @@ mod tests {
         let settings = settings.normalized();
         assert_eq!(settings.hotkey_mode, HotkeyMode::Toggle);
         assert_eq!(settings.duck_percent, 100);
-        assert_eq!(settings.hotkey, Hotkey::f18());
+        assert_eq!(settings.hotkey, Hotkey::option());
         assert_eq!(settings.hud_position, HudPosition::Bottom);
+    }
+
+    #[test]
+    fn saved_hotkey_survives_the_new_default() {
+        let json = serde_json::to_string(&Settings { hotkey: Hotkey::f18(), ..Settings::default() }).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.normalized().hotkey, Hotkey::f18());
     }
 
     #[test]

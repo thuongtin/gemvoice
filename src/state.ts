@@ -17,7 +17,7 @@ export const EMPTY_STATUS: Status = {
   device: null,
   error: null,
   message: null,
-  hotkeyLabel: "F18",
+  hotkeyLabel: "Option",
   keyTapActive: false,
   hudPosition: "bottom",
   latest: null,

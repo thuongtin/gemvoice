@@ -90,7 +90,7 @@ export function HotkeyCard() {
       </Text>
       <View class="flex-row gap-2.5">
         <Btn label={capturing() ? "Cancel" : "Change shortcut"} onPress={() => GemVoice.captureHotkey(!capturing())} />
-        <Btn label="Use F18" tone="quiet" onPress={() => attempt(() => GemVoice.resetHotkey())} />
+        <Btn label="Use Option" tone="quiet" onPress={() => attempt(() => GemVoice.resetHotkey())} />
       </View>
       {status().keyTapActive ? null : (
         <Text class="text-xs leading-normal text-amber-ink">

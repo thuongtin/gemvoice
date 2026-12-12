@@ -84,11 +84,16 @@ pub struct Hotkey {
 
 impl Default for Hotkey {
     fn default() -> Self {
-        Hotkey::f18()
+        Hotkey::option()
     }
 }
 
 impl Hotkey {
+    /// Option alone (a modifier-only hotkey); the default.
+    pub fn option() -> Hotkey {
+        Hotkey { key_code: None, modifiers: Modifiers { option: true, ..Modifiers::NONE } }
+    }
+
     /// F18 alone.
     pub fn f18() -> Hotkey {
         Hotkey { key_code: Some(KEY_F18), modifiers: Modifiers::NONE }
@@ -453,6 +458,16 @@ mod tests {
         // Once both are up the shortcut works again.
         assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd_opt }), Some(HotkeyEvent::Pressed));
         assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd }), Some(HotkeyEvent::Released));
+    }
+
+    #[test]
+    fn default_is_option_alone() {
+        assert_eq!(Hotkey::default(), Hotkey::option());
+        assert_eq!(Hotkey::option().label(), "Option");
+        assert!(Hotkey::option().is_valid());
+        let mut m = Matcher::new(Hotkey::default());
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: OPT }), Some(HotkeyEvent::Pressed));
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), Some(HotkeyEvent::Released));
     }
 
     #[test]
