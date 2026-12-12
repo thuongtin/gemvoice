@@ -6,7 +6,7 @@
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW,
-    RegGetValueW, RegSetKeyValueW,
+    RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
 
 /// The hive a value lives in.
@@ -103,9 +103,32 @@ pub fn delete_user(path: &str, name: &str) -> Result<(), String> {
     }
 }
 
+/// Deletes a key of the current user's hive with everything in it; a
+/// missing one is fine.
+pub fn delete_user_key(path: &str) -> Result<(), String> {
+    let path = wide(path);
+    // SAFETY: a NUL-terminated subkey path under the open hive key.
+    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr()) };
+    if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(format!("registry error {status}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_goes_with_its_values() {
+        let path = format!(r"Software\GemVoiceTestDeleteKey{}", std::process::id());
+        write_user(&path, "A", "1").unwrap();
+        assert_eq!(read(Hive::CurrentUser, &path, "A").as_deref(), Some("1"));
+        delete_user_key(&path).unwrap();
+        assert_eq!(read(Hive::CurrentUser, &path, "A"), None);
+        delete_user_key(&path).expect("a missing key is fine");
+    }
 
     #[test]
     fn a_missing_value_reads_as_none() {
