@@ -13,7 +13,7 @@
 //!    control and element must be the ones captured at the start, the
 //!    clipboard must still hold the transcript, and no cancel may have come.
 //!    Otherwise no key is sent and the user's clipboard comes back at once.
-//! 4. Ctrl+V (Ctrl+Shift+V for a terminal) goes out. Windows taking only part
+//! 4. Ctrl+V (Ctrl+Shift+V for Windows Terminal) goes out. Windows taking only part
 //!    of it (UIPI, an elevated window) releases what was pressed and the
 //!    insertion counts as refused.
 //! 5. After 500 ms (3 s for Remote Desktop) the user's clipboard comes back,

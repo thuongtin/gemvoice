@@ -1,5 +1,5 @@
-//! The paste keys of a clipboard insertion: Ctrl+V (Ctrl+Shift+V for a
-//! terminal) sent with `SendInput`, each key with its scan code in the
+//! The paste keys of a clipboard insertion: Ctrl+V (Ctrl+Shift+V for
+//! Windows Terminal) sent with `SendInput`, each key with its scan code in the
 //! target thread's keyboard layout (Chromium derives `KeyboardEvent.code`
 //! from it; without one VS Code's terminal reads ^V, as Hex found) and
 //! marked in `dwExtraInfo` so GemVoice's own hook skips it. A Control the

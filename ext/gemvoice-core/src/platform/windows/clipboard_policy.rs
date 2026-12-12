@@ -166,12 +166,16 @@ impl<S> Restorer<S> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
     ControlV,
-    /// Terminals take Ctrl+V as a control character for the program inside.
+    /// Windows Terminal pastes on Ctrl+Shift+V whatever the shell inside
+    /// binds to Ctrl+V.
     ControlShiftV,
 }
 
-/// Window classes of terminals: the classic console host and Windows Terminal.
-const TERMINAL_CLASSES: [&str; 2] = ["ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"];
+/// Window classes that paste on Ctrl+Shift+V: Windows Terminal. The classic
+/// console host (`ConsoleWindowClass`) is not one: it pastes on Ctrl+V and
+/// hands Ctrl+Shift+V to the program as ^V (seen with cmd, PowerShell with
+/// and without PSReadLine).
+const TERMINAL_CLASSES: [&str; 1] = ["CASCADIA_HOSTING_WINDOW_CLASS"];
 
 /// The executables of the Remote Desktop clients.
 const REMOTE_DESKTOP: [&str; 2] = ["mstsc", "msrdc"];
@@ -373,7 +377,7 @@ mod tests {
 
     #[test]
     fn terminals_paste_with_shift_and_remote_desktop_waits_longer() {
-        assert_eq!(shortcut("ConsoleWindowClass", ""), Shortcut::ControlShiftV);
+        assert_eq!(shortcut("ConsoleWindowClass", ""), Shortcut::ControlV);
         assert_eq!(
             shortcut("CASCADIA_HOSTING_WINDOW_CLASS", "Windows.UI.Input.InputSite.WindowClass"),
             Shortcut::ControlShiftV
