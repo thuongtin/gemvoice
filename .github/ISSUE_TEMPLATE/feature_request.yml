@@ -1,0 +1,33 @@
+name: Feature request
+description: Propose a feature or a change in behaviour. Wait for the `accepted` label before opening a pull request.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read the "Out of scope unless agreed first" list in CONTRIBUTING.md before proposing.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check
+      options:
+        - label: It adds no telemetry, no new network endpoint and no local speech model, or the proposal explains why it must.
+          required: true
+        - label: I am willing to open the pull request myself once it is accepted.

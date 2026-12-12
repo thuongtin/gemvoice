@@ -1,0 +1,47 @@
+name: Bug report
+description: Something in GemVoice does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues first. Never paste an API key, real transcripts or personal recordings.
+  - type: input
+    id: version
+    attributes:
+      label: GemVoice version
+      description: Settings > About
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+    validations:
+      required: true
+  - type: input
+    id: mic
+    attributes:
+      label: Microphone
+      description: Only if the bug is about recording or audio.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostics
+      description: Relevant lines from logs/gemvoice-YYYY-MM-DD.jsonl (Settings > Diagnostics shows the folder). Read them before pasting.
+      render: json
