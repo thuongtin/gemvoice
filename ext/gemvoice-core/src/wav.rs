@@ -77,6 +77,16 @@ pub fn downmix(interleaved: &[f32], channels: usize) -> Vec<f32> {
     interleaved.chunks_exact(channels).map(|frame| sanitize_sample(frame[strongest])).collect()
 }
 
+/// Reuse the capture allocation for mono devices instead of making a
+/// second full recording at Stop. Multi-channel selection needs all frames.
+pub(crate) fn downmix_owned(mut input: Vec<f32>, channels: usize) -> Vec<f32> {
+    if channels > 1 {
+        return downmix(&input, channels);
+    }
+    input.iter_mut().for_each(|s| *s = sanitize_sample(*s));
+    input
+}
+
 /// Replaces NaN/inf with silence and clamps to [-1, 1].
 fn sanitize_sample(sample: f32) -> f32 {
     if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 }
@@ -246,7 +256,16 @@ fn wav_header(sample_count: usize, sample_rate: u32, channels: u16) -> Vec<u8> {
 /// dictation uploads.
 pub fn dictation_wav(mono: &[f32], rate: u32) -> Vec<u8> {
     let mut out = wav_header(resampled_len(mono.len(), rate, TARGET_RATE), TARGET_RATE, 1);
-    resample_each(mono, rate, TARGET_RATE, |sample| out.extend_from_slice(&pcm16(sample).to_le_bytes()));
+    let mut emit = |sample| out.extend_from_slice(&pcm16(sample).to_le_bytes());
+    if rate == TARGET_RATE * 3 {
+        // 48 kHz: exactly three input samples per output, no fractional
+        // positions or variable-length spans. Preserve the f64 sum order.
+        for &[a, b, c] in mono.as_chunks::<3>().0 {
+            emit(((f64::from(a) + f64::from(b) + f64::from(c)) / 3.0) as f32);
+        }
+    } else {
+        resample_each(mono, rate, TARGET_RATE, emit);
+    }
     out
 }
 
@@ -351,6 +370,15 @@ mod tests {
     }
 
     #[test]
+    fn mono_capture_reuses_its_storage_and_sanitizes_non_finite_samples() {
+        let input = vec![f32::NAN, 2.0, -2.0, 0.25];
+        let ptr = input.as_ptr();
+        let output = downmix_owned(input, 1);
+        assert_eq!(output.as_ptr(), ptr);
+        assert_eq!(output, [0.0, 1.0, -1.0, 0.25]);
+    }
+
+    #[test]
     fn decode_skips_unknown_chunks() {
         let mut wav = encode_wav(&[5, -5], 8_000, 1);
         let list = b"LIST\x04\x00\x00\x00abcd";
@@ -396,6 +424,7 @@ mod tests {
         fn downmix_frame_count_and_range(samples in proptest::collection::vec(-2.0f32..2.0, 0..512),
                                          channels in 0usize..8) {
             let mono = downmix(&samples, channels);
+            prop_assert_eq!(&mono, &downmix_owned(samples.clone(), channels));
             prop_assert_eq!(mono.len(), samples.len() / channels.max(1));
             prop_assert!(mono.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
         }

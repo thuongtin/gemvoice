@@ -149,7 +149,9 @@ impl Runner {
             }
             Command::MonitorFailed(token, error) => {
                 if !token.load(Ordering::Acquire) {
-                    self.shared.update_view(|v| v.message = Some(error));
+                    self.monitor = false;
+                    self.apply_monitor();
+                    self.publish_with(|v| v.message = Some(error));
                 }
             }
             Command::Start => self.start(Instant::now()),
@@ -289,9 +291,14 @@ impl Runner {
             let tx = self.tx.clone();
             let token = Arc::new(AtomicBool::new(false));
             self.monitor_cancel = token.clone();
+            let lost_tx = tx.clone();
+            let lost_token = token.clone();
             self.recorder.open(Open {
                 device: self.shared.settings().microphone,
                 collect: false,
+                monitor_lost: Some(Box::new(move || {
+                    let _ = lost_tx.send(Command::MonitorFailed(lost_token, "The microphone stopped working".into()));
+                })),
                 requested: Instant::now(),
                 cancelled: token.clone(),
                 preflight: Box::new(|| true),
@@ -343,6 +350,7 @@ impl Runner {
         self.recorder.open(Open {
             device: self.shared.settings().microphone,
             collect: true,
+            monitor_lost: None,
             requested: at,
             cancelled: self.cancel.clone(),
             preflight: Box::new(move || {

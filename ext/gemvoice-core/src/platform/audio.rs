@@ -21,12 +21,14 @@ use serde_json::json;
 
 use crate::debug_log;
 
-use crate::wav::{FLOOR_DBFS, downmix, peak_dbfs, rms_dbfs};
+use crate::wav::{FLOOR_DBFS, downmix_owned, peak_dbfs, rms_dbfs};
 
 /// Chunks queued between the callback and the owner thread.
 const QUEUE_CHUNKS: usize = 2048;
 /// Seconds of audio reserved up front so a typical dictation never regrows.
 const PREALLOCATED_SECS: usize = 20;
+/// A lost USB device can stop calling back without reporting an error.
+const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Hard cap of one recording (keeps a dictation under the inline limit).
 pub const MAX_RECORDING_SECS: u64 = 420;
 
@@ -93,6 +95,10 @@ impl Levels {
         self.failed.store(false, Ordering::Relaxed);
     }
 
+    fn check_stall(&self, elapsed: Duration) -> bool {
+        elapsed >= STALL_TIMEOUT && !self.failed.swap(true, Ordering::Relaxed)
+    }
+
     /// RMS of the latest buffer in dBFS.
     pub fn rms_dbfs(&self) -> f32 {
         f32::from_bits(self.rms_bits.load(Ordering::Relaxed))
@@ -116,6 +122,7 @@ pub(crate) struct Open {
     pub collect: bool,
     pub requested: Instant,
     pub cancelled: Arc<AtomicBool>,
+    pub monitor_lost: Option<Box<dyn FnOnce() + Send>>,
     pub preflight: Box<dyn FnOnce() -> bool + Send>,
     pub reply: Box<dyn FnOnce(Result<Opened, String>) + Send>,
 }
@@ -212,7 +219,21 @@ struct Chunk {
     first: Option<Instant>,
 }
 
+/// Bound both the length and the requested growth of long multi-channel
+/// recordings. Doubling a 320 s allocation would reserve 640 s at the end.
+fn append_capped(buffer: &mut Vec<f32>, samples: &[f32], cap: usize) {
+    let remaining = cap.saturating_sub(buffer.len());
+    let n = remaining.min(samples.len());
+    if buffer.len() + n > buffer.capacity() {
+        let target = buffer.capacity().saturating_mul(2).max(buffer.len() + n).min(cap);
+        buffer.reserve_exact(target - buffer.len());
+    }
+    buffer.extend_from_slice(&samples[..n]);
+}
+
 struct Active {
+    last_chunk: Instant,
+    monitor_lost: Option<Box<dyn FnOnce() + Send>>,
     configured: Instant,
     requested: Instant,
     stream: cpal::Stream,
@@ -230,6 +251,7 @@ impl Active {
     fn drain(&mut self) {
         let cap = MAX_RECORDING_SECS as usize * self.sample_rate as usize * usize::from(self.channels);
         while let Ok(chunk) = self.chunks.try_recv() {
+            self.last_chunk = Instant::now();
             if self.collect && self.buffer.len() < cap {
                 if let Some(first) = chunk.first {
                     debug_log::event(
@@ -239,7 +261,7 @@ impl Active {
                         }),
                     );
                 }
-                self.buffer.extend_from_slice(&chunk.samples);
+                append_capped(&mut self.buffer, &chunk.samples, cap);
             }
             let mut spent = chunk.samples;
             spent.clear();
@@ -263,6 +285,15 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
         };
         if let Some(current) = active.as_mut() {
             current.drain();
+            if levels.check_stall(current.last_chunk.elapsed()) {
+                debug_log::event("audio.stalled", json!({ "collect": current.collect }));
+            }
+            if levels.failed() {
+                cache = DeviceCache::default();
+                if let Some(lost) = current.monitor_lost.take() {
+                    lost();
+                }
+            }
         }
         match command {
             None => {}
@@ -273,7 +304,7 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
             Some(Command::Start(request)) => {
                 drop(active.take());
                 levels.reset();
-                let Open { device, collect, requested, cancelled, preflight, reply } = request;
+                let Open { device, collect, requested, cancelled, monitor_lost, preflight, reply } = request;
                 let stale = || cancelled.load(Ordering::Acquire);
                 if stale() || !preflight() || stale() {
                     continue;
@@ -293,7 +324,9 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                     continue;
                 }
                 match result {
-                    Ok(a) => {
+                    Ok(mut a) => {
+                        a.monitor_lost = monitor_lost;
+                        a.last_chunk = playing;
                         reply(Ok(Opened { device: a.device.clone(), playing }));
                         debug_log::event(
                             "audio.open",
@@ -317,15 +350,16 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 }
             }
             Some(Command::Stop { reply }) => {
-                let failed = levels.failed();
+                let mut failed = levels.failed();
                 let mut closing = None;
                 let recording = active.take().map(|mut a| {
                     let _ = a.stream.pause();
                     a.drain();
+                    failed |= levels.failed();
                     let Active { stream, buffer, sample_rate, channels, device, collect, .. } = a;
                     closing = Some(stream);
-                    collect.then(|| Recording {
-                        mono: downmix(&buffer, usize::from(channels)),
+                    (collect && !failed).then(|| Recording {
+                        mono: downmix_owned(buffer, usize::from(channels)),
                         sample_rate,
                         channels,
                         device,
@@ -404,6 +438,8 @@ fn open_stream(
     }
     .map_err(|e| format!("cannot open the microphone: {e}"))?;
     Ok(Active {
+        monitor_lost: None,
+        last_chunk: configured,
         requested,
         configured,
         stream,
@@ -480,6 +516,18 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
+    fn stalled_capture_fails_once_and_a_new_open_starts_clean() {
+        let levels = Levels::new();
+        assert!(!levels.check_stall(STALL_TIMEOUT - Duration::from_millis(1)));
+        assert!(!levels.failed());
+        assert!(levels.check_stall(STALL_TIMEOUT));
+        assert!(levels.failed());
+        assert!(!levels.check_stall(STALL_TIMEOUT * 2));
+        levels.reset();
+        assert!(!levels.failed());
+    }
+
+    #[test]
     fn a_recycled_chunk_keeps_its_allocation() {
         let mut chunk = Vec::new();
         fill_chunk(&mut chunk, &[0i16; 480]);
@@ -492,6 +540,18 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn partial_final_chunk_never_exceeds_the_recording_limit(
+            cap in 0usize..4096, step in 1usize..1024,
+        ) {
+            let input: Vec<_> = (0..cap+step).map(|n| n as f32).collect();
+            let mut buffer = Vec::new();
+            for chunk in input.chunks(step) {
+                append_capped(&mut buffer, chunk, cap);
+            }
+            prop_assert_eq!(buffer, &input[..cap]);
+        }
+
         #[test]
         fn fill_chunk_matches_a_plain_conversion(data in proptest::collection::vec(any::<i16>(), 0..2048), stale in proptest::collection::vec(any::<f32>(), 0..64)) {
             let mut chunk = stale;

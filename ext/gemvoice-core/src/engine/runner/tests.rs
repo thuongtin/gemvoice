@@ -267,3 +267,29 @@ fn rejection_never_discards_a_rotated_client() {
         assert_eq!(lock(&shared.client).is_some(), rotated);
     }
 }
+
+#[test]
+fn monitor_failure_stops_the_meter_and_late_loss_cannot_close_a_new_stream() {
+    for stale in [true, false] {
+        for lost in [true, false] {
+            let mut f = Fixture::new();
+            f.runner.handle(Command::Monitor(true));
+            let request = (f.audio)().unwrap();
+            if stale {
+                f.runner.handle(Command::Monitor(true));
+                let _new = (f.audio)().unwrap();
+            }
+            if lost {
+                request.monitor_lost.unwrap()();
+                f.runner.handle(f.commands.try_recv().unwrap());
+            } else {
+                f.deliver(request, false);
+            }
+            assert_eq!(f.view().monitoring, stale);
+            assert_eq!(f.view().message.is_none(), stale);
+            if !stale {
+                assert!((f.audio)().is_none());
+            }
+        }
+    }
+}

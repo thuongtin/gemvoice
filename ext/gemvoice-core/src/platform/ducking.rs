@@ -36,10 +36,23 @@ impl Journal {
         Journal(Some(path))
     }
 
-    fn write(&self, saved: u8, ducked: u8) {
-        if let Some(path) = &self.0 {
-            let _ = crate::storage::write_atomic(path, format!("{saved} {ducked}").as_bytes());
+    /// A second instance must not recover an active lease as if it crashed.
+    /// The lock has a stable inode, unlike the atomically replaced journal.
+    fn exclusive(&self, work: impl FnOnce()) {
+        let Some(path) = &self.0 else { return work() };
+        if let Some(dir) = path.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+            && let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path.with_extension("lock"))
+            && file.try_lock().is_ok()
+        {
+            work();
         }
+    }
+
+    fn write(&self, saved: u8, ducked: u8) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|path| crate::storage::write_atomic(path, format!("{saved} {ducked}").as_bytes()).is_ok())
     }
 
     fn clear(&self) {
@@ -62,6 +75,10 @@ impl Journal {
             self.clear();
             return;
         };
+        if saved > 100 || ducked > saved || numbers.next().is_some() {
+            self.clear();
+            return;
+        }
         let current = read();
         let restored = if current == Some(ducked) && saved != ducked { set(saved) } else { true };
         // An unreadable volume or a failed restore keeps the note for the next start.
@@ -100,13 +117,14 @@ impl Ducker {
         let (tx, rx) = mpsc::channel();
         let journal = self.journal.clone();
         let worker = std::thread::Builder::new().name("gemvoice-volume".into()).spawn(move || {
-            journal.recover(output_volume, set_output_volume);
+            journal.exclusive(|| journal.recover(output_volume, set_output_volume));
             for (percent, lease) in rx {
-                // An interrupted duck that is still unresolved is retried first.
-                if journal.pending() {
-                    journal.recover(output_volume, set_output_volume);
-                }
-                run_lease(percent, lease, &journal, output_volume, set_output_volume);
+                journal.exclusive(|| {
+                    if journal.pending() {
+                        journal.recover(output_volume, set_output_volume);
+                    }
+                    run_lease(percent, lease, &journal, output_volume, set_output_volume);
+                });
             }
         });
         if let Ok(worker) = worker {
@@ -154,8 +172,10 @@ fn run_lease(
         && active()
     {
         let target = ducked(saved, percent);
-        journal.write(saved, target);
-        if set(target) {
+        if target == saved || !journal.write(saved, target) {
+            return;
+        }
+        if active() && set(target) {
             let _ = lease.recv();
             // A failed restore keeps the note so the next start retries it.
             if !set(saved) {
@@ -316,11 +336,36 @@ mod tests {
     }
 
     #[test]
+    fn a_live_journal_cannot_be_recovered_by_another_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::at(dir.path().join("duck.txt"));
+        let mut calls = 0;
+        journal.exclusive(|| {
+            calls += 1;
+            journal.exclusive(|| panic!("lock contention must skip recovery"));
+        });
+        journal.exclusive(|| calls += 1);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn never_duck_without_a_durable_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("not-a-directory");
+        std::fs::write(&parent, "fixture").unwrap();
+        let journal = Journal::at(parent.join("duck.txt"));
+        let (_lease, rx) = mpsc::channel();
+        run_lease(30, rx, &journal, || Some(80), |_| panic!("no journal"));
+    }
+
+    #[test]
     fn a_corrupt_journal_is_discarded() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("duck.txt");
-        std::fs::write(&path, "garbage").unwrap();
-        Journal::at(path.clone()).recover(|| panic!("never read"), |_| panic!("never set"));
-        assert!(!path.exists());
+        for invalid in ["garbage", "255 20", "20 80", "80 24 extra"] {
+            std::fs::write(&path, invalid).unwrap();
+            Journal::at(path.clone()).recover(|| panic!("never read"), |_| panic!("never set"));
+            assert!(!path.exists());
+        }
     }
 }
