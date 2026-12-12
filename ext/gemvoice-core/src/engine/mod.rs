@@ -445,6 +445,13 @@ impl Engine {
         self.shared.version.load(Ordering::SeqCst)
     }
 
+    /// Feeds a key through the key listener thread as if it was pressed
+    /// (spike harness only; no key reaches any other app).
+    #[cfg(all(windows, feature = "test-hooks"))]
+    pub fn simulate_key(&self, vk: u32, down: bool) -> bool {
+        self.tap.simulate(vk, down)
+    }
+
     /// Whether the key listener is installed. It can come up on its own
     /// thread (Input Monitoring granted later) without a version bump, so
     /// pollers compare it separately.
@@ -577,6 +584,8 @@ impl Engine {
             .name("gemvoice-paste-last".into())
             .spawn(move || {
                 let chars = text.chars().count();
+                #[cfg(windows)]
+                paste::arm(crate::platform::focus::capture());
                 paste::deliver(&text, true, settings.restore_clipboard, |outcome| {
                     debug_log::event("paste.last", json!({ "outcome": outcome, "chars": chars }));
                     let message = match outcome {

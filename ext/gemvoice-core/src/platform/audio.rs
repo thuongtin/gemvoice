@@ -7,9 +7,14 @@
 //! the chunk over with `try_send` (a full queue drops the chunk and counts
 //! it). Multi-channel devices such as the reSpeaker XVF3800 or Blue Yeti X
 //! are recorded interleaved and downmixed after recording.
+//!
+//! The same code runs on WASAPI on Windows. With the `test-hooks` feature a
+//! WAV can stand in for the device ([`inject`]): it is fed in real time
+//! through the very callback path a device uses, so tests never record the
+//! room. [`open_streams`] counts live streams of either kind.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,6 +36,70 @@ const PREALLOCATED_SECS: usize = 20;
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Hard cap of one recording (keeps a dictation under the inline limit).
 pub const MAX_RECORDING_SECS: u64 = 420;
+
+/// Streams (device or injected) that exist right now.
+static OPEN_STREAMS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many input streams are open now: 0 whenever nothing records or
+/// monitors, which is how a stuck microphone shows.
+pub fn open_streams() -> usize {
+    OPEN_STREAMS.load(Ordering::SeqCst)
+}
+
+/// Counts one live stream from creation to drop.
+struct Gauge;
+
+impl Gauge {
+    fn new() -> Gauge {
+        OPEN_STREAMS.fetch_add(1, Ordering::SeqCst);
+        Gauge
+    }
+}
+
+impl Drop for Gauge {
+    fn drop(&mut self) {
+        OPEN_STREAMS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+enum Source {
+    Device(cpal::Stream),
+    #[cfg(feature = "test-hooks")]
+    Injected(injected::Player),
+}
+
+/// An open input stream. The source is dropped before the gauge.
+struct Stream {
+    source: Source,
+    _gauge: Gauge,
+}
+
+impl Stream {
+    fn new(source: Source) -> Stream {
+        Stream { source, _gauge: Gauge::new() }
+    }
+
+    fn play(&self) -> Result<(), String> {
+        match &self.source {
+            Source::Device(stream) => stream.play().map_err(|e| format!("could not start the microphone: {e}")),
+            #[cfg(feature = "test-hooks")]
+            Source::Injected(player) => {
+                player.play();
+                Ok(())
+            }
+        }
+    }
+
+    fn pause(&self) {
+        match &self.source {
+            Source::Device(stream) => {
+                let _ = stream.pause();
+            }
+            #[cfg(feature = "test-hooks")]
+            Source::Injected(player) => player.pause(),
+        }
+    }
+}
 
 /// An input device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -236,7 +305,7 @@ struct Active {
     monitor_lost: Option<Box<dyn FnOnce() + Send>>,
     configured: Instant,
     requested: Instant,
-    stream: cpal::Stream,
+    stream: Stream,
     chunks: Receiver<Chunk>,
     /// Hands drained chunk buffers back to the realtime callback for reuse.
     recycle: SyncSender<Vec<f32>>,
@@ -316,7 +385,7 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                     continue;
                 }
                 let result = result.and_then(|a| {
-                    a.stream.play().map_err(|e| format!("could not start the microphone: {e}"))?;
+                    a.stream.play()?;
                     Ok(a)
                 });
                 let playing = Instant::now();
@@ -353,7 +422,7 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 let mut failed = levels.failed();
                 let mut closing = None;
                 let recording = active.take().map(|mut a| {
-                    let _ = a.stream.pause();
+                    a.stream.pause();
                     a.drain();
                     failed |= levels.failed();
                     let Active { stream, buffer, sample_rate, channels, device, collect, .. } = a;
@@ -421,6 +490,10 @@ fn open_stream(
     requested: Instant,
     cache: &mut DeviceCache,
 ) -> Result<Active, String> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(source) = injected::current() {
+        return Ok(injected::open(&source, collect, levels, requested));
+    }
     let (device, name) = cache.resolve(id)?;
     let config = device.default_input_config().map_err(|e| format!("cannot read the microphone format: {e}"))?;
     let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
@@ -428,15 +501,17 @@ fn open_stream(
     let format = config.sample_format();
     let configured = Instant::now();
     let stream_config: cpal::StreamConfig = config.into();
+    let feeder = Feeder::new(tx, spare, levels);
     let stream = match format {
-        SampleFormat::F32 => build::<f32>(&device, &stream_config, tx, spare, levels),
-        SampleFormat::I16 => build::<i16>(&device, &stream_config, tx, spare, levels),
-        SampleFormat::I32 => build::<i32>(&device, &stream_config, tx, spare, levels),
-        SampleFormat::U16 => build::<u16>(&device, &stream_config, tx, spare, levels),
-        SampleFormat::I8 => build::<i8>(&device, &stream_config, tx, spare, levels),
+        SampleFormat::F32 => build::<f32>(&device, &stream_config, feeder, levels),
+        SampleFormat::I16 => build::<i16>(&device, &stream_config, feeder, levels),
+        SampleFormat::I32 => build::<i32>(&device, &stream_config, feeder, levels),
+        SampleFormat::U16 => build::<u16>(&device, &stream_config, feeder, levels),
+        SampleFormat::I8 => build::<i8>(&device, &stream_config, feeder, levels),
         other => return Err(format!("unsupported sample format {other}")),
     }
     .map_err(|e| format!("cannot open the microphone: {e}"))?;
+    let stream = Stream::new(Source::Device(stream));
     Ok(Active {
         monitor_lost: None,
         last_chunk: configured,
@@ -469,37 +544,55 @@ where
     chunk.extend(data.iter().map(|s| f32::from_sample(*s)));
 }
 
+/// The realtime side of a stream: converts each buffer into a (reused)
+/// chunk, stores the level and hands the chunk over without blocking.
+struct Feeder {
+    first_buffer: bool,
+    tx: SyncSender<Chunk>,
+    spare: Receiver<Vec<f32>>,
+    levels: Arc<Levels>,
+}
+
+impl Feeder {
+    fn new(tx: SyncSender<Chunk>, spare: Receiver<Vec<f32>>, levels: &Arc<Levels>) -> Feeder {
+        Feeder { first_buffer: true, tx, spare, levels: levels.clone() }
+    }
+
+    fn feed<T>(&mut self, data: &[T])
+    where
+        T: Sample,
+        f32: FromSample<T>,
+    {
+        if data.is_empty() {
+            return;
+        }
+        let first = self.first_buffer.then(Instant::now);
+        self.first_buffer = false;
+        // Reuse a drained buffer; only the first few callbacks allocate.
+        let mut chunk = self.spare.try_recv().unwrap_or_default();
+        fill_chunk(&mut chunk, data);
+        self.levels.rms_bits.store(rms_dbfs(&chunk).to_bits(), Ordering::Relaxed);
+        self.levels.peak_bits.store(peak_dbfs(&chunk).to_bits(), Ordering::Relaxed);
+        if self.tx.try_send(Chunk { samples: chunk, first }).is_err() {
+            self.levels.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 fn build<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    tx: SyncSender<Chunk>,
-    spare: Receiver<Vec<f32>>,
+    mut feeder: Feeder,
     levels: &Arc<Levels>,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample + Sample,
     f32: FromSample<T>,
 {
-    let mut first_buffer = true;
-    let data_levels = levels.clone();
     let error_levels = levels.clone();
     device.build_input_stream::<T, _, _>(
         *config,
-        move |data: &[T], _| {
-            if data.is_empty() {
-                return;
-            }
-            let first = first_buffer.then(Instant::now);
-            first_buffer = false;
-            // Reuse a drained buffer; only the first few callbacks allocate.
-            let mut chunk = spare.try_recv().unwrap_or_default();
-            fill_chunk(&mut chunk, data);
-            data_levels.rms_bits.store(rms_dbfs(&chunk).to_bits(), Ordering::Relaxed);
-            data_levels.peak_bits.store(peak_dbfs(&chunk).to_bits(), Ordering::Relaxed);
-            if tx.try_send(Chunk { samples: chunk, first }).is_err() {
-                data_levels.dropped.fetch_add(1, Ordering::Relaxed);
-            }
-        },
+        move |data: &[T], _| feeder.feed(data),
         move |err| {
             // The error callback is not the realtime one; log only the first.
             if !error_levels.failed.swap(true, Ordering::Relaxed) {
@@ -509,6 +602,13 @@ where
         None,
     )
 }
+
+#[cfg(feature = "test-hooks")]
+pub use injected::inject;
+
+#[cfg(feature = "test-hooks")]
+#[path = "audio_injected.rs"]
+mod injected;
 
 #[cfg(test)]
 mod tests {

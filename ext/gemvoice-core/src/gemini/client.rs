@@ -37,10 +37,27 @@ pub struct ClientConfig {
     pub backoff: Duration,
 }
 
+/// With the `test-hooks` feature only, `GEMVOICE_API_BASE` may point the
+/// client at a mock on this machine. Anything but `http://127.0.0.1:<port>`
+/// is ignored, so a key can never be sent anywhere else this way.
+#[cfg(feature = "test-hooks")]
+pub fn loopback_base(value: &str) -> Option<String> {
+    let port = value.strip_prefix("http://127.0.0.1:")?;
+    (!port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())).then(|| value.to_owned())
+}
+
+fn default_base() -> String {
+    #[cfg(feature = "test-hooks")]
+    if let Some(base) = std::env::var("GEMVOICE_API_BASE").ok().as_deref().and_then(loopback_base) {
+        return base;
+    }
+    API_BASE.to_owned()
+}
+
 impl Default for ClientConfig {
     fn default() -> Self {
         ClientConfig {
-            base_url: API_BASE.to_owned(),
+            base_url: default_base(),
             request_timeout: Duration::from_secs(60),
             long_timeout: Duration::from_secs(60 * 30),
             max_attempts: 3,
@@ -688,5 +705,15 @@ mod tests {
         assert!(RemoteFile::from_json(&serde_json::json!({"name": "other"})).is_err());
         assert_eq!(mime_for_extension("MP3"), Some("audio/mp3"));
         assert_eq!(mime_for_extension("txt"), None);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn only_a_loopback_base_is_accepted() {
+        assert_eq!(loopback_base("http://127.0.0.1:8080").as_deref(), Some("http://127.0.0.1:8080"));
+        for bad in ["https://example.com", "http://127.0.0.1:", "http://127.0.0.1:80/x", "http://127.0.0.1.evil:1", ""]
+        {
+            assert_eq!(loopback_base(bad), None, "{bad}");
+        }
     }
 }

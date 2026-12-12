@@ -1,19 +1,66 @@
-//! macOS integrations: microphone capture, the global key tap, pasting,
-//! the focused text field, privacy permissions, output-volume ducking, the pointer position,
-//! the Dock icon and cleanup on SIGTERM.
+//! OS integrations: microphone capture, the global key listener, putting
+//! text into the target app, the focused element, privacy permissions,
+//! output-volume ducking, the pointer position, the app's presence (Dock)
+//! and cleanup on termination.
+//!
+//! `audio` (cpal: CoreAudio on macOS, WASAPI on Windows) is shared. Every
+//! other module has a macOS file here and a Windows adapter with the same
+//! public items under `windows/`, so the engine compiles unchanged on both.
 
-pub mod app;
 pub mod audio;
+
+#[cfg(target_os = "macos")]
+pub mod app;
+#[cfg(target_os = "macos")]
 pub mod ducking;
+#[cfg(target_os = "macos")]
 pub mod focus;
+#[cfg(target_os = "macos")]
 pub mod key_tap;
+#[cfg(target_os = "macos")]
 pub mod login;
+#[cfg(target_os = "macos")]
 pub mod paste;
+#[cfg(target_os = "macos")]
 pub mod permissions;
+#[cfg(target_os = "macos")]
 pub mod pointer;
+#[cfg(target_os = "macos")]
+pub mod terminate;
+
+#[cfg(windows)]
+#[path = "windows/app.rs"]
+pub mod app;
+#[cfg(windows)]
+#[path = "windows/ducking.rs"]
+pub mod ducking;
+#[cfg(windows)]
+#[path = "windows/focus.rs"]
+pub mod focus;
+#[cfg(windows)]
+#[path = "windows/key_tap.rs"]
+pub mod key_tap;
+#[cfg(windows)]
+#[path = "windows/keys.rs"]
+pub mod keys;
+#[cfg(windows)]
+#[path = "windows/login.rs"]
+pub mod login;
+#[cfg(windows)]
+#[path = "windows/paste.rs"]
+pub mod paste;
+#[cfg(windows)]
+#[path = "windows/permissions.rs"]
+pub mod permissions;
+#[cfg(windows)]
+#[path = "windows/pointer.rs"]
+pub mod pointer;
+#[cfg(windows)]
+#[path = "windows/terminate.rs"]
 pub mod terminate;
 
 /// Stamped into the `EVENT_SOURCE_USER_DATA` field of the keyboard events
 /// GemVoice posts itself (the Cmd+V of a paste), so the key tap can tell
-/// them from the user's keys ("GVPS" in ASCII).
+/// them from the user's keys ("GVPS" in ASCII). On Windows the same value
+/// goes into `dwExtraInfo` of the `SendInput` events.
 pub(crate) const SYNTHETIC_EVENT_MARK: i64 = 0x4756_5053;

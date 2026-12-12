@@ -3,14 +3,14 @@
 
 pub mod debug_log;
 pub mod dictation;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub mod engine;
 pub mod gemini;
 pub mod hex_import;
 pub mod history;
 pub mod hotkey;
 pub mod keychain;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub mod platform;
 pub mod settings;
 pub mod sounds_like;

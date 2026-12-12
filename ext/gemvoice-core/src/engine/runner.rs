@@ -351,6 +351,9 @@ impl Runner {
         self.started = None;
         self.opening = Some(at);
         self.cancel = Arc::new(AtomicBool::new(false));
+        // Windows inserts only into the target that had the focus now.
+        #[cfg(windows)]
+        paste::arm(crate::platform::focus::capture());
         self.monitor_cancel.store(true, Ordering::Release);
         // Acknowledge the press atomically. No Keychain, CoreAudio, disk
         // logging or volume work on the path to this notification.
@@ -596,6 +599,8 @@ impl Runner {
         match self.machine.phase() {
             Phase::Recording | Phase::Transcribing => {
                 self.cancel.store(true, Ordering::SeqCst);
+                #[cfg(windows)]
+                paste::disarm();
                 if self.machine.phase() == Phase::Recording {
                     self.recorder.discard();
                     self.duck.end();
@@ -623,6 +628,8 @@ impl Runner {
             json!({ "session": self.machine.session(), "phase": self.machine.phase().as_str(), "code": code }),
         );
         self.cancel.store(true, Ordering::Release);
+        #[cfg(windows)]
+        paste::disarm();
         if self.machine.phase() == Phase::Recording {
             self.recorder.discard();
         }
