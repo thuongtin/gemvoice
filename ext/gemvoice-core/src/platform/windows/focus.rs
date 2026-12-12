@@ -26,6 +26,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub struct Target {
     pub window: isize,
     pub control: isize,
+    /// The UI Automation identity of the focused element (a hash of its
+    /// runtime id), which tells apart fields inside one window.
+    pub element: Option<u64>,
     /// Set by the test harness instead of read from the foreground.
     pub pinned: bool,
 }
@@ -57,17 +60,26 @@ pub enum Decision {
     ReadOnly,
     /// The target runs as administrator; typing would be dropped.
     Elevated,
+    /// The focused field could not be identified, so it cannot be checked.
+    Unverified,
 }
 
 /// Decides whether the transcript may go into `armed` (captured at the
 /// start) given the target that has the focus now.
 pub fn decide(armed: Option<Target>, current: Option<Target>, probe: impl Fn(&Target) -> Probe) -> Decision {
-    let (Some(armed), Some(current)) = (armed, current) else {
+    let Some(armed) = armed else {
         return Decision::NoTarget;
     };
     let found = probe(&armed);
     if !found.alive {
-        Decision::TargetGone
+        return Decision::TargetGone;
+    }
+    let Some(current) = current else {
+        return Decision::NoTarget;
+    };
+    if !armed.pinned && armed.element.is_none() {
+        // Without the element's identity a move inside the window cannot be seen.
+        Decision::Unverified
     } else if armed != current {
         Decision::TargetChanged
     } else if found.elevated {
@@ -175,7 +187,9 @@ pub fn probe(target: &Target) -> Probe {
     let style = unsafe { GetWindowLongPtrW(target.control as _, GWL_STYLE) };
     Probe {
         alive,
-        read_only: refuses_typing(&class_name(target.control), style) || refuses_typing(&class_name(target.window), 0),
+        read_only: refuses_typing(&class_name(target.control), style)
+            || refuses_typing(&class_name(target.window), 0)
+            || super::uia::focused_read_only(),
         elevated: elevated(target.window),
     }
 }
@@ -199,7 +213,7 @@ pub fn pin(control: Option<Option<isize>>) {
 #[cfg(feature = "test-hooks")]
 fn pinned() -> Option<Option<Target>> {
     let pinned = *pin::PINNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    pinned.map(|control| control.map(|control| Target { window: control, control, pinned: true }))
+    pinned.map(|control| control.map(|control| Target { window: control, control, element: None, pinned: true }))
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -225,7 +239,12 @@ pub fn capture() -> Option<Target> {
     // SAFETY: `info` is a valid, sized out structure.
     let ok = thread != 0 && unsafe { GetGUIThreadInfo(thread, &mut info) } != 0;
     let control = if ok && !info.hwndFocus.is_null() { info.hwndFocus } else { window };
-    Some(Target { window: window as isize, control: control as isize, pinned: false })
+    Some(Target {
+        window: window as isize,
+        control: control as isize,
+        element: super::uia::focused_element(),
+        pinned: false,
+    })
 }
 
 #[cfg(test)]
@@ -234,7 +253,7 @@ mod tests {
     use proptest::prelude::*;
 
     fn target(window: isize, control: isize) -> Target {
-        Target { window, control, pinned: false }
+        Target { window, control, element: Some(9), pinned: false }
     }
 
     const FINE: Probe = Probe { alive: true, read_only: false, elevated: false };
@@ -257,6 +276,19 @@ mod tests {
         assert_eq!(decide(Some(a), None, |_| FINE), Decision::NoTarget);
         assert_eq!(decide(None, Some(a), |_| FINE), Decision::NoTarget);
         assert_eq!(decide(Some(a), Some(a), |_| Probe::default()), Decision::TargetGone);
+        assert_eq!(decide(Some(a), None, |_| Probe::default()), Decision::TargetGone, "closed, nothing focused");
+    }
+
+    #[test]
+    fn another_field_inside_the_same_window_gets_nothing() {
+        let a = target(1, 2);
+        let b = Target { element: Some(10), ..a };
+        assert_eq!(decide(Some(a), Some(b), |_| FINE), Decision::TargetChanged);
+        let unknown = Target { element: None, ..a };
+        assert_eq!(decide(Some(a), Some(unknown), |_| FINE), Decision::TargetChanged, "no longer identifiable");
+        assert_eq!(decide(Some(unknown), Some(unknown), |_| FINE), Decision::Unverified);
+        let pinned = Target { element: None, pinned: true, ..a };
+        assert_eq!(decide(Some(pinned), Some(pinned), |_| FINE), Decision::Insert(pinned));
     }
 
     #[test]
@@ -297,16 +329,17 @@ mod tests {
     proptest! {
         #[test]
         fn text_goes_only_to_the_captured_writable_target(
-            armed in proptest::option::of((0isize..4, 0isize..4)),
-            current in proptest::option::of((0isize..4, 0isize..4)),
+            armed in proptest::option::of((0isize..4, 0isize..4, proptest::option::of(0u64..3))),
+            current in proptest::option::of((0isize..4, 0isize..4, proptest::option::of(0u64..3))),
             alive in any::<bool>(),
             read_only in any::<bool>(),
             elevated in any::<bool>(),
         ) {
-            let armed = armed.map(|(w, c)| target(w, c));
-            let current = current.map(|(w, c)| target(w, c));
+            let armed = armed.map(|(w, c, e)| Target { element: e, ..target(w, c) });
+            let current = current.map(|(w, c, e)| Target { element: e, ..target(w, c) });
             if let Decision::Insert(t) = decide(armed, current, |_| Probe { alive, read_only, elevated }) {
                 prop_assert!(alive && !read_only && !elevated);
+                prop_assert!(t.element.is_some(), "an unidentified field never gets text");
                 prop_assert_eq!(Some(t), armed);
                 prop_assert_eq!(Some(t), current);
             }

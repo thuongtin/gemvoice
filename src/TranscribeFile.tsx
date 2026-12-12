@@ -4,7 +4,7 @@ import { Scroll, signal, Text, View } from "nsh";
 import { GemVoice, type FileOutput } from "gemvoice-native";
 import { baseName, duration, FILE_VIEWS, fileViews, type OutputTab, shownView, usd, withExtension } from "./format";
 import { ICONS } from "./icons";
-import { attempt, fail, inform, status } from "./state";
+import { attempt, copyText, fail, inform, status } from "./state";
 import { Badge, Btn, Card, Heading, Segmented } from "./ui";
 
 type Mode = "vocabulary" | "diarization";
@@ -135,9 +135,7 @@ function Result(props: {
         <Btn
           label="Copy"
           icon={ICONS.copy}
-          onPress={() => {
-            if (GemVoice.copy(text())) inform("Copied");
-          }}
+          onPress={() => copyText(text())}
         />
         <Btn label="Export..." onPress={() => props.onExport(props.output)} />
       </View>

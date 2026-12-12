@@ -62,6 +62,9 @@ mod registry;
 #[path = "windows/terminate.rs"]
 pub mod terminate;
 #[cfg(windows)]
+#[path = "windows/uia.rs"]
+mod uia;
+#[cfg(windows)]
 #[path = "windows/volume.rs"]
 pub mod volume;
 

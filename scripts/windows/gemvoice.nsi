@@ -55,11 +55,13 @@ VIAddVersionKey "LegalCopyright" "Thuong Tin"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-; Stops a GemVoice started from $INSTDIR (and only that one), so its files can be replaced.
+; Stops a GemVoice started from $INSTDIR (and only that one), so its files can be replaced. The
+; installer is 32-bit and so is the PowerShell it starts, which cannot read a 64-bit process's Path;
+; Win32_Process.ExecutablePath works from both.
 !macro StopRunning
-  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -Command "Get-Process ${APP} -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq '$INSTDIR\${APP}.exe' } | Stop-Process -Force"`
+  nsExec::Exec `powershell.exe -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq '${APP}.exe' -and $$_.ExecutablePath -eq '$INSTDIR\${APP}.exe' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force }"`
   Pop $0
-  Sleep 500
+  Sleep 800
 !macroend
 
 Section "${APP}" SecApp
@@ -69,7 +71,11 @@ Section "${APP}" SecApp
   SetOutPath "$INSTDIR"
   ; An upgrade replaces the program files only; stale bundle files go first.
   RMDir /r "$INSTDIR\nsh"
+  ClearErrors
   File /r "${SRC}\*.*"
+  IfErrors 0 +3
+    MessageBox MB_ICONSTOP "${APP} is still running and could not be replaced. Quit it from the tray and run Setup again." /SD IDOK
+    Abort
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${APP}.exe" "" "$INSTDIR\${APP}.exe" 0
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP}"

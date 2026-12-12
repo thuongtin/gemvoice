@@ -6,7 +6,7 @@ import { GemVoice, type Entry } from "gemvoice-native";
 import { dayKey, dayLabel, duration, groupBy, timeOfDay, usd } from "./format";
 import { ICONS } from "./icons";
 import { IS_WINDOWS } from "./platformText";
-import { attempt, inform, status, version } from "./state";
+import { attempt, copyText, inform, status, version } from "./state";
 import { Badge, Btn, Field, Heading, IconBtn, Segmented } from "./ui";
 
 type Kind = "all" | "dictation" | "file";
@@ -118,9 +118,7 @@ function EntryRow(props: { entry: Entry }) {
         <IconBtn
           label="Copy"
           icon={ICONS.copyChip}
-          onPress={() => {
-            if (GemVoice.copy(entry().transcript)) inform("Copied");
-          }}
+          onPress={() => copyText(entry().transcript)}
         />
         <IconBtn
           label="Delete"

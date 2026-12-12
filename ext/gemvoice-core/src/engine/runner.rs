@@ -237,6 +237,13 @@ impl Runner {
             return;
         }
         let phase = self.machine.phase();
+        // Windows types long texts character by character; Escape stops it.
+        #[cfg(windows)]
+        if matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. }) && phase == Phase::Pasting {
+            debug_log::event("hotkey.escape", json!({ "phase": phase.as_str() }));
+            paste::stop_typing();
+            return;
+        }
         if matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. }) && escape_cancels(phase) {
             debug_log::event("hotkey.escape", json!({ "phase": phase.as_str() }));
             self.cancel();

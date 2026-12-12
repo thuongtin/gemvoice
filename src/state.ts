@@ -51,6 +51,12 @@ export function inform(text: string): void {
   notice.set({ text, error: false });
 }
 
+/** Copies `text` for a Copy button and says whether it worked. */
+export function copyText(text: string): void {
+  if (GemVoice.copy(text)) inform("Copied");
+  else fail("Could not copy to the clipboard (another app may be using it)");
+}
+
 /** Shows what a failed native call threw in the notice line. */
 export function fail(error: unknown): void {
   notice.set({ text: errorText(error), error: true });
