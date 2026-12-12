@@ -77,6 +77,10 @@ impl Store {
         if let Some(dir) = std::env::var_os("GEMVOICE_DATA_DIR").filter(|d| !d.is_empty()) {
             return PathBuf::from(dir);
         }
+        #[cfg(windows)]
+        if let Some(app_data) = std::env::var_os("APPDATA").filter(|d| !d.is_empty()) {
+            return PathBuf::from(app_data).join("com.thuongtin.gemvoice");
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
         home.join("Library/Application Support/com.thuongtin.gemvoice")
     }

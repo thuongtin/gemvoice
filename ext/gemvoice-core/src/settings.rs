@@ -69,6 +69,10 @@ pub struct Settings {
     pub microphone: Option<String>,
     pub paste_method: PasteMethod,
     pub restore_clipboard: bool,
+    /// Windows: fields that take no text bound to them (web pages, Electron
+    /// and WinUI apps, terminals) get the clipboard and a paste chord. Off,
+    /// they are refused and the text stays in History. Unused on macOS.
+    pub clipboard_insert: bool,
     pub ducking: bool,
     /// Output volume while recording, in percent of the current volume.
     pub duck_percent: u8,
@@ -93,6 +97,7 @@ impl Default for Settings {
             microphone: None,
             paste_method: PasteMethod::Paste,
             restore_clipboard: true,
+            clipboard_insert: true,
             ducking: false,
             duck_percent: 30,
             launch_at_login: false,
@@ -121,6 +126,11 @@ impl Settings {
         if self.legacy_show_hud.take() == Some(false) {
             self.hud_position = HudPosition::Hidden;
         }
+        // A shortcut saved on an unnamed key (an earlier Windows build could
+        // record one) would fire on ordinary typing.
+        if !self.hotkey.is_valid() {
+            self.hotkey = Hotkey::default();
+        }
         self
     }
 }
@@ -135,8 +145,9 @@ mod tests {
         let settings = settings.normalized();
         assert_eq!(settings.hotkey_mode, HotkeyMode::Toggle);
         assert_eq!(settings.duck_percent, 100);
-        assert_eq!(settings.hotkey, Hotkey::option());
+        assert_eq!(settings.hotkey, Hotkey::default());
         assert_eq!(settings.hud_position, HudPosition::Bottom);
+        assert!(settings.clipboard_insert, "older files turn the clipboard insertion on");
     }
 
     #[test]
@@ -144,6 +155,9 @@ mod tests {
         let json = serde_json::to_string(&Settings { hotkey: Hotkey::f18(), ..Settings::default() }).unwrap();
         let loaded: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.normalized().hotkey, Hotkey::f18());
+        let anonymous = Hotkey { key_code: Some(crate::hotkey::KEY_ANONYMOUS), modifiers: Default::default() };
+        let saved = Settings { hotkey: anonymous, ..Settings::default() };
+        assert_eq!(saved.normalized().hotkey, Hotkey::default(), "never a shortcut on an unnamed key");
     }
 
     #[test]

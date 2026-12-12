@@ -422,3 +422,54 @@ fn option_click_disarms_a_menu_bar_recording_and_option_drag_cancels_a_hold() {
     f.key(KeyInput::Mouse { modifiers: option, drag: true });
     assert_eq!(f.view().phase, Phase::Idle);
 }
+
+/// Puts the runner in Pasting for a new session, as a transcript would.
+#[cfg(windows)]
+fn pasting(f: &mut Fixture) -> u64 {
+    f.runner.machine.apply(Event::Start).unwrap();
+    f.runner.machine.apply(Event::Stop).unwrap();
+    let session = f.runner.machine.session();
+    f.runner.machine.apply(Event::Transcribed { session }).unwrap();
+    session
+}
+
+#[cfg(windows)]
+#[test]
+fn a_refused_insertion_shows_a_notice_and_a_cancel_or_insert_goes_idle() {
+    let mut f = Fixture::new();
+    let session = pasting(&mut f);
+    f.runner.pasted(session, PasteOutcome::Unsupported);
+    let view = f.view();
+    assert_eq!(view.phase, Phase::Error, "the HUD shows refusals");
+    assert_eq!(view.error.as_deref(), Some(paste::message(PasteOutcome::Unsupported)));
+    assert!(f.runner.error_at.is_some(), "held, then idle");
+    f.runner.handle(Command::Cancel);
+    assert_eq!(f.view().phase, Phase::Idle, "Escape dismisses the notice");
+
+    for (outcome, line) in [
+        (PasteOutcome::Cancelled, "Cancelled: nothing typed. The text is in History"),
+        (PasteOutcome::Pasted, "Inserted into the app"),
+    ] {
+        let session = pasting(&mut f);
+        f.runner.pasted(session, outcome);
+        let view = f.view();
+        assert_eq!((view.phase, view.error), (Phase::Idle, None));
+        assert_eq!(view.message.as_deref(), Some(line));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_late_delivery_result_never_touches_the_next_session() {
+    let mut f = Fixture::new();
+    let old = pasting(&mut f);
+    f.runner.pasted(old, PasteOutcome::Pasted);
+    let new = pasting(&mut f);
+    for outcome in [PasteOutcome::Cancelled, PasteOutcome::Unsupported, PasteOutcome::Pasted] {
+        f.runner.pasted(old, outcome);
+        assert_eq!(f.view().phase, Phase::Idle, "{outcome:?}");
+        assert_eq!(f.runner.machine.phase(), Phase::Pasting, "{outcome:?}");
+    }
+    f.runner.pasted(new, PasteOutcome::Pasted);
+    assert_eq!(f.view().message.as_deref(), Some("Inserted into the app"));
+}

@@ -445,6 +445,13 @@ impl Engine {
         self.shared.version.load(Ordering::SeqCst)
     }
 
+    /// Feeds a key through the key listener thread as if it was pressed
+    /// (spike harness only; no key reaches any other app).
+    #[cfg(all(windows, feature = "test-hooks"))]
+    pub fn simulate_key(&self, vk: u32, down: bool) -> bool {
+        self.tap.simulate(vk, down)
+    }
+
     /// Whether the key listener is installed. It can come up on its own
     /// thread (Input Monitoring granted later) without a version bump, so
     /// pollers compare it separately.
@@ -577,13 +584,20 @@ impl Engine {
             .name("gemvoice-paste-last".into())
             .spawn(move || {
                 let chars = text.chars().count();
+                #[cfg(windows)]
+                paste::arm(crate::platform::focus::capture());
+                #[cfg(windows)]
+                paste::allow_clipboard(settings.clipboard_insert);
                 paste::deliver(&text, true, settings.restore_clipboard, |outcome| {
                     debug_log::event("paste.last", json!({ "outcome": outcome, "chars": chars }));
+                    #[cfg(not(windows))]
                     let message = match outcome {
                         PasteOutcome::Pasted => "Pasted the last transcript",
                         PasteOutcome::Copied => "Copied the last transcript; allow Accessibility to paste",
                         PasteOutcome::Failed => "Could not use the clipboard",
                     };
+                    #[cfg(windows)]
+                    let message = paste::last_message(outcome);
                     shared.update_view(|v| v.message = Some(message.into()));
                 });
             })
@@ -716,6 +730,8 @@ impl Engine {
                 permissions::request_input_monitoring();
             }
             permissions::Pane::Accessibility => {}
+            #[cfg(windows)]
+            permissions::Pane::StartupApps => {}
         }
         permissions::open(pane).map_err(|e| e.to_string())
     }
@@ -772,6 +788,12 @@ impl Engine {
         }
         if !self.tap.stopped() {
             debug_log::event("keytap.stop_timeout", serde_json::Value::Null);
+        }
+        // A paste in progress, or one moments ago, still owes the user their
+        // clipboard; a restore needs at most 3 s (Remote Desktop) plus retries.
+        #[cfg(windows)]
+        if !paste::finish_for_quit(Duration::from_secs(5)) {
+            debug_log::event("paste.restore_abandoned", serde_json::Value::Null);
         }
     }
 }

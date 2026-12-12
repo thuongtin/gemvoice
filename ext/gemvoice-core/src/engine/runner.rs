@@ -74,6 +74,15 @@ pub(super) struct Runner {
     microphone: Option<String>,
 }
 
+/// What a recording blocked by the Windows microphone privacy switches says.
+#[cfg(windows)]
+const MIC_DENIED: &str = "Microphone access is off in Windows Settings > Privacy & security > Microphone. Turn it on for desktop apps, then try again";
+
+/// Whether a Windows microphone privacy switch blocks GemVoice.
+#[cfg(windows)]
+fn mic_blocked() -> bool {
+    crate::platform::permissions::check().microphone == crate::platform::permissions::Access::Denied
+}
 impl Runner {
     pub(super) fn new(shared: Arc<Shared>, tx: Sender<Command>, recorder: Recorder) -> Runner {
         let settings = shared.settings();
@@ -100,6 +109,7 @@ impl Runner {
     }
 
     pub(super) fn run(mut self, rx: &Receiver<Command>) {
+        self.sync_key_filter();
         loop {
             let received = match self.next_wait() {
                 Some(wait) => rx.recv_timeout(wait),
@@ -168,6 +178,7 @@ impl Runner {
                 let settings = self.shared.settings();
                 if self.matcher.hotkey() != settings.hotkey {
                     self.matcher.set_hotkey(settings.hotkey);
+                    self.sync_key_filter();
                 }
                 if self.microphone != settings.microphone {
                     self.microphone = settings.microphone;
@@ -179,6 +190,7 @@ impl Runner {
             }
             Command::CaptureHotkey(on) => {
                 self.capture = on.then(Capture::default);
+                self.sync_key_filter();
                 self.publish();
             }
             Command::Monitor(on) => {
@@ -229,10 +241,19 @@ impl Runner {
                 }
             }
             self.capture = None;
+            self.sync_key_filter();
             self.publish();
             return;
         }
         let phase = self.machine.phase();
+        // Windows: Escape while the text is on its way stops a write that
+        // has not happened yet.
+        #[cfg(windows)]
+        if matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. }) && phase == Phase::Pasting {
+            debug_log::event("hotkey.escape", json!({ "phase": phase.as_str() }));
+            self.cancel();
+            return;
+        }
         if matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. }) && escape_cancels(phase) {
             debug_log::event("hotkey.escape", json!({ "phase": phase.as_str() }));
             self.cancel();
@@ -287,6 +308,17 @@ impl Runner {
     fn publish(&self) {
         self.publish_with(|_| {});
     }
+
+    /// The Windows key hook keeps only the shortcut key's identity (every
+    /// key while a new shortcut is recorded); tell it which. macOS's tap
+    /// has no such filter.
+    #[cfg(windows)]
+    fn sync_key_filter(&self) {
+        crate::platform::key_tap::set_filter(self.matcher.hotkey(), self.capture.is_some());
+    }
+
+    #[cfg(not(windows))]
+    fn sync_key_filter(&self) {}
 
     fn publish_with(&self, edit: impl FnOnce(&mut super::View)) {
         let (phase, session) = (self.machine.phase(), self.machine.session());
@@ -351,6 +383,9 @@ impl Runner {
         self.started = None;
         self.opening = Some(at);
         self.cancel = Arc::new(AtomicBool::new(false));
+        // Windows inserts only into the target that had the focus now.
+        #[cfg(windows)]
+        paste::arm(crate::platform::focus::capture());
         self.monitor_cancel.store(true, Ordering::Release);
         // Acknowledge the press atomically. No Keychain, CoreAudio, disk
         // logging or volume work on the path to this notification.
@@ -414,7 +449,14 @@ impl Runner {
                 }
                 debug_log::event("dictation.start", json!({"session":session,"ducking":settings.ducking}));
             }
-            Err(e) => self.fault("start_failed", e),
+            Err(e) => {
+                #[cfg(windows)]
+                if mic_blocked() {
+                    self.fault("mic_denied", MIC_DENIED.into());
+                    return;
+                }
+                self.fault("start_failed", e);
+            }
         }
     }
 
@@ -434,6 +476,13 @@ impl Runner {
             self.fault("no_audio", "The microphone returned no audio".into());
             return;
         };
+        // Windows hands a microphone its privacy switches block over as zeros.
+        #[cfg(windows)]
+        if crate::platform::audio::digital_silence(&recording.mono) && mic_blocked() {
+            debug_log::event("dictation.mic_denied", json!({ "session": self.machine.session() }));
+            self.fault("mic_denied", MIC_DENIED.into());
+            return;
+        }
         let settings = self.shared.settings();
         let gate = SilenceGate { threshold_dbfs: settings.silence_threshold_dbfs, ..SilenceGate::default() };
         let verdict = gate.check(&recording.mono, recording.sample_rate);
@@ -556,6 +605,8 @@ impl Runner {
             };
             let paste_now = settings.paste_method == PasteMethod::Paste;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(windows)]
+                paste::allow_clipboard(settings.clipboard_insert);
                 paste::deliver(&text, paste_now, settings.restore_clipboard, done);
             }));
             if result.is_err() && !sent.get() {
@@ -569,14 +620,24 @@ impl Runner {
     }
 
     fn pasted(&mut self, session: u64, outcome: PasteOutcome) {
-        if self.machine.apply(Event::Pasted { session }).is_err() {
+        let current = self.machine.phase() == Phase::Pasting && self.machine.session() == session;
+        let paste_wanted = self.shared.settings().paste_method == PasteMethod::Paste;
+        let done = json!({ "session": session, "outcome": outcome, "paste_wanted": paste_wanted });
+        // Windows never copies on its own; a refusal says why nothing was
+        // typed in the HUD and on Home for the error hold.
+        #[cfg(windows)]
+        if outcome.refused() {
+            if current {
+                debug_log::event("dictation.done", done);
+                self.notice(paste::message(outcome));
+            }
             return;
         }
-        let paste_wanted = self.shared.settings().paste_method == PasteMethod::Paste;
-        debug_log::event(
-            "dictation.done",
-            json!({ "session": session, "outcome": outcome, "paste_wanted": paste_wanted }),
-        );
+        if !current || self.machine.apply(Event::Pasted { session }).is_err() {
+            return;
+        }
+        debug_log::event("dictation.done", done);
+        #[cfg(not(windows))]
         let message = match outcome {
             PasteOutcome::Pasted => "Pasted",
             PasteOutcome::Copied if paste_wanted => {
@@ -585,6 +646,8 @@ impl Runner {
             PasteOutcome::Copied => "Copied to the clipboard",
             PasteOutcome::Failed => "Could not use the clipboard",
         };
+        #[cfg(windows)]
+        let message = paste::message(outcome);
         self.back_to_idle(Some(message));
     }
 
@@ -596,6 +659,8 @@ impl Runner {
         match self.machine.phase() {
             Phase::Recording | Phase::Transcribing => {
                 self.cancel.store(true, Ordering::SeqCst);
+                #[cfg(windows)]
+                paste::disarm();
                 if self.machine.phase() == Phase::Recording {
                     self.recorder.discard();
                     self.duck.end();
@@ -610,8 +675,29 @@ impl Runner {
                 self.error_at = None;
                 self.back_to_idle(None);
             }
+            // Windows: the delivery reports `Cancelled` when this came before
+            // the write, and what happened when it came after.
+            #[cfg(windows)]
+            Phase::Pasting => {
+                let stopped = paste::cancel();
+                debug_log::event("paste.cancel", json!({ "session": self.machine.session(), "before_write": stopped }));
+            }
             _ => {}
         }
+    }
+
+    /// Shows a refused insertion like an error: in the HUD and on Home for
+    /// the error hold, then idle. The text is already in History.
+    #[cfg(windows)]
+    fn notice(&mut self, message: &str) {
+        if self.machine.apply(Event::Fault).is_err() {
+            return;
+        }
+        self.error_at = Some(Instant::now());
+        self.publish_with(|v| {
+            v.message = None;
+            v.error = Some(message.to_owned());
+        });
     }
 
     /// Closes everything and shows `message`; outside an active dictation
@@ -623,6 +709,8 @@ impl Runner {
             json!({ "session": self.machine.session(), "phase": self.machine.phase().as_str(), "code": code }),
         );
         self.cancel.store(true, Ordering::Release);
+        #[cfg(windows)]
+        paste::disarm();
         if self.machine.phase() == Phase::Recording {
             self.recorder.discard();
         }

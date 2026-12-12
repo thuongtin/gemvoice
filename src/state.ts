@@ -3,6 +3,7 @@
 import { computed, signal } from "nsh";
 import { GemVoice, type Prefs, type Status } from "gemvoice-native";
 import { errorText } from "./format";
+import { DEFAULT_HOTKEY } from "./platformText";
 
 /** The status shown until the engine's signal arrives. */
 export const EMPTY_STATUS: Status = {
@@ -17,7 +18,7 @@ export const EMPTY_STATUS: Status = {
   device: null,
   error: null,
   message: null,
-  hotkeyLabel: "Option",
+  hotkeyLabel: DEFAULT_HOTKEY,
   keyTapActive: false,
   hudPosition: "bottom",
   latest: null,
@@ -48,6 +49,12 @@ export const notice = signal<{ text: string; error: boolean } | null>(null);
 /** Shows `text` in the notice line. */
 export function inform(text: string): void {
   notice.set({ text, error: false });
+}
+
+/** Copies `text` for a Copy button and says whether it worked. */
+export function copyText(text: string): void {
+  if (GemVoice.copy(text)) inform("Copied");
+  else fail("Could not copy to the clipboard (another app may be using it)");
 }
 
 /** Shows what a failed native call threw in the notice line. */
@@ -93,10 +100,16 @@ export function updatePrefs(patch: Partial<Prefs>): void {
 /** Whether macOS opens GemVoice at login, as the system last reported it. */
 export const launchAtLogin = signal(false);
 
-/** Asks the system again: the user may change it in System Settings. */
+/** Windows: the login entry exists but is turned off in Startup apps. */
+export const launchAtLoginBlocked = signal(false);
+
+/** Asks the system again: the user may change it in System Settings (or Startup apps). */
 export function refreshLaunchAtLogin(): void {
   GemVoice.launchAtLogin()
     .then(launchAtLogin.set)
+    .catch(() => {});
+  GemVoice.launchAtLoginBlocked()
+    .then(launchAtLoginBlocked.set)
     .catch(() => {});
 }
 

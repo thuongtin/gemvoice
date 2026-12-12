@@ -11,12 +11,14 @@ import {
   keyChanged,
   keyRevision,
   launchAtLogin,
+  launchAtLoginBlocked,
   prefs,
   refreshLaunchAtLogin,
   setLaunchAtLogin,
   updatePrefs,
 } from "./state";
 import { Badge, Btn, Card, Field, Heading, Segmented, Toggle } from "./ui";
+import { IS_WINDOWS, KEY_STORE, KEY_STORE_SHORT } from "./platformText";
 import { checkNow, installedVersion } from "./updates";
 import { HotkeyCard, MicrophoneCard } from "./widgets";
 
@@ -53,7 +55,7 @@ function KeyCard() {
     GemVoice.saveKey(key)
       .then((masked) => {
         draft.set("");
-        inform(`Saved key ${masked} to the Keychain`);
+        inform(`Saved key ${masked} to the ${KEY_STORE_SHORT}`);
         keyChanged();
       })
       .catch(fail);
@@ -74,7 +76,7 @@ function KeyCard() {
           <Text class="font-mono text-sm text-ink-soft">{info()?.masked ?? "No key set"}</Text>
         </View>
         {source() ? (
-          <Badge label={source() === "keychain" ? "Keychain" : "GEMINI_API_KEY"} tone="teal" />
+          <Badge label={source() === "keychain" ? KEY_STORE_SHORT : "GEMINI_API_KEY"} tone="teal" />
         ) : (
           <Badge label="Missing" tone="amber" />
         )}
@@ -96,7 +98,7 @@ function KeyCard() {
           onPress={() =>
             GemVoice.clearKey()
               .then(() => {
-                inform("Removed the key from the Keychain");
+                inform(`Removed the key from the ${KEY_STORE_SHORT}`);
                 keyChanged();
               })
               .catch(fail)
@@ -108,7 +110,7 @@ function KeyCard() {
         <Text class={`text-sm ${result()?.ok ? "text-teal-ink" : "text-danger"}`}>{result()?.text ?? ""}</Text>
       ) : null}
       <Text class="text-xs leading-normal text-ink-3">
-        The key lives in the macOS Keychain; GEMINI_API_KEY in the environment is used when the Keychain has none.
+        The key lives in the {KEY_STORE}; GEMINI_API_KEY in the environment is used when it has none.
       </Text>
     </Card>
   );
@@ -216,17 +218,33 @@ function PasteCard() {
       <Segmented
         fill
         options={[
-          { value: "paste", label: "Paste into app" },
-          { value: "copy_only", label: "Copy only" },
+          { value: "paste", label: IS_WINDOWS ? "Insert into app" : "Paste into app" },
+          { value: "copy_only", label: IS_WINDOWS ? "History only" : "Copy only" },
         ]}
         value={p()?.pasteMethod}
         onChange={(method) => updatePrefs({ pasteMethod: method })}
       />
-      <Toggle
-        label="Restore the clipboard after pasting"
-        checked={p()?.restoreClipboard ?? true}
-        onChange={(on) => updatePrefs({ restoreClipboard: on })}
-      />
+      {IS_WINDOWS ? (
+        <>
+          <Text class="text-xs leading-normal text-ink-3">
+            GemVoice inserts the text once, into the field that had the focus when you started. Classic text boxes
+            such as Notepad get it directly, without the clipboard. If the focus moved, nothing is typed and the text
+            waits in History.
+          </Text>
+          <Toggle
+            label="Use the clipboard for apps that need it"
+            hint="Browsers, VS Code, Slack, Windows Terminal: GemVoice saves your clipboard, pastes, then puts it back. Off: those apps keep the text in History only."
+            checked={p()?.clipboardInsert ?? true}
+            onChange={(on) => updatePrefs({ clipboardInsert: on })}
+          />
+        </>
+      ) : (
+        <Toggle
+          label="Restore the clipboard after pasting"
+          checked={p()?.restoreClipboard ?? true}
+          onChange={(on) => updatePrefs({ restoreClipboard: on })}
+        />
+      )}
       <Toggle
         label="Smart formatting"
         hint="Punctuation, capitals and numbers as written text."
@@ -268,6 +286,14 @@ function GeneralCard() {
         checked={launchAtLogin()}
         onChange={setLaunchAtLogin}
       />
+      {IS_WINDOWS && launchAtLoginBlocked() ? (
+        <View class="flex-row flex-wrap items-center gap-2.5">
+          <Text class="flex-1 text-xs leading-normal text-amber-ink">
+            Turned off in Windows Startup apps, so Windows skips GemVoice at login. Turn it on there.
+          </Text>
+          <Btn label="Open Startup apps" tone="quiet" onPress={() => GemVoice.openPermission("startup_apps").catch(fail)} />
+        </View>
+      ) : null}
     </Card>
   );
 }

@@ -11,6 +11,9 @@ pub const KEY_F18: u16 = 79;
 pub const KEY_ESCAPE: u16 = 53;
 /// `kVK_ANSI_V`.
 pub const KEY_V: u16 = 9;
+/// The code the Windows key filter reports for every key it does not name.
+/// It stands for "some key", never for one key, so no shortcut can use it.
+pub const KEY_ANONYMOUS: u16 = 0xFFFF;
 
 /// Modifier keys, ignoring Caps Lock and Fn (function keys carry Fn).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -58,20 +61,31 @@ impl Modifiers {
     fn labels(self) -> Vec<&'static str> {
         let mut out = Vec::new();
         if self.control {
-            out.push("Control");
+            out.push(MODIFIER_NAMES[0]);
         }
         if self.option {
-            out.push("Option");
+            out.push(MODIFIER_NAMES[1]);
         }
         if self.shift {
-            out.push("Shift");
+            out.push(MODIFIER_NAMES[2]);
         }
         if self.command {
-            out.push("Command");
+            out.push(MODIFIER_NAMES[3]);
         }
         out
     }
 }
+
+/// Control, Option, Shift and Command as the keyboard prints them.
+#[cfg(not(windows))]
+const MODIFIER_NAMES: [&str; 4] = ["Control", "Option", "Shift", "Command"];
+#[cfg(windows)]
+const MODIFIER_NAMES: [&str; 4] = ["Ctrl", "Alt", "Shift", "Win"];
+
+/// Keys a Windows keyboard prints differently, by macOS key code.
+#[cfg(windows)]
+const WINDOWS_NAMES: [(u16, &str); 6] =
+    [(36, "Enter"), (51, "Backspace"), (117, "Delete"), (114, "Insert"), (55, "Win"), (58, "Alt")];
 
 /// A dictation hotkey.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -83,8 +97,14 @@ pub struct Hotkey {
 }
 
 impl Default for Hotkey {
+    /// Option alone on macOS. On Windows a bare Alt is the menu key of
+    /// every app, so the default is Ctrl+Windows held together, which no
+    /// Windows shortcut uses on its own.
     fn default() -> Self {
-        Hotkey::option()
+        #[cfg(not(windows))]
+        return Hotkey::option();
+        #[cfg(windows)]
+        return Hotkey::control_windows();
     }
 }
 
@@ -94,15 +114,33 @@ impl Hotkey {
         Hotkey { key_code: None, modifiers: Modifiers { option: true, ..Modifiers::NONE } }
     }
 
+    /// Control and Command (the Windows key) held together.
+    pub fn control_windows() -> Hotkey {
+        Hotkey { key_code: None, modifiers: Modifiers { control: true, command: true, ..Modifiers::NONE } }
+    }
+
     /// F18 alone.
     pub fn f18() -> Hotkey {
         Hotkey { key_code: Some(KEY_F18), modifiers: Modifiers::NONE }
     }
 
+    /// A ready-made hotkey by name: `default`, `ctrl_space`, `alt`, `f18`.
+    pub fn preset(name: &str) -> Option<Hotkey> {
+        match name {
+            "default" => Some(Hotkey::default()),
+            "ctrl_space" => {
+                Some(Hotkey { key_code: Some(49), modifiers: Modifiers { control: true, ..Modifiers::NONE } })
+            }
+            "alt" => Some(Hotkey::option()),
+            "f18" => Some(Hotkey::f18()),
+            _ => None,
+        }
+    }
+
     /// Whether it can ever match.
     pub fn is_valid(&self) -> bool {
         match self.key_code {
-            Some(code) => !is_modifier_key(code) && code != KEY_ESCAPE,
+            Some(code) => !is_modifier_key(code) && code != KEY_ESCAPE && code != KEY_ANONYMOUS,
             None => !self.modifiers.is_empty(),
         }
     }
@@ -212,6 +250,10 @@ pub fn key_name(code: u16) -> String {
         (55, "Command"),
         (58, "Option"),
     ];
+    #[cfg(windows)]
+    if let Some((_, name)) = WINDOWS_NAMES.iter().find(|(c, _)| *c == code) {
+        return (*name).to_owned();
+    }
     LETTERS
         .iter()
         .chain(SPECIAL.iter())
@@ -476,6 +518,7 @@ mod tests {
         assert_eq!(m.feed(KeyInput::Flags { modifiers: cmd }), Some(HotkeyEvent::Released));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn default_is_option_alone() {
         assert_eq!(Hotkey::default(), Hotkey::option());
@@ -502,9 +545,53 @@ mod tests {
         assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), Some(HotkeyEvent::Released));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_default_is_ctrl_win_alone() {
+        let ctrl = Modifiers { control: true, ..Modifiers::NONE };
+        let win = Modifiers { command: true, ..Modifiers::NONE };
+        let ctrl_win = Modifiers { control: true, command: true, ..Modifiers::NONE };
+        assert_eq!(Hotkey::default(), Hotkey::control_windows());
+        assert_eq!(Hotkey::default().label(), "Ctrl+Win");
+        assert_eq!(Hotkey { key_code: Some(49), modifiers: ctrl }.label(), "Ctrl+Space");
+        assert_eq!(Hotkey { key_code: Some(36), modifiers: OPT }.label(), "Alt+Enter");
+        let mut m = Matcher::new(Hotkey::default());
+        // Either order of pressing and of releasing.
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: ctrl }), None);
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: ctrl_win }), Some(HotkeyEvent::Pressed));
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: win }), Some(HotkeyEvent::Released));
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), None);
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: win }), None);
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: ctrl_win }), Some(HotkeyEvent::Pressed));
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: ctrl }), Some(HotkeyEvent::Released));
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), None);
+        // Ctrl+Win+D (new desktop) and Ctrl+Win+Shift+B are other shortcuts.
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: ctrl_win }), Some(HotkeyEvent::Pressed));
+        assert_eq!(
+            m.feed(KeyInput::Down { code: 0xFFFF, modifiers: ctrl_win, repeat: false }),
+            Some(HotkeyEvent::Aborted)
+        );
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: Modifiers::NONE }), None);
+        assert_eq!(m.feed(KeyInput::Flags { modifiers: ctrl_win }), Some(HotkeyEvent::Pressed));
+        assert_eq!(
+            m.feed(KeyInput::Flags { modifiers: Modifiers { shift: true, ..ctrl_win } }),
+            Some(HotkeyEvent::Aborted)
+        );
+    }
+
+    #[test]
+    fn presets_are_valid_and_unknown_names_are_refused() {
+        for name in ["default", "ctrl_space", "alt", "f18"] {
+            assert!(Hotkey::preset(name).is_some_and(|h| h.is_valid()), "{name}");
+        }
+        assert_eq!(Hotkey::preset("alt"), Some(Hotkey::option()));
+        assert_eq!(Hotkey::preset("nope"), None);
+    }
+
     #[test]
     fn labels_and_capture() {
         assert_eq!(Hotkey::f18().label(), "F18");
+        #[cfg(not(windows))]
         assert_eq!(Hotkey { key_code: Some(49), modifiers: OPT }.label(), "Option+Space");
         let mut c = Capture::default();
         assert_eq!(c.feed(KeyInput::Down { code: KEY_ESCAPE, modifiers: OPT, repeat: false }), CaptureStep::Cancelled);
@@ -520,6 +607,11 @@ mod tests {
             CaptureStep::Done(Hotkey { key_code: None, modifiers: both })
         );
         assert!(!Hotkey { key_code: None, modifiers: Modifiers::NONE }.is_valid());
+        let ctrl = Modifiers { control: true, ..Modifiers::NONE };
+        assert!(
+            !Hotkey { key_code: Some(KEY_ANONYMOUS), modifiers: ctrl }.is_valid(),
+            "an unnamed key is not a shortcut"
+        );
     }
 
     fn modifiers() -> impl Strategy<Value = Modifiers> {

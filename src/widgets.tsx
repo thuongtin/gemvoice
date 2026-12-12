@@ -4,6 +4,7 @@ import { resource, Text, View } from "nsh";
 import { GemVoice, type Mic, type Perms } from "gemvoice-native";
 import { accessLabel, decibels, meterPercent } from "./format";
 import { attempt, fail, prefs, status, updatePrefs } from "./state";
+import { DEFAULT_HOTKEY, IS_WINDOWS, WINDOWS_PRESETS } from "./platformText";
 import { Badge, Btn, Card, Keycap, Meter, Segmented } from "./ui";
 
 /** The input chooser with a live level meter. */
@@ -26,6 +27,11 @@ export function MicrophoneCard() {
           />
         ))}
       </View>
+      {microphones().length === 0 ? (
+        <Text class="text-xs leading-normal text-amber-ink">
+          No microphone found. Connect one, then press Refresh.
+        </Text>
+      ) : null}
       <View class="flex-row items-center gap-3">
         <Meter percent={live() ? meterPercent(status().level) : 0} tone={status().peakDbfs > -1 ? "rec" : "gem"} />
         <Text class="w-16 text-right text-xs text-ink-3">{live() ? decibels(status().rmsDbfs) : "off"}</Text>
@@ -85,29 +91,43 @@ export function HotkeyCard() {
         {capturing()
           ? "Press the new shortcut. Escape cancels."
           : prefs()?.hotkeyMode === "toggle"
-            ? "Press once to start recording and again to transcribe and paste."
-            : "Hold to record; release to transcribe and paste."}
+            ? `Press once to start recording and again to transcribe and ${IS_WINDOWS ? "type" : "paste"}.`
+            : `Hold to record; release to transcribe and ${IS_WINDOWS ? "type" : "paste"}.`}
       </Text>
-      <View class="flex-row gap-2.5">
+      <View class="flex-row flex-wrap gap-2.5">
         <Btn label={capturing() ? "Cancel" : "Change shortcut"} onPress={() => GemVoice.captureHotkey(!capturing())} />
-        <Btn label="Use Option" tone="quiet" onPress={() => attempt(() => GemVoice.resetHotkey())} />
+        <Btn label={`Use ${DEFAULT_HOTKEY}`} tone="quiet" onPress={() => attempt(() => GemVoice.resetHotkey())} />
+        {IS_WINDOWS
+          ? WINDOWS_PRESETS.map((preset) => (
+              <Btn
+                label={preset.label}
+                tone="quiet"
+                onPress={() => attempt(() => GemVoice.setHotkeyPreset(preset.id))}
+              />
+            ))
+          : null}
       </View>
       {status().keyTapActive ? null : (
         <Text class="text-xs leading-normal text-amber-ink">
-          The hotkey listener is off. Allow Input Monitoring and Accessibility, then reopen GemVoice.
+          {IS_WINDOWS
+            ? "The hotkey listener is off. Quit GemVoice from the tray and open it again."
+            : "The hotkey listener is off. Allow Input Monitoring and Accessibility, then reopen GemVoice."}
         </Text>
       )}
     </Card>
   );
 }
 
-const PANES = [
+const ALL_PANES = [
   { key: "microphone", title: "Microphone", why: "Records your voice." },
   { key: "accessibility", title: "Accessibility", why: "Pastes into the focused app." },
   { key: "input_monitoring", title: "Input Monitoring", why: "Hears the global hotkey." },
 ] as const;
 
-type Pane = (typeof PANES)[number]["key"];
+type Pane = (typeof ALL_PANES)[number]["key"];
+
+/** Windows asks only for the microphone: its hotkey hook and typing need no grant. */
+const PANES = IS_WINDOWS ? ALL_PANES.filter((pane) => pane.key === "microphone") : ALL_PANES;
 
 function access(perms: Perms | undefined, key: Pane): string {
   if (!perms) return "not_determined";
@@ -119,7 +139,11 @@ export function permissionsMissing(perms: Perms | undefined): boolean {
   return perms !== undefined && PANES.some((pane) => access(perms, pane.key) !== "granted");
 }
 
-/** The macOS privacy permissions GemVoice needs, each with a link to its settings pane. */
+/** Where Windows keeps the microphone switches that block GemVoice. */
+export const MIC_OFF_WINDOWS =
+  'Microphone access is off in Windows Settings > Privacy & security > Microphone. Turn on "Microphone access" and "Let desktop apps access your microphone", then press Check again.';
+
+/** The privacy permissions GemVoice needs, each with a link to its settings page. */
 export function PermissionsCard(props: { perms: Perms | undefined; onRefresh: () => void }) {
   return (
     <Card title="Permissions" aside={<Btn label="Check again" tone="quiet" onPress={props.onRefresh} />}>
@@ -136,6 +160,9 @@ export function PermissionsCard(props: { perms: Perms | undefined; onRefresh: ()
           <Btn label="Open Settings" tone="quiet" onPress={() => GemVoice.openPermission(pane.key).catch(fail)} />
         </View>
       ))}
+      {IS_WINDOWS && access(props.perms, "microphone") === "denied" ? (
+        <Text class="text-xs leading-normal text-amber-ink">{MIC_OFF_WINDOWS}</Text>
+      ) : null}
     </Card>
   );
 }

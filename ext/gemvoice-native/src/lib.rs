@@ -8,7 +8,7 @@ mod types;
 use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 use gemvoice_core::engine::Engine;
@@ -36,10 +36,67 @@ static LAUNCHED_AT_LOGIN: OnceLock<bool> = OnceLock::new();
 
 /// A start counts as the login item when launch at login is on and the
 /// user's session began moments ago.
+#[cfg(not(windows))]
 fn read_launched_at_login() -> bool {
     use gemvoice_core::platform::{app, login};
     let started = std::time::SystemTime::now();
     login::enabled() && app::console_login_time().is_some_and(|at| app::soon_after_login(at, started))
+}
+
+/// On Windows the `Run` entry starts the app with `--login`.
+#[cfg(windows)]
+fn read_launched_at_login() -> bool {
+    gemvoice_core::platform::login::started_at_login()
+}
+
+/// Later launches of the app that asked this instance to show its window
+/// (Windows): at most one waits, as one show covers any number.
+static SHOW_REQUESTS: LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
+    LazyLock::new(|| async_channel::bounded(1));
+
+/// Quit requests from the installer (Windows): the window quits the app the
+/// way the tray's Quit does.
+static QUIT_REQUESTS: LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
+    LazyLock::new(|| async_channel::bounded(1));
+
+/// How long a quit request waits for the window's own quit before the
+/// engine is stopped here and the process ends (the installer waits 10 s).
+#[cfg(windows)]
+const QUIT_FALLBACK: Duration = Duration::from_secs(5);
+
+/// A quit request from the installer: the window quits as the tray's Quit
+/// does; should it not within [`QUIT_FALLBACK`] (a busy or hung UI), the
+/// engine is stopped here (microphone closed, ducked volume back) and the
+/// process ends, so the installer never needs to kill it.
+#[cfg(windows)]
+fn quit_requested() {
+    let _ = QUIT_REQUESTS.0.try_send(());
+    gemvoice_core::platform::instance::quit_later(QUIT_FALLBACK, || {
+        if let Some(engine) = ENGINE.get() {
+            engine.shutdown(TERMINATE_LIMIT);
+        }
+    });
+}
+
+/// One GemVoice per user and session (Windows): a later launch of the app
+/// exits here, before an engine, a key hook, a tray icon or a log exists.
+/// Opened by the user it first has the running instance show its window;
+/// started at login it exits quietly. nsh's own tools and `nsh run` load this
+/// module too, under another program name: only `GemVoice.exe` takes part.
+#[cfg(windows)]
+fn one_instance() {
+    use gemvoice_core::platform::instance::{self, Names, Start};
+    use gemvoice_core::platform::login;
+    if !std::env::current_exe().is_ok_and(|exe| login::is_app(&exe)) {
+        return;
+    }
+    let show = || {
+        let _ = SHOW_REQUESTS.0.try_send(());
+    };
+    let start = instance::enter(&Names::app(), login::started_at_login(), show, quit_requested);
+    if start != Start::Run {
+        std::process::exit(0);
+    }
 }
 
 thread_local! {
@@ -219,11 +276,20 @@ impl GemVoice {
         engine().capture_hotkey(on);
     }
 
-    /// Puts the hotkey back to the default, Option.
+    /// Puts the hotkey back to the default (Option on macOS, Ctrl+Win on Windows).
     pub fn reset_hotkey() -> Result<(), String> {
         let engine = engine();
         let mut settings = engine.settings();
         settings.hotkey = Hotkey::default();
+        engine.update_settings(settings).map(|_| ())
+    }
+
+    /// Sets a ready-made hotkey: `ctrl_space`, `alt`, `f18` or `default`.
+    pub fn set_hotkey_preset(id: String) -> Result<(), String> {
+        let hotkey = Hotkey::preset(&id).ok_or_else(|| format!("Unknown shortcut {id}"))?;
+        let engine = engine();
+        let mut settings = engine.settings();
+        settings.hotkey = hotkey;
         engine.update_settings(settings).map(|_| ())
     }
 
@@ -347,12 +413,12 @@ impl GemVoice {
         off_main(|| KeyInfo::from(engine().key_status())).await
     }
 
-    /// Stores the API key in the Keychain; returns it masked.
+    /// Stores the API key in the Keychain (Credential Manager on Windows); returns it masked.
     pub async fn save_key(key: String) -> Result<String, String> {
         off_main(move || engine().save_key(&key)).await?
     }
 
-    /// Removes the API key from the Keychain.
+    /// Removes the API key from the Keychain (Credential Manager on Windows).
     pub async fn clear_key() -> Result<(), String> {
         off_main(|| engine().clear_key()).await?
     }
@@ -378,6 +444,23 @@ impl GemVoice {
         off_main(|| engine().launch_at_login()).await
     }
 
+    /// Whether the login entry exists but is turned off in Windows' Startup
+    /// apps (always false on macOS).
+    pub async fn launch_at_login_blocked() -> Result<bool, String> {
+        #[cfg(windows)]
+        let blocked = off_main(gemvoice_core::platform::login::blocked).await;
+        #[cfg(not(windows))]
+        let blocked = Ok(false);
+        blocked
+    }
+
+    /// Marks the HUD window as one the taskbar must not treat as a
+    /// full-screen app (Windows' `NonRudeHWND`; nothing on macOS).
+    pub fn hud_ready() {
+        #[cfg(windows)]
+        gemvoice_core::platform::app::mark_non_rude("GemVoice HUD");
+    }
+
     /// Starts GemVoice at login, or stops doing so.
     pub async fn set_launch_at_login(enable: bool) -> Result<(), String> {
         off_main(move || engine().set_launch_at_login(enable)).await?
@@ -397,6 +480,18 @@ impl GemVoice {
             .map_err(|e| format!("Could not change the Dock icon: {e}"))
     }
 
+    /// Resolves when a later launch of the app asks this instance to show
+    /// its window (Windows; never on macOS, where the system reopens the app).
+    pub async fn next_show_request() -> bool {
+        SHOW_REQUESTS.1.recv().await.is_ok()
+    }
+
+    /// Resolves when the installer asks this instance to quit (Windows;
+    /// never on macOS).
+    pub async fn next_quit_request() -> bool {
+        QUIT_REQUESTS.1.recv().await.is_ok()
+    }
+
     /// The mouse pointer in Cocoa screen coordinates (from the primary
     /// display's bottom left corner, y up), to place the HUD.
     pub fn pointer_location() -> ScreenPoint {
@@ -409,12 +504,16 @@ impl GemVoice {
         engine().log_dir().to_string_lossy().into_owned()
     }
 
-    /// Shows the diagnostics folder in Finder (created when missing).
+    /// Shows the diagnostics folder in Finder or File Explorer (created when missing).
     pub async fn open_log_folder() -> Result<(), String> {
         off_main(|| {
             let dir = engine().log_dir();
             fs::create_dir_all(&dir).map_err(|e| format!("Could not create the log folder: {e}"))?;
-            std::process::Command::new("/usr/bin/open")
+            #[cfg(not(windows))]
+            let opener = "/usr/bin/open";
+            #[cfg(windows)]
+            let opener = "explorer.exe";
+            std::process::Command::new(opener)
                 .arg(&dir)
                 .status()
                 .map_err(|e| format!("Could not open the log folder: {e}"))
@@ -435,6 +534,8 @@ fn write_text(path: PathBuf, text: &str) -> Result<(), String> {
 
 #[native_module("gemvoice-native")]
 fn native(registry: &mut Registry) {
+    #[cfg(windows)]
+    one_instance();
     LAUNCHED_AT_LOGIN.get_or_init(read_launched_at_login);
     registry.module::<GemVoice>();
 }

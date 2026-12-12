@@ -7,7 +7,8 @@ import { ago, clock, decibels, duration, timeOfDay, usd } from "./format";
 import { wave } from "./Hud";
 import { barOpacity, PANEL_BARS, panelBarHeight } from "./hudLayout";
 import { ICONS } from "./icons";
-import { attempt, isBusy, page, phaseTitle, prefs, status, version } from "./state";
+import { IS_WINDOWS } from "./platformText";
+import { attempt, copyText, isBusy, page, phaseTitle, prefs, status, version } from "./state";
 import { Badge, Btn, Card, Dot, Eyebrow, Heading, Icon, Keycap, Stat } from "./ui";
 import { PermissionsCard, permissionsMissing } from "./widgets";
 
@@ -103,8 +104,8 @@ function Hero() {
         </View>
         <Text class="max-w-[460px] text-sm leading-relaxed text-ink-2">
           {toggle()
-            ? "Press it again to transcribe with Gemini and paste into the focused app. Press Escape to cancel."
-            : "Release to transcribe with Gemini and paste into the focused app. Press Escape to cancel."}
+            ? `Press it again to transcribe with Gemini and ${OUTPUT_VERB}. Press Escape to cancel.`
+            : `Release to transcribe with Gemini and ${OUTPUT_VERB}. Press Escape to cancel.`}
         </Text>
         <View class="mt-1.5 flex-row flex-wrap gap-2.5">
           <Btn
@@ -159,14 +160,24 @@ function MicPanel() {
       </View>
       <View class="flex-row flex-wrap gap-1.5">
         <Badge label={prefs()?.hotkeyMode === "toggle" ? "Press to toggle" : "Hold to talk"} />
-        <Badge label={prefs()?.pasteMethod === "copy_only" ? "Copy only" : "Paste into app"} />
+        <Badge label={outputLabel(prefs()?.pasteMethod)} />
         <Badge label={languages().length > 0 ? languages().join(", ") : "Any language"} />
       </View>
     </View>
   );
 }
 
-/** The newest transcript with its numbers and the copy and paste buttons. */
+/** What happens to a transcript, as Home says it. */
+const OUTPUT_VERB = IS_WINDOWS ? "insert it into the field you started in" : "paste into the focused app";
+
+/** The output badge: Windows inserts and never pastes. */
+function outputLabel(method: string | undefined): string {
+  if (method === "copy_only") return IS_WINDOWS ? "History only" : "Copy only";
+  return IS_WINDOWS ? "Insert into app" : "Paste into app";
+}
+
+/** The newest transcript with its numbers and the copy and paste buttons (Windows: copy only, since a
+ * paste from here would go into GemVoice itself). */
 function LatestCard() {
   const latest = () => status().latest ?? null;
   return (
@@ -192,8 +203,10 @@ function LatestCard() {
           </View>
           <View class="flex-1" />
           <View class="flex-row gap-2.5">
-            <Btn label="Copy" icon={ICONS.copy} onPress={() => GemVoice.copy(latest()?.transcript ?? "")} />
-            <Btn label="Paste last" icon={ICONS.paste} onPress={() => attempt(() => GemVoice.pasteLast())} />
+            <Btn label="Copy" icon={ICONS.copy} onPress={() => copyText(latest()?.transcript ?? "")} />
+            {IS_WINDOWS ? null : (
+              <Btn label="Paste last" icon={ICONS.paste} onPress={() => attempt(() => GemVoice.pasteLast())} />
+            )}
           </View>
         </>
       ) : (

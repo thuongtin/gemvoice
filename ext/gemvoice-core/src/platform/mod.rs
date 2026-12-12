@@ -1,19 +1,93 @@
-//! macOS integrations: microphone capture, the global key tap, pasting,
-//! the focused text field, privacy permissions, output-volume ducking, the pointer position,
-//! the Dock icon and cleanup on SIGTERM.
+//! OS integrations: microphone capture, the global key listener, putting
+//! text into the target app, the focused element, privacy permissions,
+//! output-volume ducking, the pointer position, the app's presence (Dock)
+//! and cleanup on termination.
+//!
+//! `audio` (cpal: CoreAudio on macOS, WASAPI on Windows) and `ducking` (with a
+//! volume backend per platform) are shared. Every other module has a macOS file here and a Windows
+//! adapter with the same public items under `windows/`, so the engine
+//! compiles unchanged on both.
 
-pub mod app;
 pub mod audio;
 pub mod ducking;
+
+#[cfg(target_os = "macos")]
+pub mod app;
+#[cfg(target_os = "macos")]
 pub mod focus;
+#[cfg(target_os = "macos")]
 pub mod key_tap;
+#[cfg(target_os = "macos")]
 pub mod login;
+#[cfg(target_os = "macos")]
 pub mod paste;
+#[cfg(target_os = "macos")]
 pub mod permissions;
+#[cfg(target_os = "macos")]
 pub mod pointer;
+#[cfg(target_os = "macos")]
 pub mod terminate;
+
+#[cfg(windows)]
+#[path = "windows/app.rs"]
+pub mod app;
+#[cfg(windows)]
+#[path = "windows/clipboard.rs"]
+pub mod clipboard;
+#[cfg(windows)]
+#[path = "windows/clipboard_policy.rs"]
+pub mod clipboard_policy;
+#[cfg(windows)]
+#[path = "windows/endpoint.rs"]
+pub mod endpoint;
+#[cfg(windows)]
+#[path = "windows/focus.rs"]
+pub mod focus;
+#[cfg(windows)]
+#[path = "windows/instance.rs"]
+pub mod instance;
+#[cfg(windows)]
+#[path = "windows/key_tap.rs"]
+pub mod key_tap;
+#[cfg(windows)]
+#[path = "windows/keys.rs"]
+pub mod keys;
+#[cfg(windows)]
+#[path = "windows/keystroke.rs"]
+mod keystroke;
+#[cfg(windows)]
+#[path = "windows/login.rs"]
+pub mod login;
+#[cfg(windows)]
+#[path = "windows/media.rs"]
+pub mod media;
+#[cfg(windows)]
+#[path = "windows/paste.rs"]
+pub mod paste;
+#[cfg(windows)]
+#[path = "windows/paste_clipboard.rs"]
+mod paste_clipboard;
+#[cfg(windows)]
+#[path = "windows/permissions.rs"]
+pub mod permissions;
+#[cfg(windows)]
+#[path = "windows/pointer.rs"]
+pub mod pointer;
+#[cfg(windows)]
+#[path = "windows/registry.rs"]
+mod registry;
+#[cfg(windows)]
+#[path = "windows/terminate.rs"]
+pub mod terminate;
+#[cfg(windows)]
+#[path = "windows/uia.rs"]
+mod uia;
+#[cfg(windows)]
+#[path = "windows/volume.rs"]
+pub mod volume;
 
 /// Stamped into the `EVENT_SOURCE_USER_DATA` field of the keyboard events
 /// GemVoice posts itself (the Cmd+V of a paste), so the key tap can tell
-/// them from the user's keys ("GVPS" in ASCII).
+/// them from the user's keys ("GVPS" in ASCII). On Windows the same value
+/// goes into `dwExtraInfo` of the `SendInput` events.
 pub(crate) const SYNTHETIC_EVENT_MARK: i64 = 0x4756_5053;

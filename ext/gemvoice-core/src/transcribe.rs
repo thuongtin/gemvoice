@@ -135,8 +135,27 @@ impl Drop for TempAudio {
     }
 }
 
+/// Extracts the audio track of a video into 16 kHz mono WAV with Media
+/// Foundation (Windows' counterpart of `afconvert`).
+/// A cancel stops the decoding between samples, and the partial file goes.
+#[cfg(windows)]
+fn extract_audio(video: &Path, cancel: &AtomicBool) -> Result<TempAudio, GeminiError> {
+    let name = format!("gemvoice-{}-{}.wav", std::process::id(), crate::storage::now_ms());
+    let out = TempAudio(std::env::temp_dir().join(name));
+    let cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+    crate::platform::media::extract_wav(video, &out.0, &cancelled).map_err(|e| {
+        if cancelled() {
+            GeminiError::Cancelled
+        } else {
+            GeminiError::InvalidRequest(format!("the video's audio could not be read: {e}"))
+        }
+    })?;
+    Ok(out)
+}
+
 /// Extracts the audio track of a video into mono AAC with `afconvert`.
-fn extract_audio(video: &Path) -> Result<TempAudio, GeminiError> {
+#[cfg(not(windows))]
+fn extract_audio(video: &Path, _cancel: &AtomicBool) -> Result<TempAudio, GeminiError> {
     let name = format!("gemvoice-{}-{}.m4a", std::process::id(), crate::storage::now_ms());
     let out = TempAudio(std::env::temp_dir().join(name));
     let status = std::process::Command::new("/usr/bin/afconvert")
@@ -213,7 +232,7 @@ pub fn transcribe_path(
     let started = Instant::now();
     let extracted = if is_video(path) {
         progress("Extracting audio");
-        Some(extract_audio(path)?)
+        Some(extract_audio(path, cancel)?)
     } else {
         None
     };

@@ -56,6 +56,8 @@ export const wave = signal<number[]>(silentWave(PANEL_BARS));
 
 export function Hud() {
   const win = signal<WindowRef | null>(null);
+  // Windows: the shell must not take the topmost pill for a full-screen app.
+  let markedNonRude = false;
   // Keep a single click-through NSPanel. hide() orders it out without
   // destroying its surface; show() does not focus or activate an overlay.
   effect(() => {
@@ -70,6 +72,10 @@ export function Hud() {
     const initial = originFor(position, screens, pointer(screens));
     ref.setBounds({ origin: initial, animated: false });
     ref.show();
+    if (!markedNonRude) {
+      markedNonRude = true;
+      GemVoice.hudReady();
+    }
     if (position !== "pointer") return;
     let last = initial;
     const timer = setInterval(() => {

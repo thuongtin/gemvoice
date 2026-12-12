@@ -27,6 +27,7 @@ import {
   type Page,
 } from "./src/state";
 import { Dot, Icon } from "./src/ui";
+import { IS_WINDOWS, KEY_STORE_SHORT } from "./src/platformText";
 import { checkNow, checkQuietly, installedVersion } from "./src/updates";
 
 const PAGES: readonly { id: Page; title: string }[] = [
@@ -67,6 +68,17 @@ function App() {
   Application.on("quitRequest", hide);
   // Opening the app again (Dock, Finder, Spotlight) brings the window back.
   Application.on("reopen", () => show());
+  // On Windows a second GemVoice.exe exits before it starts anything and
+  // asks this one to show its window instead.
+  if (IS_WINDOWS) {
+    void (async () => {
+      while (await GemVoice.nextShowRequest()) show();
+    })();
+    // The installer asks before it replaces the program: quit as the tray's Quit does.
+    void (async () => {
+      if (await GemVoice.nextQuitRequest()) Application.quit();
+    })();
+  }
   const phase = computed(() => status().phase);
   effect(() => {
     const current = phase();
@@ -82,7 +94,8 @@ function App() {
           onSelect: () => GemVoice.toggleDictation(),
         },
         isBusy(current) ? { label: "Cancel", onSelect: () => GemVoice.cancelDictation() } : null,
-        { label: "Paste last transcript", onSelect: () => attempt(() => GemVoice.pasteLast()) },
+        // Windows types into the field that has the focus, which the tray menu has just taken.
+        IS_WINDOWS ? null : { label: "Paste last transcript", onSelect: () => attempt(() => GemVoice.pasteLast()) },
         { type: "separator" },
         { label: "Open GemVoice", onSelect: () => show() },
         { label: "Transcribe File...", onSelect: () => show("file") },
@@ -148,7 +161,7 @@ function Sidebar() {
         ))}
       </View>
       <View class="flex-1" />
-      <View class="gap-2.5 rounded-[10px] border border-line bg-rail-box p-3.5">
+      <View testID="status-card" class="gap-2.5 rounded-[10px] border border-line bg-rail-box p-3.5">
         <StatusLine
           ok={listening()}
           text={
@@ -164,7 +177,7 @@ function Sidebar() {
           ok={keySource() !== null}
           text={
             keySource() === "keychain"
-              ? "Gemini key in Keychain"
+              ? `Gemini key in ${KEY_STORE_SHORT}`
               : keySource()
                 ? "Gemini key from environment"
                 : "No Gemini key"
@@ -176,11 +189,17 @@ function Sidebar() {
   );
 }
 
+// A long line ("Gemini key in Credential Manager", large text scaling) wraps inside the card; the
+// dot stays with its first line.
 function StatusLine(props: { ok: boolean; text: string; tone?: "rec" }) {
   return (
-    <View class="flex-row items-center gap-2">
-      <Dot tone={props.tone ?? (props.ok ? "gem" : "amber")} />
-      <Text class="text-[13px] text-ink">{props.text}</Text>
+    <View class="flex-row items-start gap-2">
+      <View class="h-5 justify-center">
+        <Dot tone={props.tone ?? (props.ok ? "gem" : "amber")} />
+      </View>
+      <Text testID="status-line" class="flex-1 text-[13px] leading-normal text-ink">
+        {props.text}
+      </Text>
     </View>
   );
 }
@@ -222,5 +241,8 @@ function Content() {
 // Quitting while recording must bring ducked volume back: the engine is a
 // static that is never dropped, so it is stopped here.
 Application.on("quit", () => GemVoice.shutdown());
+// Closing the window hides it; only Quit GemVoice in the tray or menu bar menu quits (Windows would
+// otherwise quit with its last window).
+Application.setQuitMode("explicit");
 
 mount(App);
