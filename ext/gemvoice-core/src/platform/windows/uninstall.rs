@@ -251,8 +251,9 @@ fn remove_trash_later(trash: &Path) -> bool {
 
 /// Clears `folder` (see `uninstall_files`), waiting up to [`FILES_WAIT`];
 /// logs the outcome with the time it took. What was moved out goes now,
-/// except the running program, which goes after this process has ended.
-fn clear_folder(folder: &Path) -> Cleared {
+/// except the running program; when the folder is clear, the trash folder
+/// that still holds it comes back, for [`remove_trash_later`].
+fn clear_folder(folder: &Path) -> Result<PathBuf, Cleared> {
     let temp = std::env::temp_dir();
     // Nothing of this process may hold the folder.
     let _ = std::env::set_current_dir(&temp);
@@ -276,11 +277,9 @@ fn clear_folder(folder: &Path) -> Cleared {
         Cleared::Done { folder_kept } => (true, *folder_kept, None, None),
         Cleared::Incomplete { blocked, restored } => (false, false, Some(*blocked), Some(*restored)),
     };
-    let mut trash_later = false;
     if done {
         let _ = std::fs::remove_dir_all(trash.join("nsh"));
         let _ = std::fs::remove_file(trash.join("Uninstall.exe"));
-        trash_later = remove_trash_later(&trash);
     } else {
         let _ = std::fs::remove_dir(&trash);
     }
@@ -293,10 +292,9 @@ fn clear_folder(folder: &Path) -> Cleared {
             "restored": restored,
             "retries": retries,
             "ms": started.elapsed().as_millis() as u64,
-            "trash_later": trash_later,
         }),
     );
-    cleared
+    if done { Ok(trash) } else { Err(cleared) }
 }
 
 /// Runs `--uninstall`; the process's exit code. Logs into `log_dir`,
@@ -353,14 +351,14 @@ fn uninstall(options: Options, exe: &Path, entry: Option<Entry>) -> Exit {
         tell(options, "GemVoice could not find its program folder. Nothing was removed.", MB_ICONWARNING);
         return Exit::Failed;
     };
-    if let Cleared::Incomplete { .. } = clear_folder(&folder) {
+    let Ok(trash) = clear_folder(&folder) else {
         tell(
             options,
             "GemVoice is not fully removed: another program is still using its files.\n\nClose that program (or wait a moment), then choose Uninstall for GemVoice in Installed apps again.",
             MB_ICONWARNING,
         );
         return Exit::Incomplete;
-    }
+    };
     let exe_text = exe.to_string_lossy().into_owned();
     let mut ok = registry::delete_user_key(&key(&entry.id)).is_ok();
     if !entry.test {
@@ -383,6 +381,11 @@ fn uninstall(options: Options, exe: &Path, entry: Option<Entry>) -> Exit {
         if ok { "GemVoice was removed." } else { "GemVoice was removed, but some settings may be left." },
         MB_ICONINFORMATION,
     );
+    // Last, once no dialog is open: the trash folder holds this running
+    // program and can go only after this process has ended, which a dialog
+    // left open would delay past the cleanup's tries.
+    let later = remove_trash_later(&trash);
+    debug_log::event("uninstall.trash", json!({ "later": later }));
     if ok { Exit::Removed } else { Exit::Failed }
 }
 
