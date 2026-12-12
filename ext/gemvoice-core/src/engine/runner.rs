@@ -237,11 +237,12 @@ impl Runner {
             return;
         }
         let phase = self.machine.phase();
-        // Windows types long texts character by character; Escape stops it.
+        // Windows: Escape while the text is on its way stops a write that
+        // has not happened yet.
         #[cfg(windows)]
         if matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. }) && phase == Phase::Pasting {
             debug_log::event("hotkey.escape", json!({ "phase": phase.as_str() }));
-            paste::stop_typing();
+            self.cancel();
             return;
         }
         if matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. }) && escape_cancels(phase) {
@@ -594,14 +595,23 @@ impl Runner {
     }
 
     fn pasted(&mut self, session: u64, outcome: PasteOutcome) {
-        if self.machine.apply(Event::Pasted { session }).is_err() {
+        let current = self.machine.phase() == Phase::Pasting && self.machine.session() == session;
+        let paste_wanted = self.shared.settings().paste_method == PasteMethod::Paste;
+        let done = json!({ "session": session, "outcome": outcome, "paste_wanted": paste_wanted });
+        // Windows never copies on its own; a refusal says why nothing was
+        // typed in the HUD and on Home for the error hold.
+        #[cfg(windows)]
+        if outcome.refused() {
+            if current {
+                debug_log::event("dictation.done", done);
+                self.notice(paste::message(outcome));
+            }
             return;
         }
-        let paste_wanted = self.shared.settings().paste_method == PasteMethod::Paste;
-        debug_log::event(
-            "dictation.done",
-            json!({ "session": session, "outcome": outcome, "paste_wanted": paste_wanted }),
-        );
+        if !current || self.machine.apply(Event::Pasted { session }).is_err() {
+            return;
+        }
+        debug_log::event("dictation.done", done);
         #[cfg(not(windows))]
         let message = match outcome {
             PasteOutcome::Pasted => "Pasted",
@@ -611,7 +621,6 @@ impl Runner {
             PasteOutcome::Copied => "Copied to the clipboard",
             PasteOutcome::Failed => "Could not use the clipboard",
         };
-        // Windows never copies on its own; each outcome says why nothing was typed.
         #[cfg(windows)]
         let message = paste::message(outcome);
         self.back_to_idle(Some(message));
@@ -641,8 +650,29 @@ impl Runner {
                 self.error_at = None;
                 self.back_to_idle(None);
             }
+            // Windows: the delivery reports `Cancelled` when this came before
+            // the write, and what happened when it came after.
+            #[cfg(windows)]
+            Phase::Pasting => {
+                let stopped = paste::cancel();
+                debug_log::event("paste.cancel", json!({ "session": self.machine.session(), "before_write": stopped }));
+            }
             _ => {}
         }
+    }
+
+    /// Shows a refused insertion like an error: in the HUD and on Home for
+    /// the error hold, then idle. The text is already in History.
+    #[cfg(windows)]
+    fn notice(&mut self, message: &str) {
+        if self.machine.apply(Event::Fault).is_err() {
+            return;
+        }
+        self.error_at = Some(Instant::now());
+        self.publish_with(|v| {
+            v.message = None;
+            v.error = Some(message.to_owned());
+        });
     }
 
     /// Closes everything and shows `message`; outside an active dictation

@@ -2,9 +2,10 @@
 //! control, captured when a dictation starts and compared again right before
 //! the text goes in. A different (or missing) target means the user moved
 //! on, so nothing is inserted (fail-closed, like the macOS state machine).
-//! A target that cannot take typing (a read-only edit control, the desktop
-//! or the taskbar, a window of an elevated process that UIPI shields) is
-//! refused too, so text never lands somewhere it was not meant for.
+//! Only a field that takes a write bound to it (a classic Edit or RichEdit
+//! control, which gets `EM_REPLACESEL` at its own handle) can receive text;
+//! any other field, a read-only one or a window of an elevated process that
+//! UIPI shields is refused, so text never lands somewhere it was not meant for.
 
 use serde::Serialize;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -27,7 +28,7 @@ pub struct Target {
     pub window: isize,
     pub control: isize,
     /// The UI Automation identity of the focused element (a hash of its
-    /// runtime id), which tells apart fields inside one window.
+    /// runtime id), an extra check that the field is still the same one.
     pub element: Option<u64>,
     /// Set by the test harness instead of read from the foreground.
     pub pinned: bool,
@@ -37,7 +38,10 @@ pub struct Target {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Probe {
     pub alive: bool,
-    /// A read-only edit control, the desktop or the taskbar.
+    /// The control takes a write bound to it (`EM_REPLACESEL`): a classic
+    /// Edit or RichEdit control, or the harness's pinned one.
+    pub bound: bool,
+    /// The control or the focused element is read-only.
     pub read_only: bool,
     /// Its process runs at a higher integrity level than GemVoice, so
     /// Windows would drop the typed keys without telling.
@@ -60,8 +64,9 @@ pub enum Decision {
     ReadOnly,
     /// The target runs as administrator; typing would be dropped.
     Elevated,
-    /// The focused field could not be identified, so it cannot be checked.
-    Unverified,
+    /// The field takes no write bound to it (a web page, an app that draws
+    /// its own text boxes): typing would go wherever the focus is then.
+    Unsupported,
 }
 
 /// Decides whether the transcript may go into `armed` (captured at the
@@ -74,13 +79,13 @@ pub fn decide(armed: Option<Target>, current: Option<Target>, probe: impl Fn(&Ta
     if !found.alive {
         return Decision::TargetGone;
     }
+    if !found.bound {
+        return Decision::Unsupported;
+    }
     let Some(current) = current else {
         return Decision::NoTarget;
     };
-    if !armed.pinned && armed.element.is_none() {
-        // Without the element's identity a move inside the window cannot be seen.
-        Decision::Unverified
-    } else if armed != current {
+    if armed != current {
         Decision::TargetChanged
     } else if found.elevated {
         Decision::Elevated
@@ -105,18 +110,6 @@ fn class_name(window: isize) -> String {
 /// `RichEditD2DPT` too), which takes `EM_REPLACESEL` in one message.
 pub fn is_text_control(class: &str) -> bool {
     class.eq_ignore_ascii_case("Edit") || class.to_ascii_lowercase().starts_with("richedit")
-}
-
-/// Whether `target`'s focused control is a classic text control.
-pub fn takes_replace_selection(target: &Target) -> bool {
-    is_text_control(&class_name(target.control))
-}
-
-/// Whether a window class (and its style) cannot take typed text.
-pub fn refuses_typing(class: &str, style: isize) -> bool {
-    let edit = is_text_control(class);
-    let shell = matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd");
-    shell || (edit && style & ES_READONLY != 0)
 }
 
 /// The integrity level (the RID of the token's mandatory label) of a process.
@@ -181,15 +174,17 @@ pub fn probe(target: &Target) -> Probe {
     // SAFETY: IsWindow accepts any value and only checks it.
     let alive = unsafe { IsWindow(target.control as _) != 0 };
     if !alive || target.pinned {
+        return Probe { alive, bound: alive, ..Probe::default() };
+    }
+    if !is_text_control(&class_name(target.control)) {
         return Probe { alive, ..Probe::default() };
     }
     // SAFETY: reading a window's style; a stale handle yields 0.
     let style = unsafe { GetWindowLongPtrW(target.control as _, GWL_STYLE) };
     Probe {
         alive,
-        read_only: refuses_typing(&class_name(target.control), style)
-            || refuses_typing(&class_name(target.window), 0)
-            || super::uia::focused_read_only(),
+        bound: true,
+        read_only: style & ES_READONLY != 0 || super::uia::focused_read_only(),
         elevated: elevated(target.window),
     }
 }
@@ -256,7 +251,7 @@ mod tests {
         Target { window, control, element: Some(9), pinned: false }
     }
 
-    const FINE: Probe = Probe { alive: true, read_only: false, elevated: false };
+    const FINE: Probe = Probe { alive: true, bound: true, read_only: false, elevated: false };
 
     #[test]
     fn the_same_live_target_gets_the_text() {
@@ -286,7 +281,11 @@ mod tests {
         assert_eq!(decide(Some(a), Some(b), |_| FINE), Decision::TargetChanged);
         let unknown = Target { element: None, ..a };
         assert_eq!(decide(Some(a), Some(unknown), |_| FINE), Decision::TargetChanged, "no longer identifiable");
-        assert_eq!(decide(Some(unknown), Some(unknown), |_| FINE), Decision::Unverified);
+        assert_eq!(
+            decide(Some(unknown), Some(unknown), |_| FINE),
+            Decision::Insert(unknown),
+            "the handle is the field"
+        );
         let pinned = Target { element: None, pinned: true, ..a };
         assert_eq!(decide(Some(pinned), Some(pinned), |_| FINE), Decision::Insert(pinned));
     }
@@ -299,14 +298,14 @@ mod tests {
     }
 
     #[test]
-    fn shell_windows_and_read_only_edits_refuse_typing() {
-        assert!(refuses_typing("Edit", ES_READONLY | 0x50000000));
-        assert!(refuses_typing("RichEdit20W", ES_READONLY));
-        assert!(!refuses_typing("Edit", 0x50000000));
-        assert!(!refuses_typing("RichEditD2DPT", 0), "Notepad's editor");
-        assert!(refuses_typing("Progman", 0));
-        assert!(refuses_typing("Shell_TrayWnd", 0));
-        assert!(!refuses_typing("Chrome_RenderWidgetHostHWND", ES_READONLY), "the style bit means nothing elsewhere");
+    fn a_field_without_a_bound_write_is_unsupported_before_anything_else() {
+        let a = target(1, 2);
+        let web = Probe { bound: false, ..FINE };
+        assert_eq!(decide(Some(a), Some(a), |_| web), Decision::Unsupported);
+        assert_eq!(decide(Some(a), Some(target(1, 3)), |_| web), Decision::Unsupported, "focus moved too");
+        assert_eq!(decide(Some(a), None, |_| web), Decision::Unsupported);
+        assert_eq!(decide(Some(a), Some(a), |_| Probe { read_only: true, ..web }), Decision::Unsupported);
+        assert_eq!(decide(Some(a), Some(a), |_| Probe { alive: false, ..web }), Decision::TargetGone);
     }
 
     #[test]
@@ -332,14 +331,14 @@ mod tests {
             armed in proptest::option::of((0isize..4, 0isize..4, proptest::option::of(0u64..3))),
             current in proptest::option::of((0isize..4, 0isize..4, proptest::option::of(0u64..3))),
             alive in any::<bool>(),
+            bound in any::<bool>(),
             read_only in any::<bool>(),
             elevated in any::<bool>(),
         ) {
             let armed = armed.map(|(w, c, e)| Target { element: e, ..target(w, c) });
             let current = current.map(|(w, c, e)| Target { element: e, ..target(w, c) });
-            if let Decision::Insert(t) = decide(armed, current, |_| Probe { alive, read_only, elevated }) {
-                prop_assert!(alive && !read_only && !elevated);
-                prop_assert!(t.element.is_some(), "an unidentified field never gets text");
+            if let Decision::Insert(t) = decide(armed, current, |_| Probe { alive, bound, read_only, elevated }) {
+                prop_assert!(alive && bound && !read_only && !elevated);
                 prop_assert_eq!(Some(t), armed);
                 prop_assert_eq!(Some(t), current);
             }

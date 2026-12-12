@@ -217,7 +217,7 @@ function PasteCard() {
       <Segmented
         fill
         options={[
-          { value: "paste", label: IS_WINDOWS ? "Type into app" : "Paste into app" },
+          { value: "paste", label: IS_WINDOWS ? "Insert into app" : "Paste into app" },
           { value: "copy_only", label: IS_WINDOWS ? "History only" : "Copy only" },
         ]}
         value={p()?.pasteMethod}
@@ -225,8 +225,10 @@ function PasteCard() {
       />
       {IS_WINDOWS ? (
         <Text class="text-xs leading-normal text-ink-3">
-          GemVoice types the text into the field that had the focus when you started, once, and never touches the
-          clipboard. If that field lost the focus, the text waits in History; Copy puts it on the clipboard.
+          GemVoice inserts the text once, straight into the field that had the focus when you started, and never
+          touches the clipboard. This works in classic text boxes such as Notepad. Other fields (web pages, most
+          modern apps) cannot take text bound to that one field, so there, or when the field lost the focus, the text
+          waits in History and Copy puts it on the clipboard.
         </Text>
       ) : (
         <Toggle

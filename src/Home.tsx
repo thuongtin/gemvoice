@@ -168,16 +168,16 @@ function MicPanel() {
 }
 
 /** What happens to a transcript, as Home says it. */
-const OUTPUT_VERB = IS_WINDOWS ? "type it into the field you started in" : "paste into the focused app";
+const OUTPUT_VERB = IS_WINDOWS ? "insert it into the text box you started in" : "paste into the focused app";
 
-/** The output badge: Windows types and never pastes. */
+/** The output badge: Windows inserts and never pastes. */
 function outputLabel(method: string | undefined): string {
   if (method === "copy_only") return IS_WINDOWS ? "History only" : "Copy only";
-  return IS_WINDOWS ? "Type into app" : "Paste into app";
+  return IS_WINDOWS ? "Insert into app" : "Paste into app";
 }
 
 /** The newest transcript with its numbers and the copy and paste buttons (Windows: copy only, since a
- * paste from here would type into GemVoice itself). */
+ * paste from here would go into GemVoice itself). */
 function LatestCard() {
   const latest = () => status().latest ?? null;
   return (
