@@ -14,6 +14,13 @@ path = "src/lib.rs"
 name = "gemvoice"
 path = "src/bin/gemvoice.rs"
 
+# Windows spike harness: drives the real engine with an injected WAV, a
+# mock Gemini endpoint on loopback and a Win32 test window.
+[[bin]]
+name = "gemvoice-win-harness"
+path = "src/bin/win_harness/main.rs"
+required-features = ["test-hooks"]
+
 [features]
 # Test-only seams: an injected audio source, a pinned insertion target,
 # simulated hotkey events and a loopback-only API base URL. Never in a
@@ -46,6 +53,9 @@ security-framework = "3"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_DataExchange",
+  "Win32_Storage_Xps",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
   "Win32_UI_Input_KeyboardAndMouse",
