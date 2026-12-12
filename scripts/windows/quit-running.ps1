@@ -16,7 +16,9 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
+# The log names folders under the user's profile as ~, like the app's own log.
 function Write-Note([string]$line) {
+  if ($env:USERPROFILE) { $line = $line -ireplace [regex]::Escape($env:USERPROFILE), "~" }
   $stamped = "{0:u} quit-running: {1}" -f (Get-Date).ToUniversalTime(), $line
   Write-Output $stamped
   try { Add-Content -Path $Log -Value $stamped -Encoding UTF8 } catch { }

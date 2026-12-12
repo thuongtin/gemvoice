@@ -125,8 +125,11 @@ Section "un.${APP}" UnSecApp
   SetShellVarContext current
   !insertmacro QuitRunning uninstall
 !ifndef TEST_ID
-  ; Launch at login is opt-in; its value goes with the program.
-  DeleteRegValue HKCU "${RUN_KEY}" "${APP}"
+  ; Launch at login is opt-in; its value goes with the program, but only when it
+  ; names this copy (a portable copy may have registered itself). StrCmp ignores case.
+  ReadRegStr $0 HKCU "${RUN_KEY}" "${APP}"
+  StrCmp $0 '"$INSTDIR\${APP}.exe" --login' 0 +2
+    DeleteRegValue HKCU "${RUN_KEY}" "${APP}"
 !endif
   Delete "$SMPROGRAMS\${SHORTCUT}.lnk"
   RMDir /r "$INSTDIR\nsh"
