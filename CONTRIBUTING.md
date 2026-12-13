@@ -35,7 +35,10 @@ unless an issue has agreed to them beforehand:
 
 ## 2. Development setup
 
-- A Mac with Apple silicon and macOS 14 or later.
+- A Mac with Apple silicon and macOS 14 or later, or a Windows x64 PC with
+  the MSVC Rust toolchain for the Windows port. `scripts/verify.sh` packages
+  the macOS app, so run it on a Mac; on Windows run the same `nsh` and
+  `cargo` checks and `scripts\windows\build-installer.ps1`.
 - [`nsh`](https://github.com/longbridge/nsh) 0.9.0 and a Rust toolchain
   (edition 2024) with `rustfmt` and `clippy`.
 - A Gemini API key with access to `gemini-transcribe-1`, only for live checks.
@@ -73,12 +76,14 @@ These rules are checked in review and most of them by `scripts/verify.sh`.
 5. **Formatting:** Rust follows `ext/rustfmt.toml`. No Unicode em dash
    (U+2014) anywhere in the repository.
 6. **Language:** code, identifiers, comments, log events, commit messages and
-   docs are in English.
+   docs are in English. The one exception is README.vi.md, the Vietnamese
+   translation of README.md.
 7. **UI:** follow the Quiet Graphite look described in AGENTS.md: dark
    graphite surfaces, hairline borders, one teal accent, the system font.
    Reuse the primitives in `src/ui.tsx` instead of adding one-off styles.
 8. **Docs:** if you change behaviour, update README.md and AGENTS.md in the
-   same pull request.
+   same pull request. Update README.vi.md too if you can; otherwise say so in
+   the pull request and a maintainer will.
 
 ## 4. Privacy and security rules
 
@@ -121,8 +126,8 @@ does.
    how you tested it, and the `scripts/verify.sh` result.
 4. UI changes include before and after screenshots.
 5. Changes to the hotkey, paste, audio capture or permissions describe a
-   manual test on a real Mac, because those paths cannot be fully covered by
-   automated tests.
+   manual test on a real Mac or Windows PC, for each platform the change
+   touches, because those paths cannot be fully covered by automated tests.
 6. AI-assisted contributions are welcome. You are still the author: you must
    have read, run and understood every line you submit.
 
@@ -142,7 +147,7 @@ does.
 
 Use the bug report template and include:
 
-- GemVoice version (Settings > About) and macOS version;
+- GemVoice version (Settings > About) and your macOS or Windows version;
 - your microphone, if the bug is about audio;
 - exact steps, what you expected and what happened;
 - the relevant lines from `logs/gemvoice-YYYY-MM-DD.jsonl` (Settings >

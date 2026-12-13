@@ -1,24 +1,28 @@
 # GemVoice
 
+English | [Tiếng Việt](README.vi.md)
+
 [![Latest release](https://img.shields.io/github/v/release/thuongtin/gemvoice)](https://github.com/thuongtin/gemvoice/releases/latest)
-![Platform](https://img.shields.io/badge/platform-macOS%2014%2B%20%C2%B7%20Apple%20silicon-lightgrey)
+![Platform](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Windows-lightgrey)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-Native macOS voice-to-text and audio transcription app built with
+Voice-to-text and audio transcription app for macOS and Windows, built with
 [Native Shell (nsh)](https://github.com/longbridge/nsh) and Google
 `gemini-transcribe-1`, inspired by [Hex](https://github.com/anomalyco/hex).
 
-Hold a global shortcut, speak, let go, and the transcript is pasted into the
-focused app. Audio and video files can be transcribed too, either with your
-custom vocabulary or with timestamps and speaker labels.
+Hold a global shortcut, speak, let go, and the transcript lands in the app
+you were typing in. Audio and video files can be transcribed too, either
+with your custom vocabulary or with timestamps and speaker labels.
 
 ![Home](docs/screenshots/home.png)
 
-- **Light on memory**: speech recognition runs on Google's side, so the app
-  idles in the menu bar at about 41 to 45 MB of memory (measured on Apple
-  silicon with the window closed). No local model is downloaded or loaded.
+- **Light on memory**: speech recognition runs on Google's side, so no local
+  model is downloaded or loaded. With the window closed, the app idles at
+  about 41 to 45 MB on a Mac (Activity Monitor, Apple silicon) and 6 to 10 MB
+  on Windows (Task Manager).
 - **Fast enough to replace typing**: the text lands about 1 second after you
-  let go of the key (median 1.0 s, 90% of recordings under 1.3 s in our runs).
+  let go of the key (median 1.0 s, 90% of recordings under 1.3 s in our runs
+  on macOS).
 - **Pay per use**: you bring your own Gemini API key. A sentence costs about
   $0.000245 on average (see [Pricing](#pricing)), so 1 USD covers roughly
   4,000 sentences.
@@ -27,6 +31,8 @@ custom vocabulary or with timestamps and speaker labels.
 
 - [Features](#features)
 - [Install](#install)
+  - [macOS](#macos)
+  - [Windows](#windows)
 - [Gemini API key](#gemini-api-key)
 - [Privacy](#privacy)
 - [Build from source](#build-from-source)
@@ -40,8 +46,9 @@ custom vocabulary or with timestamps and speaker labels.
 
 ## Features
 
-- **Voice to text**: global shortcut (any key combo, Option by default; F18
-  works well for a Stream Deck button) in Hold or Toggle mode, Esc cancels.
+- **Voice to text**: global shortcut (any key combo; Option by default on
+  macOS, Ctrl+Win on Windows; F18 works well for a Stream Deck button) in
+  Hold or Toggle mode, Esc cancels.
   A modifier-only shortcut in Toggle mode fires on a clean tap, so Cmd+Tab,
   Cmd+Shift+Tab and other chords leave it alone; adding an extra modifier
   while it is held cancels instead. A floating pill HUD (Top, Bottom,
@@ -51,17 +58,26 @@ custom vocabulary or with timestamps and speaker labels.
   waveform and timer track recording; releasing before startup completes
   cancels without sending audio. The mic stays closed while idle unless you
   explicitly turn on the level meter.
-- **Smart paste**: pastes with Cmd+V into the focused field (checked through
-  Accessibility), restores the previous clipboard afterwards only when a text
-  field had focus (otherwise the transcript stays on the clipboard), falls
-  back to copy only, and offers "Paste last" from the app, menu bar and history.
+- **Smart paste (macOS)**: pastes with Cmd+V into the focused field (checked
+  through Accessibility), restores the previous clipboard afterwards only when
+  a text field had focus (otherwise the transcript stays on the clipboard),
+  falls back to copy only, and offers "Paste last" from the app, menu bar and
+  history.
+- **Insertion (Windows)**: the text goes into the field that had the focus
+  when you started, at most once, and nowhere if you moved on (the transcript
+  stays in History). Classic edit fields such as Notepad get the text
+  directly, without the clipboard. Browsers, Electron apps, WinUI apps and
+  terminals get a clipboard paste that puts your clipboard back afterwards
+  and asks Windows to keep the transcript out of clipboard history; turn it
+  off in Settings > Output. Windows of elevated (administrator) apps are
+  never typed into.
 - **Audio**: downmix that never cancels speech on multi-channel arrays
   (reSpeaker XVF3800) or opposite-polarity stereo mics (Yeti X), dBFS level
   meter, 16 kHz mono WAV, a silence gate so empty recordings are never sent,
   optional output ducking while recording (75%, 50%, 25% or mute), a 7 minute
   recording cap.
 - **Vocabulary**: up to 1000 terms sent as `customVocabulary`, with enable,
-  rename, search, and a read-only import from Hex
+  rename, search, and on macOS a read-only import from Hex
   (`~/Library/Application Support/hex/settings.json`). Each term can list
   "sounds like" spellings (`ốc cà, o ca` for Orca) that are replaced by the
   term in every transcript, on word boundaries and case-insensitively. Hex's
@@ -76,23 +92,33 @@ custom vocabulary or with timestamps and speaker labels.
 - **History** with search, copy, delete, per-entry latency and cost; a
   transcript cut short by the model's output limit keeps its Truncated badge.
 - **Self update**: checks the latest signed GitHub release at launch and from
-  "Check for Updates..." (menu bar and the About card at the bottom of Settings).
-- **Settings**: API key in the Keychain (falls back to `GEMINI_API_KEY`),
-  Test Connection, microphone picker and test, ducking, silence threshold,
-  paste behaviour, launch at login, language hints, history size.
-- **Menu bar item** with start/stop, cancel, paste last, quick navigation,
-  launch at login and Quit GemVoice.
-- **Stays in the menu bar**: Cmd+Q and closing the window hide it along with
-  the Dock icon, and the hotkey keeps working; reopening the app brings the
-  window back. Quit for real from the menu bar item.
-- **Launch at login** (Settings > General or the menu bar item) starts
-  GemVoice in the menu bar without opening the window.
+  "Check for Updates..." (menu bar or tray, and the About card at the bottom
+  of Settings), verifies the signed manifest, replaces the app and restarts.
+- **Settings**: API key in the macOS Keychain or Windows Credential Manager
+  (falls back to `GEMINI_API_KEY`), Test Connection, microphone picker and
+  test, ducking, silence threshold, paste behaviour, launch at login,
+  language hints, history size.
+- **Menu bar item (macOS) and tray icon (Windows)** with start/stop, cancel,
+  paste last (macOS only), quick navigation, launch at login and Quit
+  GemVoice.
+- **Keeps running in the background**: on macOS, Cmd+Q and closing the
+  window hide it along with the Dock icon; on Windows, closing the window
+  leaves GemVoice in the tray. The hotkey keeps working, and opening the app
+  again brings the window back. Quit for real from the menu bar or tray.
+- **Launch at login** (Settings > General or the menu bar/tray menu) starts
+  GemVoice in the background without opening the window. It is off until you
+  turn it on.
 
 The UI uses a quiet dark graphite theme: theme tokens in `nsh.json`, the
 system font, hairline borders and a single teal accent shared with the
 recording pill and the app icon.
 
 ## Install
+
+Download the file for your system from the
+[latest release](https://github.com/thuongtin/gemvoice/releases/latest).
+
+### macOS
 
 Requirements: a Mac with Apple silicon and macOS 14 or later.
 
@@ -108,6 +134,33 @@ Requirements: a Mac with Apple silicon and macOS 14 or later.
 
 Later versions install themselves through "Check for Updates...". If you also
 run Hex with the same shortcut, quit Hex or change one of the two shortcuts.
+
+### Windows
+
+Requirements: Windows on x64. Releases are built and tested on Windows 11.
+
+1. Download one of:
+   - `GemVoice-<version>-windows-x86_64-setup.exe`: a per-user setup that
+     installs to `%LOCALAPPDATA%\Programs\GemVoice` without administrator
+     rights;
+   - `GemVoice-<version>-windows-x86_64-portable.zip`: the same app folder;
+     unzip it and run `GemVoice.exe`.
+
+   (`GemVoice-<version>-windows-x86_64.zip` is the archive the app downloads
+   when it updates itself; you do not need it.) `SHA256SUMS-windows.txt` lists
+   the checksum of every Windows file.
+2. The Windows builds are not code-signed yet, so SmartScreen warns on first
+   run. Choose **More info**, then **Run anyway**.
+3. If the microphone is blocked, turn on **Microphone access** and **Let
+   desktop apps access your microphone** in Settings > Privacy & security >
+   Microphone. Windows needs no other permission for the shortcut or typing.
+4. Paste your Gemini API key in Settings and press **Test Connection**.
+
+Later versions install themselves through "Check for Updates..." in the tray
+menu. To uninstall the setup version, use Settings > Apps > Installed apps;
+for the portable build, quit it from the tray and delete its folder. Your
+settings, history and API key are kept unless you choose to remove them
+during uninstall.
 
 ## Gemini API key
 
@@ -125,7 +178,8 @@ GemVoice server in between.
    Google's terms decide what the credits cover; check them before you rely
    on them.
 
-The key is stored in the macOS Keychain. The CLI also reads
+The key is stored in the macOS Keychain or in Windows Credential Manager
+(`com.thuongtin.gemvoice/GEMINI_API_KEY`). The CLI also reads
 `GEMINI_API_KEY` from the environment. The key is never printed or logged.
 
 ## Privacy
@@ -133,10 +187,15 @@ The key is stored in the macOS Keychain. The CLI also reads
 - Recorded audio and the files you transcribe are sent to the Gemini API
   and nowhere else. The terms of your Gemini API tier apply to that data.
 - Silent recordings are refused locally and never sent.
-- Settings, history and vocabulary stay on your Mac in
-  `~/Library/Application Support/com.thuongtin.gemvoice`
-  (`settings.json`, `history.json`, `vocabulary.json`). Set
-  `GEMVOICE_DATA_DIR` to use another directory, for example in smoke tests.
+- Settings, history and vocabulary stay on your computer
+  (`settings.json`, `history.json`, `vocabulary.json`) in:
+  - macOS: `~/Library/Application Support/com.thuongtin.gemvoice`
+  - Windows: `%APPDATA%\com.thuongtin.gemvoice`
+
+  Set `GEMVOICE_DATA_DIR` to use another directory, for example in smoke
+  tests.
+- On Windows, the keyboard listener keeps only Escape, modifier keys and
+  your shortcut key; every other key stays anonymous and is never recorded.
 - Diagnostics go to `logs/gemvoice-YYYY-MM-DD.jsonl` in the same directory
   (Settings > Diagnostics shows the folder and turns them off). They hold
   timings, audio levels, error codes, token counts and paste results; never
@@ -149,10 +208,13 @@ The key is stored in the macOS Keychain. The CLI also reads
 
 Requirements:
 
-- macOS 14 or later on Apple silicon.
+- macOS 14 or later on Apple silicon, or Windows on x64 with the MSVC Rust
+  toolchain.
 - [`nsh`](https://github.com/longbridge/nsh) 0.9.0 and a Rust toolchain
   (edition 2024).
 - A Gemini API key with access to `gemini-transcribe-1` for live checks.
+
+On macOS:
 
 ```sh
 nsh run                         # development run
@@ -173,6 +235,14 @@ scripts/release-macos.sh --install  # Developer ID sign, notarize, staple, insta
 scripts/release-macos.sh --publish  # ... and publish a signed update on GitHub
 ```
 
+On Windows, `nsh run` and `nsh build --release` work the same way. The
+release build (app folder, portable ZIP, per-user setup and SHA-256 sums)
+needs [NSIS 3](https://nsis.sourceforge.io/) on `PATH`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\windows\build-installer.ps1
+```
+
 ### Layout
 
 ```
@@ -181,10 +251,13 @@ src/format.ts, state.ts Pure helpers and shared signals
 ext/gemvoice-core       Rust library + `gemvoice` CLI (no UI dependency)
   gemini/               request, response, client (inline + Files API), cost, errors
   platform/             mic capture, key tap, paste, permissions, ducking, login item
+    windows/            Windows adapters: keyboard hooks, insertion, clipboard, volume,
+                        Credential Manager, single instance, uninstall
   engine/               dictation engine (state machine runner, file jobs)
   wav, vocab, sounds_like, hotkey, state_machine, storage, settings, history, keychain, hex_import
 ext/gemvoice-native     nshm module exposing the engine to TSX as `GemVoice`
 scripts/                verify.sh, release-macos.sh
+scripts/windows/        build-installer.ps1, gemvoice.nsi (NSIS setup)
 ```
 
 [AGENTS.md](AGENTS.md) documents the architecture, the engineering rules and
@@ -217,7 +290,12 @@ cost.
 
 ## Known limitations
 
-- Apple silicon builds only; there is no Intel or Windows release.
+- Releases cover macOS on Apple silicon and Windows on x64 only; there is no
+  Intel Mac, Windows on Arm or Linux build.
+- The Windows builds are not code-signed yet, so SmartScreen warns on first
+  run.
+- On Windows, "Paste last" is not offered (it would type into GemVoice
+  itself), and the Hex import is macOS only.
 - Needs a network connection and a Gemini API key; there is no offline mode.
 - Vocabulary is ignored when timestamps or diarization are requested, which
   is why Transcribe File has two modes.
@@ -251,6 +329,7 @@ GemVoice is released under the [MIT License](LICENSE).
 ## Acknowledgements
 
 - [Hex](https://github.com/anomalyco/hex), whose voice-to-text UX GemVoice
-  follows and whose settings it can import.
+  follows, whose settings it can import, and whose clipboard save-and-restore
+  design the Windows insertion follows.
 - [Native Shell (nsh)](https://github.com/longbridge/nsh), the app framework.
 - Google's `gemini-transcribe-1` model on the Gemini Developer API.

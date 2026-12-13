@@ -14,9 +14,10 @@ body:
     validations:
       required: true
   - type: input
-    id: macos
+    id: os
     attributes:
-      label: macOS version
+      label: Operating system and version
+      description: For example macOS 15.5 or Windows 11 24H2.
     validations:
       required: true
   - type: input
