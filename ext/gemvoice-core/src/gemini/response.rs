@@ -105,7 +105,7 @@ struct WireModality {
 pub fn parse_offset_ms(text: &str) -> Option<u64> {
     let number = text.trim().strip_suffix('s').unwrap_or(text.trim());
     let seconds: f64 = number.parse().ok()?;
-    if !seconds.is_finite() || seconds < 0.0 || seconds > 1e9 {
+    if !(0.0..=1e9).contains(&seconds) {
         return None;
     }
     Some((seconds * 1000.0).round() as u64)
