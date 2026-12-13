@@ -43,6 +43,8 @@ pub enum StageError {
     Unsaved,
     /// The clipboard refused the transcript (the user's clipboard was put back).
     Write,
+    /// Another clipboard owner took over as the write session closed.
+    Changed,
 }
 
 /// The transcript on the clipboard, and what to put back.
@@ -128,6 +130,7 @@ pub fn insert<D: Desk>(
             trace.stage_error = Some(error);
             let refused = match error {
                 StageError::Unsaved => PasteOutcome::ClipboardKept,
+                StageError::Changed => PasteOutcome::ClipboardChanged,
                 StageError::Busy | StageError::Write => PasteOutcome::Failed,
             };
             return (slot.abandon(refused), None, trace);
@@ -267,20 +270,11 @@ impl Desk for SystemDesk {
             session.put_back(&original);
             return Err(StageError::Write);
         }
-        let written = clipboard::sequence();
         drop(session);
-        // Closing moves the number on: Windows adds the formats it
-        // synthesizes from Unicode text (ANSI, OEM, locale) at close, seen
-        // as +3 on Windows 11. The number after the close is the transcript's
-        // only while the clipboard still holds it, which a second session
-        // confirms (it changes nothing, so the number stays).
-        let ours = owner
-            .open()
-            .and_then(|check| {
-                let now = clipboard::sequence();
-                check.holds_private_text(text).then_some(now)
-            })
-            .unwrap_or(written);
+        // Closing can advance the sequence as Windows synthesizes formats.
+        // Do not reopen (a reader may be holding the clipboard) or adopt
+        // another owner's sequence, even if its new copy matches our text.
+        let ours = owner.owned_sequence().ok_or(StageError::Changed)?;
         drop(owner);
         Ok(Staged { generation, original, ours })
     }
@@ -336,6 +330,7 @@ mod tests {
         restorer: Restorer<String>,
         focus: Option<Target>,
         unsaved: bool,
+        replaced_at_close: bool,
         held: bool,
         /// How many put-backs find the clipboard open in another app.
         busy: u32,
@@ -361,6 +356,7 @@ mod tests {
                 restorer: Restorer::new(),
                 focus: Some(field()),
                 unsaved: false,
+                replaced_at_close: false,
                 held: false,
                 busy: 0,
                 sent: None,
@@ -393,6 +389,10 @@ mod tests {
             };
             self.clipboard = text.into();
             self.seq += 1;
+            if self.replaced_at_close {
+                self.seq += 1;
+                return Err(StageError::Changed);
+            }
             Ok(Staged { generation, original, ours: self.seq })
         }
         fn sequence(&mut self) -> u32 {
@@ -486,6 +486,20 @@ mod tests {
         assert_eq!(outcome, PasteOutcome::ClipboardChanged);
         assert!(!desk.log.contains(&"send".to_owned()));
         assert_eq!((desk.clipboard.as_str(), trace.restored_now), ("their copy", Some(false)), "never overwritten");
+    }
+
+    #[test]
+    fn a_replacement_owner_at_close_never_pastes_or_restores_even_with_identical_text() {
+        let mut desk = Fake::new("user data");
+        desk.replaced_at_close = true;
+        let slot = Slot::new();
+        taken(&slot);
+        let (outcome, pending, trace) = insert(&mut desk, &slot, field(), SHAPE, "identical copy");
+        assert_eq!((outcome, pending), (PasteOutcome::ClipboardChanged, None));
+        assert_eq!(trace.stage_error, Some(StageError::Changed));
+        assert_eq!(trace.restored_now, None);
+        assert_eq!(desk.log, ["stage"]);
+        assert_eq!(desk.clipboard, "identical copy");
     }
 
     #[test]

@@ -20,8 +20,8 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{DeleteEnhMetaFile, GetEnhMetaFileBits, SetEnhMetaFileBits};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
@@ -69,6 +69,15 @@ impl Owner {
             )
         };
         Owner(window)
+    }
+
+    /// Samples the sequence after the write session closes. The live owner
+    /// identifies this write even if another app copies identical data.
+    pub fn owned_sequence(&self) -> Option<u32> {
+        let now = sequence();
+        // SAFETY: no arguments. Sample ownership after the sequence so we
+        // cannot accept a replacement owner's sequence as our own.
+        (!self.0.is_null() && unsafe { GetClipboardOwner() } == self.0).then_some(now)
     }
 
     /// Opens the clipboard, retrying while another app holds it.
@@ -262,22 +271,6 @@ impl Session<'_> {
             ok &= set(format, block);
         }
         ok && set(u32::from(CF_UNICODETEXT), text_block)
-    }
-
-    /// Whether the clipboard holds what [`Session::put_private_text`] put
-    /// there for `text`: the privacy marks and the same Unicode text.
-    pub fn holds_private_text(&self, text: &str) -> bool {
-        let formats = self.formats();
-        let marked = PRIVACY_FORMATS.iter().all(|name| register(name).is_some_and(|f| formats.contains(&f)));
-        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: a plain byte view of `units`.
-        let expected = unsafe { std::slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2) };
-        marked
-            && match read_global(u32::from(CF_UNICODETEXT), expected.len() + 64) {
-                // A block may be rounded up past the text: compare the text itself.
-                Read::Data(bytes) => bytes.get(..expected.len()) == Some(expected),
-                Read::Nothing | Read::Failed | Read::TooLarge => false,
-            }
     }
 
     /// Empties the clipboard and puts `snapshot` back. Every block is made

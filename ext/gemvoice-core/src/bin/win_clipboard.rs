@@ -264,6 +264,29 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
         }
     }
 
+    fn check_ownership_at_close(run: &mut Run) {
+        let writer = clipboard::Owner::new();
+        let other = clipboard::Owner::new();
+        let text = "same marked clipboard text";
+        let written = writer.open().is_some_and(|session| session.put_private_text(text));
+        let reader = other.open();
+        let expected = clipboard::sequence();
+        let observed = writer.owned_sequence();
+        run.case(
+            "C3 clipboard held by a reader: the writer can identify its closed write",
+            written && reader.is_some() && observed == Some(expected),
+            json!({ "written": written, "reader_open": reader.is_some(), "sequence_matches": observed == Some(expected) }),
+        );
+        let copied = reader.is_some_and(|session| session.put_private_text(text));
+        let old_rejected = writer.owned_sequence().is_none();
+        let new_accepted = other.owned_sequence() == Some(clipboard::sequence());
+        run.case(
+            "C4 another owner copies identical marked text: its sequence is not adopted",
+            copied && old_rejected && new_accepted,
+            json!({ "copied": copied, "old_rejected": old_rejected, "new_accepted": new_accepted }),
+        );
+    }
+
     pub fn main() -> ExitCode {
         let Some(out) = std::env::args().skip_while(|a| a != "--out").nth(1).map(PathBuf::from) else {
             eprintln!("usage: gemvoice-win-clipboard --out <dir>");
@@ -288,6 +311,7 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
         let _ = std::fs::write(&page, PAGE);
         let mut run = Run { cases: Vec::new(), failed: 0 };
         let started = Instant::now();
+        check_ownership_at_close(&mut run);
         // The app's key hook, listening only (its events are dropped), to see
         // it reinstalled as the harness brings windows to the front.
         let tap = KeyTap::start(Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|_| {}));
