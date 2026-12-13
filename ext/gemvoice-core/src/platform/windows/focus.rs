@@ -243,6 +243,12 @@ pub fn capture() -> Option<Target> {
     })
 }
 
+/// Whether a harness capture identifies a non-root field on the current target.
+#[cfg(feature = "test-hooks")]
+pub fn identified_field(target: Target) -> bool {
+    target.element.is_some() && !super::uia::focused_is_root(target.control) && capture() == Some(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

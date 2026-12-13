@@ -1,7 +1,9 @@
 //! Windows delivery regression harness (`test-hooks` only). Exercises real
 //! delivery into Edge app mode with a disposable profile. Edge reports its
 //! field values and input, keydown and paste counts in the window title.
-//! Clipboard sequence and fingerprint must stay unchanged even transiently.
+//! The cold Edge case goes straight from the first capture to arming.
+//! Separate cases require an identified, stable field before arming.
+//! Clipboard sequence and exact snapshot bytes must stay unchanged.
 //!
 //! Run on a disposable Windows desktop: gemvoice-win-clipboard --out <dir>
 //! The harness saves and restores the clipboard around its own test writes.
@@ -46,7 +48,7 @@ mod windows_main {
 <script>
 const f = (location.hash || "#a").slice(1);
 let events = 0;
-const show = () => { document.title = ["GVT", f, a.value, b.value, c.innerText.trim(), events, document.activeElement.id, "END"].join("|"); };
+const show = () => { document.title = ["GVT", f, encodeURIComponent(a.value), encodeURIComponent(b.value), encodeURIComponent(c.textContent), events, document.activeElement.id, "END"].join("|"); };
 for (const event of ["input", "keydown", "keyup", "paste"]) {
   document.addEventListener(event, () => { events++; show(); }, true);
 }
@@ -183,8 +185,125 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
         result
     }
 
-    fn fingerprint() -> Option<u64> {
-        clipboard::read_snapshot().ok().map(|s| s.fingerprint())
+    #[derive(Clone, Copy)]
+    enum Scenario {
+        Cold,
+        Identified,
+    }
+
+    impl Scenario {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Cold => "cold",
+                Self::Identified => "identified",
+            }
+        }
+
+        fn accepts(self, field: &str, outcome: PasteOutcome) -> bool {
+            match self {
+                // The first UIA answer can change after the app's own settle
+                // read, or it can stabilize in time to reach Unsupported.
+                Self::Cold => matches!(outcome, PasteOutcome::TargetChanged | PasteOutcome::Unsupported),
+                // Chromium may describe a contenteditable element as read-only.
+                Self::Identified => {
+                    outcome == PasteOutcome::Unsupported || (field == "c" && outcome == PasteOutcome::ReadOnly)
+                }
+            }
+        }
+    }
+
+    fn capture(window: HWND) -> Option<focus::Target> {
+        focus::capture().filter(|target| target.window == window as isize)
+    }
+
+    fn wait_for_identified(window: HWND) -> Option<focus::Target> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut previous = None;
+        while Instant::now() < deadline {
+            let now = capture(window).filter(|target| focus::identified_field(*target));
+            if now.is_some() && now == previous {
+                return now;
+            }
+            previous = now;
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        None
+    }
+
+    #[derive(PartialEq, Eq)]
+    struct PageState<'a> {
+        field: &'a str,
+        values: [&'a str; 3],
+        events: u32,
+        focus: &'a str,
+    }
+
+    fn page_state(title: &str) -> Option<PageState<'_>> {
+        let mut parts = title.split('|');
+        if parts.next()? != "GVT" {
+            return None;
+        }
+        let field = parts.next()?;
+        let values = [parts.next()?, parts.next()?, parts.next()?];
+        let events = parts.next()?.parse().ok()?;
+        let focus = parts.next()?;
+        parts.next()?.starts_with("END").then_some(PageState { field, values, events, focus })
+    }
+
+    fn check_case(run: &mut Run, window: HWND, field: &str, case: Scenario) {
+        let label = format!("{} Edge field {field}: no clipboard write or paste keys", case.name());
+        if !bring_front(window) {
+            run.case(&label, false, json!({ "error": "window did not take foreground" }));
+            return;
+        }
+        let staged = clipboard::write_snapshot(&test_clipboard(&format!("{}-{field}", case.name())));
+        let before = clipboard::read_snapshot().ok();
+        let sequence = clipboard::sequence();
+        let initial = title(window);
+        // The first capture is the start of the cold test. No repeat,
+        // identity probe, or harness-driven warm-up before arming.
+        let target = match case {
+            Scenario::Cold => capture(window),
+            Scenario::Identified => wait_for_identified(window),
+        };
+        let Some(target) = target else {
+            run.case(&label, false, json!({ "error": "required target capture missing" }));
+            return;
+        };
+        let outcome = deliver("Đà Nẵng 😀 𝔾", target);
+        std::thread::sleep(Duration::from_millis(700));
+        let final_title = title(window);
+        let start = page_state(&initial);
+        let end = page_state(&final_title);
+        let page_ready = start
+            .as_ref()
+            .is_some_and(|s| s.field == field && s.focus == field && s.events == 0 && s.values == ["", "", ""]);
+        let fields_same = matches!((&start, &end), (Some(a), Some(b)) if a.values == b.values && a.focus == b.focus);
+        let no_paste_keys = matches!((&start, &end), (Some(a), Some(b)) if a.events == b.events);
+        // SAFETY: no arguments; do not query UIA again to check foreground.
+        let foreground_same = unsafe { GetForegroundWindow() } == window;
+        let after = clipboard::read_snapshot().ok();
+        let sequence_same = sequence == clipboard::sequence();
+        let bytes_same = matches!((&before, &after), (Some(a), Some(b)) if a == b);
+        run.case(
+            &label,
+            case.accepts(field, outcome)
+                && foreground_same
+                && page_ready
+                && fields_same
+                && no_paste_keys
+                && staged
+                && sequence_same
+                && bytes_same,
+            json!({
+                "outcome": outcome, "initial_element_present": target.element.is_some(),
+                "received_stable_identity": matches!(case, Scenario::Identified),
+                "foreground_same": foreground_same, "page_ready": page_ready,
+                "fields_same": fields_same, "no_input_key_or_paste_events": no_paste_keys,
+                "clipboard_staged": staged, "clipboard_sequence_same": sequence_same,
+                "clipboard_bytes_same": bytes_same,
+            }),
+        );
     }
 
     struct Run {
@@ -227,36 +346,20 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
         let mut run = Run { cases: Vec::new(), failed: 0 };
         let started = Instant::now();
         let mut opened = Vec::new();
-        for field in ["a", "b", "c"] {
+        // A new profile and first window keep this case cold. Even the
+        // identified case for the same field opens a separate window.
+        for (case, field) in [
+            (Scenario::Cold, "a"),
+            (Scenario::Identified, "a"),
+            (Scenario::Identified, "b"),
+            (Scenario::Identified, "c"),
+        ] {
             let Some(window) = open_page(&profile, &page, field) else {
-                run.case(&format!("open Edge field {field}"), false, json!({ "error": "no window" }));
+                run.case(&format!("open {} Edge field {field}", case.name()), false, json!({ "error": "no window" }));
                 continue;
             };
             opened.push(window);
-            let front = bring_front(window);
-            let Some(target) = focus::capture().filter(|target| front && target.window == window as isize) else {
-                run.case(&format!("focus Edge field {field}"), false, json!({}));
-                continue;
-            };
-            let staged = clipboard::write_snapshot(&test_clipboard(field));
-            let before = fingerprint();
-            let sequence = clipboard::sequence();
-            let initial = title(window);
-            let outcome = deliver("Đà Nẵng 😀 𝔾", target);
-            std::thread::sleep(Duration::from_millis(700));
-            let final_title = title(window);
-            let page_expected = format!("GVT|{field}||||0|{field}|END");
-            let fields_and_events_same = initial.starts_with(&page_expected) && final_title == initial;
-            let sequence_same = sequence == clipboard::sequence();
-            let contents_same = before.is_some() && before == fingerprint();
-            // Chromium may describe a contenteditable element as read-only via UIA.
-            let refused = outcome == PasteOutcome::Unsupported || (field == "c" && outcome == PasteOutcome::ReadOnly);
-            run.case(
-                &format!("Edge field {field}: no clipboard write or paste keys"),
-                staged && refused && fields_and_events_same && sequence_same && contents_same,
-                json!({ "outcome": outcome, "field_values_and_event_count_same": fields_and_events_same,
-                        "clipboard_sequence_same": sequence_same, "clipboard_contents_same": contents_same }),
-            );
+            check_case(&mut run, window, field, case);
         }
 
         for window in &opened {
@@ -273,10 +376,41 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
             "users_clipboard_restored": restored,
             "users_clipboard_formats": users.formats(),
         });
-        let _ = std::fs::write(
+        let receipt = std::fs::write(
             out.join("clipboard-result.json"),
             serde_json::to_string_pretty(&result).unwrap_or_default(),
         );
+        if let Err(error) = receipt {
+            eprintln!("could not write clipboard-result.json: {error}");
+            return ExitCode::FAILURE;
+        }
         if run.failed == 0 && restored { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn cold_identity_drift_is_not_a_pass_for_an_identified_field() {
+            assert!(Scenario::Cold.accepts("a", PasteOutcome::TargetChanged));
+            assert!(Scenario::Cold.accepts("a", PasteOutcome::Unsupported));
+            assert!(!Scenario::Identified.accepts("a", PasteOutcome::TargetChanged));
+            assert!(Scenario::Identified.accepts("a", PasteOutcome::Unsupported));
+            for case in [Scenario::Cold, Scenario::Identified] {
+                assert!(!case.accepts("a", PasteOutcome::Pasted));
+                assert!(!case.accepts("a", PasteOutcome::Copied));
+            }
+        }
+
+        #[test]
+        fn page_receipt_retains_escaped_values_and_event_count() {
+            let state = page_state("GVT|b||%20%7C|%0A|2|b|END - Microsoft Edge").unwrap();
+            assert_eq!(state.field, "b");
+            assert_eq!(state.values, ["", "%20%7C", "%0A"]);
+            assert_eq!(state.events, 2);
+            assert_eq!(state.focus, "b");
+            assert!(page_state("GVT|b||||0|b").is_none());
+        }
     }
 }
