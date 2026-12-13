@@ -89,6 +89,9 @@ mod uia;
 #[path = "windows/uninstall.rs"]
 pub mod uninstall;
 #[cfg(windows)]
+#[path = "windows/uninstall_files.rs"]
+mod uninstall_files;
+#[cfg(windows)]
 #[path = "windows/volume.rs"]
 pub mod volume;
 

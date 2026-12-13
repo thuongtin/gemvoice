@@ -11,20 +11,22 @@
 //!
 //! `--uninstall` asks a copy running from this program file to quit (never
 //! kills it; when it, or a copy in another session, does not end in time
-//! nothing is removed), then removes the Start menu shortcut and this copy's
-//! `Run` value. Once the process has ended, a detached `cmd` deletes
-//! `GemVoice.exe` and, only when it is gone, the other program files, the
-//! folder and the uninstall entry, so a failed cleanup can be run again
-//! from Installed apps. History, vocabulary, settings and the API
-//! key stay unless the user chooses to remove them (`--delete-data` when
-//! quiet). `--quiet` asks nothing.
+//! nothing is removed), then clears the program folder itself, waiting up
+//! to [`FILES_WAIT`] for files a scanner still holds (see
+//! `uninstall_files`). Only once the folder is clear does it remove the
+//! Start menu shortcut, this copy's `Run` value and the uninstall entry and
+//! say "removed"; otherwise everything stays, it says the uninstall is not
+//! finished, and it can run again from Installed apps. History, vocabulary,
+//! settings and the API key stay unless the user chooses to remove them
+//! (`--delete-data` when quiet). `--quiet` asks nothing.
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::json;
+use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW,
 };
@@ -32,6 +34,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::instance::{self, CopyQuit, Names};
 use super::login;
 use super::registry::{self, Hive};
+use super::uninstall_files::{self, Cleared, Disk};
 use crate::debug_log;
 
 /// The argument that runs the uninstall instead of the app.
@@ -49,6 +52,11 @@ const ENTRIES: [(&str, bool); 2] = [("com.thuongtin.gemvoice", false), ("com.thu
 
 /// How long a running copy gets to quit, as Setup gives it.
 const QUIT_WAIT: Duration = Duration::from_secs(10);
+/// How long the program files may stay held (a scanner reading the program
+/// that just quit) before the uninstall gives up and keeps everything.
+pub const FILES_WAIT: Duration = Duration::from_secs(15);
+/// Pause between two attempts to move a held file.
+const FILES_RETRY: Duration = Duration::from_millis(250);
 
 /// An uninstall entry as Setup wrote it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -183,6 +191,9 @@ pub enum Exit {
     /// A copy running from this program file did not quit: nothing removed.
     StillRunning = 3,
     Failed = 4,
+    /// Program files stayed in use past [`FILES_WAIT`]: the copy and its
+    /// entry are kept, so the uninstall can run again.
+    Incomplete = 5,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -213,35 +224,96 @@ fn data_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(instance::APP))
 }
 
-/// The environment variable that carries the program folder to the cleanup
-/// `cmd`: expanded once, so a folder name with `%` in it stays literal.
-const FOLDER_VAR: &str = "GEMVOICE_UNINSTALL_DIR";
+/// The environment variable that carries the trash folder to the cleanup
+/// `cmd`: expanded once, so a path with `%` in it stays literal.
+const TRASH_VAR: &str = "GEMVOICE_UNINSTALL_TRASH";
 
-/// The cleanup command line: after a moment, deletes `GemVoice.exe`; only
-/// once it is gone, the rest of what Setup and updates put in the folder,
-/// the folder if it is then empty (nothing else in it is touched) and the
-/// entry `id`. A program that cannot be deleted keeps everything it needs
-/// to run the uninstall again.
-fn cleanup_script(id: &str) -> String {
-    let f = format!("%{FOLDER_VAR}%");
+/// The command line that removes the trash folder once this process has
+/// ended: up to 30 tries a second apart, each skipped once it is gone.
+fn trash_script() -> String {
+    let t = format!("%{TRASH_VAR}%");
     format!(
-        "/d /v:off /c ping -n 3 127.0.0.1 >nul & del /f /q \"{f}\\GemVoice.exe\" & if not exist \"{f}\\GemVoice.exe\" (del /f /q \"{f}\\Uninstall.exe\" & rmdir /s /q \"{f}\\nsh\" & rmdir \"{f}\" & \"%SystemRoot%\\System32\\reg.exe\" delete \"HKCU\\{}\" /f >nul)",
-        key(id)
+        "/d /v:off /c for /l %i in (1,1,30) do @(if exist \"{t}\" (ping -n 2 127.0.0.1 >nul & rmdir /s /q \"{t}\" 2>nul))"
     )
 }
 
-/// Starts the cleanup of [`cleanup_script`] for `folder`, to run once this
-/// process has ended.
-fn remove_folder_later(folder: &Path, id: &str) -> bool {
+/// Starts [`trash_script`] for `trash`, detached.
+fn remove_trash_later(trash: &Path) -> bool {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     std::process::Command::new("cmd.exe")
-        .raw_arg(cleanup_script(id))
-        .env(FOLDER_VAR, folder)
+        .raw_arg(trash_script())
+        .env(TRASH_VAR, trash)
         .current_dir(std::env::temp_dir())
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()
         .is_ok()
+}
+
+/// The volume mount point that holds `path` (a drive root, or a folder a
+/// volume is mounted on), lower case; `None` when Windows cannot tell.
+fn volume(path: &Path) -> Option<String> {
+    let path = wide(&path.to_string_lossy());
+    let mut buffer = [0u16; 1024];
+    // SAFETY: a NUL-terminated path; the buffer length is given in UTF-16 units.
+    let ok = unsafe { GetVolumePathNameW(path.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    (ok != 0).then(|| String::from_utf16_lossy(&buffer[..end]).to_lowercase())
+}
+
+/// Clears `folder` (see `uninstall_files`), waiting up to [`FILES_WAIT`];
+/// logs the outcome with the time it took. What was moved out goes now,
+/// except the running program; when the folder is clear, the trash folder
+/// that still holds it comes back, for [`remove_trash_later`].
+fn clear_folder(folder: &Path) -> Result<PathBuf, Cleared> {
+    let temp = std::env::temp_dir();
+    // Nothing of this process may hold the folder.
+    let _ = std::env::set_current_dir(&temp);
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    let same_volume = volume(folder).is_some_and(|v| Some(v) == volume(&temp));
+    let trash = uninstall_files::trash_dir(folder, &temp, same_volume, &format!("{}-{unique}", std::process::id()));
+    let started = Instant::now();
+    let mut retries = 0u32;
+    let cleared = if std::fs::create_dir_all(&trash).is_ok() {
+        uninstall_files::clear(
+            &Disk,
+            folder,
+            &trash,
+            || {
+                retries += 1;
+                let more = started.elapsed() + FILES_RETRY < FILES_WAIT;
+                if more {
+                    std::thread::sleep(FILES_RETRY);
+                }
+                more
+            },
+            || std::thread::sleep(FILES_RETRY),
+        )
+    } else {
+        Cleared::Incomplete { blocked: "trash", restored: true }
+    };
+    let (done, folder_kept, blocked, restored) = match &cleared {
+        Cleared::Done { folder_kept } => (true, *folder_kept, None, None),
+        Cleared::Incomplete { blocked, restored } => (false, false, Some(*blocked), Some(*restored)),
+    };
+    if done {
+        let _ = std::fs::remove_dir_all(trash.join("nsh"));
+        let _ = std::fs::remove_file(trash.join("Uninstall.exe"));
+    } else {
+        let _ = std::fs::remove_dir(&trash);
+    }
+    debug_log::event(
+        "uninstall.files",
+        json!({
+            "done": done,
+            "folder_kept": folder_kept,
+            "blocked": blocked,
+            "restored": restored,
+            "retries": retries,
+            "ms": started.elapsed().as_millis() as u64,
+        }),
+    );
+    if done { Ok(trash) } else { Err(cleared) }
 }
 
 /// Runs `--uninstall`; the process's exit code. Logs into `log_dir`,
@@ -292,8 +364,22 @@ fn uninstall(options: Options, exe: &Path, entry: Option<Entry>) -> Exit {
         }
         CopyQuit::NotRunning | CopyQuit::Elsewhere | CopyQuit::Quit => {}
     }
+    // The program folder first, while nothing else is changed yet: when it
+    // cannot be cleared, the copy stays whole and can uninstall again.
+    let Some(folder) = entry.install_location.as_deref().map(PathBuf::from) else {
+        tell(options, "GemVoice could not find its program folder. Nothing was removed.", MB_ICONWARNING);
+        return Exit::Failed;
+    };
+    let Ok(trash) = clear_folder(&folder) else {
+        tell(
+            options,
+            "GemVoice is not fully removed: another program is still using its files.\n\nClose that program (or wait a moment), then choose Uninstall for GemVoice in Installed apps again.",
+            MB_ICONWARNING,
+        );
+        return Exit::Incomplete;
+    };
     let exe_text = exe.to_string_lossy().into_owned();
-    let mut ok = true;
+    let mut ok = registry::delete_user_key(&key(&entry.id)).is_ok();
     if !entry.test {
         ok &= login::forget_copy(&exe_text).is_ok();
     }
@@ -311,15 +397,27 @@ fn uninstall(options: Options, exe: &Path, entry: Option<Entry>) -> Exit {
     }
     tell(
         options,
-        if ok { "GemVoice was removed." } else { "GemVoice was removed, but some files may be left." },
+        if ok { "GemVoice was removed." } else { "GemVoice was removed, but some settings may be left." },
         MB_ICONINFORMATION,
     );
-    // Last, right before this process ends: the folder can only go once
-    // nothing holds its files open (a dialog left open kept them before).
-    // The entry goes with the program file, so a cleanup that fails keeps it.
-    let folder = entry.install_location.as_deref().map(PathBuf::from);
-    ok &= folder.as_deref().is_some_and(|f| remove_folder_later(f, &entry.id));
-    if ok { Exit::Removed } else { Exit::Failed }
+    // Last, once no dialog is open: the trash folder holds this running
+    // program and can go only after this process has ended, which a dialog
+    // left open would delay past the cleanup's tries.
+    let later = remove_trash_later(&trash);
+    debug_log::event("uninstall.trash", json!({ "later": later }));
+    if !later {
+        tell(
+            options,
+            &format!(
+                "GemVoice could not start removing its temporary folder. You can delete it yourself:
+
+{}",
+                trash.display()
+            ),
+            MB_ICONWARNING,
+        );
+    }
+    if ok && later { Exit::Removed } else { Exit::Failed }
 }
 
 #[cfg(test)]
@@ -380,19 +478,21 @@ mod tests {
     }
 
     #[test]
-    fn the_cleanup_keeps_the_folder_literal_and_everything_until_the_program_is_gone() {
-        let script = cleanup_script("com.thuongtin.gemvoice");
-        assert!(!script.contains(r"C:\"), "the folder never enters the command text");
+    fn the_trash_cleanup_keeps_its_path_literal_and_retries() {
+        let script = trash_script();
+        assert!(!script.contains(r"C:\"), "the path never enters the command text");
         assert!(script.contains("/v:off"), "no delayed expansion of `!`");
-        let gate = r#"del /f /q "%GEMVOICE_UNINSTALL_DIR%\GemVoice.exe" & if not exist "%GEMVOICE_UNINSTALL_DIR%\GemVoice.exe" ("#;
-        let guarded = script.find(gate).expect("the program goes first, the rest only once it is gone") + gate.len();
-        for later in ["Uninstall.exe", "rmdir", "reg.exe"] {
-            assert!(script.find(later).unwrap() > guarded, "{later} waits for the program");
-        }
-        assert!(script.rfind("rmdir").unwrap() < script.find("reg.exe").unwrap(), "the entry goes after the files");
-        assert!(script.ends_with(
-            r#"delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.thuongtin.gemvoice" /f >nul)"#
-        ));
+        assert!(script.contains("for /l %i in (1,1,30)"), "bounded retries");
+        assert!(script.contains(r#"rmdir /s /q "%GEMVOICE_UNINSTALL_TRASH%""#));
+        assert!(!script.contains("reg.exe"), "the entry is the uninstaller's business, not the cleanup's");
+    }
+
+    #[test]
+    fn temp_and_its_parent_share_a_volume() {
+        let temp = std::env::temp_dir();
+        let v = volume(&temp).expect("the temp folder has a volume");
+        assert!(v.ends_with('\\'), "{v}");
+        assert_eq!(volume(temp.parent().unwrap()), Some(v));
     }
 
     #[test]
