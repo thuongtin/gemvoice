@@ -267,10 +267,20 @@ impl Desk for SystemDesk {
             session.put_back(&original);
             return Err(StageError::Write);
         }
-        // Read while the clipboard is still ours: after closing, another
-        // app's copy could take the next number and pass for the transcript.
-        let ours = clipboard::sequence();
+        let written = clipboard::sequence();
         drop(session);
+        // Closing moves the number on: Windows adds the formats it
+        // synthesizes from Unicode text (ANSI, OEM, locale) at close, seen
+        // as +3 on Windows 11. The number after the close is the transcript's
+        // only while the clipboard still holds it, which a second session
+        // confirms (it changes nothing, so the number stays).
+        let ours = owner
+            .open()
+            .and_then(|check| {
+                let now = clipboard::sequence();
+                check.holds_private_text(text).then_some(now)
+            })
+            .unwrap_or(written);
         drop(owner);
         Ok(Staged { generation, original, ours })
     }

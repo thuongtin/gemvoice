@@ -264,6 +264,22 @@ impl Session<'_> {
         ok && set(u32::from(CF_UNICODETEXT), text_block)
     }
 
+    /// Whether the clipboard holds what [`Session::put_private_text`] put
+    /// there for `text`: the privacy marks and the same Unicode text.
+    pub fn holds_private_text(&self, text: &str) -> bool {
+        let formats = self.formats();
+        let marked = PRIVACY_FORMATS.iter().all(|name| register(name).is_some_and(|f| formats.contains(&f)));
+        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: a plain byte view of `units`.
+        let expected = unsafe { std::slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2) };
+        marked
+            && match read_global(u32::from(CF_UNICODETEXT), expected.len() + 64) {
+                // A block may be rounded up past the text: compare the text itself.
+                Read::Data(bytes) => bytes.get(..expected.len()) == Some(expected),
+                Read::Nothing | Read::Failed | Read::TooLarge => false,
+            }
+    }
+
     /// Empties the clipboard and puts `snapshot` back. Every block is made
     /// before the clipboard is emptied. Whether every format went in.
     pub fn put_back(&self, snapshot: &Snapshot) -> bool {
