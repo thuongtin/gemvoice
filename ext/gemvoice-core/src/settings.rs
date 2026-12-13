@@ -19,10 +19,10 @@ pub enum HotkeyMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PasteMethod {
-    /// Put it on the clipboard and press Cmd+V.
+    /// Deliver to the target: smart paste on macOS, direct insertion on Windows.
     #[default]
     Paste,
-    /// Only put it on the clipboard.
+    /// Copy on macOS; keep in History without copying on Windows.
     CopyOnly,
 }
 
@@ -69,10 +69,6 @@ pub struct Settings {
     pub microphone: Option<String>,
     pub paste_method: PasteMethod,
     pub restore_clipboard: bool,
-    /// Windows: fields that take no text bound to them (web pages, Electron
-    /// and WinUI apps, terminals) get the clipboard and a paste chord. Off,
-    /// they are refused and the text stays in History. Unused on macOS.
-    pub clipboard_insert: bool,
     pub ducking: bool,
     /// Output volume while recording, in percent of the current volume.
     pub duck_percent: u8,
@@ -97,7 +93,6 @@ impl Default for Settings {
             microphone: None,
             paste_method: PasteMethod::Paste,
             restore_clipboard: true,
-            clipboard_insert: true,
             ducking: false,
             duck_percent: 30,
             launch_at_login: false,
@@ -147,7 +142,18 @@ mod tests {
         assert_eq!(settings.duck_percent, 100);
         assert_eq!(settings.hotkey, Hotkey::default());
         assert_eq!(settings.hud_position, HudPosition::Bottom);
-        assert!(settings.clipboard_insert, "older files turn the clipboard insertion on");
+    }
+
+    #[test]
+    fn an_old_clipboard_toggle_is_ignored() {
+        for enabled in [true, false] {
+            let old = serde_json::json!({ "clipboard_insert": enabled, "paste_method": "paste",
+                                          "restore_clipboard": false });
+            let settings: Settings = serde_json::from_value(old).unwrap();
+            assert_eq!(settings.paste_method, PasteMethod::Paste);
+            assert!(!settings.restore_clipboard, "the macOS preference is unchanged");
+            assert!(serde_json::to_value(settings).unwrap().get("clipboard_insert").is_none());
+        }
     }
 
     #[test]

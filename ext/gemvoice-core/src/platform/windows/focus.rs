@@ -4,9 +4,7 @@
 //! A different (or missing) target means the user moved on, so nothing is
 //! inserted (fail-closed, like the macOS state machine). A classic Edit or
 //! RichEdit control gets `EM_REPLACESEL` at its own handle; any other field
-//! gets the clipboard and a paste chord when the user allows it, and is
-//! refused otherwise. A read-only field or a window of an elevated process
-//! that UIPI shields is refused either way.
+//! is left alone. Read-only and higher-integrity targets are never written.
 
 use serde::Serialize;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -51,22 +49,12 @@ pub struct Probe {
     pub elevated: bool,
 }
 
-/// How the text goes in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Method {
-    /// One `EM_REPLACESEL` at the control's own handle.
-    Replace,
-    /// The clipboard and a paste chord, guarded again right before the keys.
-    Clipboard,
-}
-
 /// What to do with a transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     /// Insert into this target (the one captured at the start).
-    Insert(Target, Method),
+    Insert(Target),
     /// No target was captured, or none has the focus now.
     NoTarget,
     /// The focus moved to another window or control.
@@ -78,28 +66,19 @@ pub enum Decision {
     /// The target runs as administrator; typing would be dropped.
     Elevated,
     /// The field takes no write bound to it (a web page, an app that draws
-    /// its own text boxes) and the clipboard insertion is turned off.
+    /// its own text boxes).
     Unsupported,
 }
 
 /// Decides whether the transcript may go into `armed` (captured at the
-/// start) given the target that has the focus now, and how; `clipboard`
-/// allows the clipboard insertion for fields without a bound write.
-pub fn decide(
-    armed: Option<Target>,
-    current: Option<Target>,
-    probe: impl Fn(&Target) -> Probe,
-    clipboard: bool,
-) -> Decision {
+/// start) given the target that has the focus now.
+pub fn decide(armed: Option<Target>, current: Option<Target>, probe: impl Fn(&Target) -> Probe) -> Decision {
     let Some(armed) = armed else {
         return Decision::NoTarget;
     };
     let found = probe(&armed);
     if !found.alive {
         return Decision::TargetGone;
-    }
-    if !found.bound && !clipboard {
-        return Decision::Unsupported;
     }
     let Some(current) = current else {
         return Decision::NoTarget;
@@ -110,8 +89,10 @@ pub fn decide(
         Decision::Elevated
     } else if found.read_only {
         Decision::ReadOnly
+    } else if !found.bound {
+        Decision::Unsupported
     } else {
-        Decision::Insert(armed, if found.bound { Method::Replace } else { Method::Clipboard })
+        Decision::Insert(armed)
     }
 }
 
@@ -206,44 +187,6 @@ pub fn probe(target: &Target) -> Probe {
     }
 }
 
-/// What the clipboard insertion needs to know about a target: the paste
-/// keys, whether it is a Remote Desktop client, and its GUI thread (for the
-/// keyboard layout).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Shape {
-    pub shortcut: super::clipboard_policy::Shortcut,
-    pub remote: bool,
-    pub thread: u32,
-}
-
-/// The file stem of a process's executable, lowercase.
-fn process_stem(pid: u32) -> Option<String> {
-    use windows_sys::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
-    // SAFETY: only queries; the handle is closed below.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() {
-        return None;
-    }
-    let mut buffer = [0u16; 1024];
-    let mut len = buffer.len() as u32;
-    // SAFETY: the buffer and its length match.
-    let ok = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut len) } != 0;
-    // SAFETY: opened above.
-    unsafe { CloseHandle(process) };
-    let path = ok.then(|| String::from_utf16_lossy(&buffer[..len as usize]))?;
-    let stem = std::path::Path::new(&path).file_stem()?.to_string_lossy().to_lowercase();
-    Some(stem)
-}
-
-/// The shape of `target` now.
-pub fn shape(target: &Target) -> Shape {
-    // SAFETY: a window handle; a null pid pointer is allowed.
-    let thread = unsafe { GetWindowThreadProcessId(target.window as _, std::ptr::null_mut()) };
-    let shortcut = super::clipboard_policy::shortcut(&class_name(target.window), &class_name(target.control));
-    let remote = process_stem(target.pid).is_some_and(|s| super::clipboard_policy::remote_desktop(&s));
-    Shape { shortcut, remote, thread }
-}
-
 #[cfg(feature = "test-hooks")]
 mod pin {
     use std::sync::Mutex;
@@ -300,6 +243,12 @@ pub fn capture() -> Option<Target> {
     })
 }
 
+/// Whether a harness capture identifies a non-root field on the current target.
+#[cfg(feature = "test-hooks")]
+pub fn identified_field(target: Target) -> bool {
+    target.element.is_some() && !super::uia::focused_is_root(target.control) && capture() == Some(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,14 +262,13 @@ mod tests {
     const WEB: Probe = Probe { bound: false, ..FINE };
 
     fn classic(armed: Option<Target>, current: Option<Target>, probe: Probe) -> Decision {
-        decide(armed, current, |_| probe, false)
+        decide(armed, current, |_| probe)
     }
 
     #[test]
     fn the_same_live_target_gets_the_text() {
         let a = target(1, 2);
-        assert_eq!(classic(Some(a), Some(a), FINE), Decision::Insert(a, Method::Replace));
-        assert_eq!(decide(Some(a), Some(a), |_| FINE, true), Decision::Insert(a, Method::Replace), "classic stays");
+        assert_eq!(classic(Some(a), Some(a), FINE), Decision::Insert(a));
     }
 
     #[test]
@@ -341,38 +289,33 @@ mod tests {
         assert_eq!(classic(Some(a), Some(b), FINE), Decision::TargetChanged);
         let unknown = Target { element: None, ..a };
         assert_eq!(classic(Some(a), Some(unknown), FINE), Decision::TargetChanged, "no longer identifiable");
-        assert_eq!(classic(Some(unknown), Some(unknown), FINE), Decision::Insert(unknown, Method::Replace));
+        assert_eq!(classic(Some(unknown), Some(unknown), FINE), Decision::Insert(unknown));
         let reused = Target { pid: 6, ..a };
-        assert_eq!(decide(Some(a), Some(reused), |_| WEB, true), Decision::TargetChanged, "a reused handle");
+        assert_eq!(classic(Some(a), Some(reused), FINE), Decision::TargetChanged, "a reused handle");
         let pinned = Target { element: None, pinned: true, ..a };
-        assert_eq!(classic(Some(pinned), Some(pinned), FINE), Decision::Insert(pinned, Method::Replace));
+        assert_eq!(classic(Some(pinned), Some(pinned), FINE), Decision::Insert(pinned));
     }
 
     #[test]
     fn read_only_and_elevated_targets_get_nothing() {
         let a = target(1, 2);
-        for clipboard in [false, true] {
-            for base in [FINE, WEB] {
-                let probe = Probe { read_only: true, ..base };
-                let expected = if base.bound || clipboard { Decision::ReadOnly } else { Decision::Unsupported };
-                assert_eq!(decide(Some(a), Some(a), |_| probe, clipboard), expected);
-                let probe = Probe { elevated: true, ..base };
-                let expected = if base.bound || clipboard { Decision::Elevated } else { Decision::Unsupported };
-                assert_eq!(decide(Some(a), Some(a), |_| probe, clipboard), expected);
-            }
+        for (probe, expected) in [
+            (Probe { read_only: true, ..FINE }, Decision::ReadOnly),
+            (Probe { elevated: true, ..FINE }, Decision::Elevated),
+            (Probe { read_only: true, ..WEB }, Decision::ReadOnly),
+            (Probe { elevated: true, ..WEB }, Decision::Elevated),
+        ] {
+            assert_eq!(classic(Some(a), Some(a), probe), expected);
         }
     }
 
     #[test]
-    fn a_field_without_a_bound_write_takes_the_clipboard_only_when_allowed() {
+    fn a_field_without_a_bound_write_is_unsupported() {
         let a = target(1, 2);
         assert_eq!(classic(Some(a), Some(a), WEB), Decision::Unsupported);
-        assert_eq!(classic(Some(a), Some(target(1, 3)), WEB), Decision::Unsupported, "focus moved too");
-        assert_eq!(classic(Some(a), None, WEB), Decision::Unsupported);
+        assert_eq!(classic(Some(a), Some(target(1, 3)), WEB), Decision::TargetChanged, "focus moved too");
+        assert_eq!(classic(Some(a), None, WEB), Decision::NoTarget);
         assert_eq!(classic(Some(a), Some(a), Probe { alive: false, ..WEB }), Decision::TargetGone);
-        assert_eq!(decide(Some(a), Some(a), |_| WEB, true), Decision::Insert(a, Method::Clipboard));
-        assert_eq!(decide(Some(a), Some(target(1, 3)), |_| WEB, true), Decision::TargetChanged);
-        assert_eq!(decide(Some(a), None, |_| WEB, true), Decision::NoTarget);
     }
 
     #[test]
@@ -392,13 +335,6 @@ mod tests {
         assert!(ours.is_some());
     }
 
-    #[test]
-    fn this_process_has_a_stem() {
-        // SAFETY: no arguments.
-        let pid = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
-        assert!(process_stem(pid).is_some_and(|s| !s.is_empty() && s == s.to_lowercase()));
-    }
-
     proptest! {
         #[test]
         fn text_goes_only_to_the_captured_writable_target(
@@ -408,15 +344,13 @@ mod tests {
             bound in any::<bool>(),
             read_only in any::<bool>(),
             elevated in any::<bool>(),
-            clipboard in any::<bool>(),
         ) {
             let make = |(w, c, pid, e)| Target { element: e, pid, ..target(w, c) };
             let (armed, current) = (armed.map(make), current.map(make));
             let probe = Probe { alive, bound, read_only, elevated };
-            if let Decision::Insert(t, method) = decide(armed, current, |_| probe, clipboard) {
+            if let Decision::Insert(t) = decide(armed, current, |_| probe) {
                 prop_assert!(alive && !read_only && !elevated);
-                prop_assert!(bound || clipboard);
-                prop_assert_eq!(method == Method::Replace, bound);
+                prop_assert!(bound);
                 prop_assert_eq!(Some(t), armed);
                 prop_assert_eq!(Some(t), current);
             }

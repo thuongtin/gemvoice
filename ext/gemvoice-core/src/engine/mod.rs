@@ -589,8 +589,6 @@ impl Engine {
                 let chars = text.chars().count();
                 #[cfg(windows)]
                 paste::arm(crate::platform::focus::capture());
-                #[cfg(windows)]
-                paste::allow_clipboard(settings.clipboard_insert);
                 paste::deliver(&text, true, settings.restore_clipboard, |outcome| {
                     debug_log::event("paste.last", json!({ "outcome": outcome, "chars": chars }));
                     #[cfg(not(windows))]
@@ -792,11 +790,10 @@ impl Engine {
         if !self.tap.stopped() {
             debug_log::event("keytap.stop_timeout", serde_json::Value::Null);
         }
-        // A paste in progress, or one moments ago, still owes the user their
-        // clipboard; a restore needs at most 3 s (Remote Desktop) plus retries.
+        // Let an in-flight direct write finish or cancel before quitting.
         #[cfg(windows)]
         if !paste::finish_for_quit(Duration::from_secs(5)) {
-            debug_log::event("paste.restore_abandoned", serde_json::Value::Null);
+            debug_log::event("paste.quit_timeout", serde_json::Value::Null);
         }
     }
 }

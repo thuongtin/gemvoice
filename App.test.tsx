@@ -22,7 +22,6 @@ const PREFS = {
   microphone: null,
   pasteMethod: "paste",
   restoreClipboard: true,
-  clipboardInsert: true,
   ducking: true,
   duckPercent: 50,
   launchAtLogin: false,
@@ -122,6 +121,19 @@ describe("GemVoice", () => {
     await app.press("id:nav-history");
     await app.waitFor("text:Deploy the Kubernetes cluster tomorrow");
     expect(app.texts()).toContain("Dictation");
+    expect(calls.copy ?? []).toEqual([]);
+    await app.press("role:button[Copy]");
+    await app.waitUntil(() => (calls.copy ?? []).length === 1);
+    expect(calls.copy[0]).toEqual(["Deploy the Kubernetes cluster tomorrow"]);
+  });
+
+  test("Windows History lists transcripts and copies only on request", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls, {}, "windows");
+    await app.press("id:nav-history");
+    await app.waitFor("text:Deploy the Kubernetes cluster tomorrow");
+    expect(app.texts()).toContain("Dictation");
+    expect(calls.copy ?? []).toEqual([]);
     await app.press("role:button[Copy]");
     await app.waitUntil(() => (calls.copy ?? []).length === 1);
     expect(calls.copy[0]).toEqual(["Deploy the Kubernetes cluster tomorrow"]);
@@ -242,18 +254,22 @@ describe("GemVoice", () => {
     expect(calls.setDockIconVisible?.at(-1)).toEqual([true]);
   });
 
-  test("on Windows Settings offers the clipboard insertion and says when Startup apps blocks GemVoice", async () => {
+  test("Windows Settings explains direct insertion and says when Startup apps blocks GemVoice", async () => {
     const calls: Calls = {};
     const app = await launch(
       calls,
       {
+        "GemVoice.prefs": { ...PREFS, clipboardInsert: true },
         "GemVoice.launchAtLoginBlocked": async () => true,
         "GemVoice.openPermission": record(calls, "openPermission"),
       },
       "windows",
     );
     await app.press("id:nav-settings");
-    await app.waitFor("text:Use the clipboard for apps that need it");
+    await app.waitFor("text:History only");
+    expect(app.texts()).not.toContain("Use the clipboard for apps that need it");
+    expect(app.texts()).not.toContain("Restore the clipboard after pasting");
+    expect(app.texts().some((text) => text.includes("Automatic insertion never uses the clipboard."))).toBe(true);
     await app.waitFor("text:Turned off in Windows Startup apps, so Windows skips GemVoice at login. Turn it on there.");
     await app.press("role:button[Open Startup apps]");
     await app.waitUntil(() => (calls.openPermission ?? []).length === 1);

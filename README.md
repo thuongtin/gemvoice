@@ -66,11 +66,10 @@ with your custom vocabulary or with timestamps and speaker labels.
 - **Insertion (Windows)**: the text goes into the field that had the focus
   when you started, at most once, and nowhere if you moved on (the transcript
   stays in History). Classic edit fields such as Notepad get the text
-  directly, without the clipboard. Browsers, Electron apps, WinUI apps and
-  terminals get a clipboard paste that puts your clipboard back afterwards
-  and asks Windows to keep the transcript out of clipboard history; turn it
-  off in Settings > Output. Windows of elevated (administrator) apps are
-  never typed into.
+  directly, without the clipboard. For unsupported fields (such as browsers,
+  Electron apps, WinUI apps and terminals), use Copy in History. Automatic
+  insertion never uses the clipboard or sends paste keys. Windows of elevated
+  (administrator) apps are never typed into.
 - **Audio**: downmix that never cancels speech on multi-channel arrays
   (reSpeaker XVF3800) or opposite-polarity stereo mics (Yeti X), dBFS level
   meter, 16 kHz mono WAV, a silence gate so empty recordings are never sent,
