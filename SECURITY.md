@@ -15,7 +15,7 @@ Report it privately through GitHub:
 
 Include:
 
-- the GemVoice version and macOS version;
+- the GemVoice version and your macOS or Windows version;
 - what an attacker can do, and what they need first (local access, a
   malicious file, a network position);
 - steps or a proof of concept that reproduces it.
@@ -33,11 +33,12 @@ with you, and credit you in the release notes unless you prefer otherwise.
 - bypassing the signature check of self updates;
 - pasting into or reading from an app the user did not target;
 - anything that lets another process abuse GemVoice's Microphone,
-  Accessibility or Input Monitoring permissions.
+  Accessibility or Input Monitoring permissions on macOS, or its keyboard
+  hooks and microphone access on Windows.
 
 ## Out of scope
 
-- vulnerabilities in the Gemini API, macOS or nsh themselves (report them to
-  Google, Apple or the nsh project);
+- vulnerabilities in the Gemini API, macOS, Windows or nsh themselves (report
+  them to Google, Apple, Microsoft or the nsh project);
 - attacks that already require full control of the user's account;
 - builds you signed or modified yourself.
