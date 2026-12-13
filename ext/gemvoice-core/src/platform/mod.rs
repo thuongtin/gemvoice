@@ -56,9 +56,6 @@ pub mod key_tap;
 #[path = "windows/keys.rs"]
 pub mod keys;
 #[cfg(windows)]
-#[path = "windows/keystroke.rs"]
-mod keystroke;
-#[cfg(windows)]
 #[path = "windows/login.rs"]
 pub mod login;
 #[cfg(windows)]
@@ -67,9 +64,6 @@ pub mod media;
 #[cfg(windows)]
 #[path = "windows/paste.rs"]
 pub mod paste;
-#[cfg(windows)]
-#[path = "windows/paste_clipboard.rs"]
-mod paste_clipboard;
 #[cfg(windows)]
 #[path = "windows/permissions.rs"]
 pub mod permissions;

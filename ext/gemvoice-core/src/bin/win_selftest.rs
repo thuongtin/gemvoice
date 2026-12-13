@@ -7,7 +7,7 @@
 //! gemvoice-win-selftest hold-clipboard --out <dir>
 //! gemvoice-win-selftest shot --out <dir> --name <case> --target <hwnd hex>
 //!     [--wav <file> [--real-keys]] [--text <text>] [--move-to <hwnd hex>]
-//!     [--copy-during] [--cancel] [--clipboard-off]
+//!     [--copy-during] [--cancel]
 //! ```
 //! `hold-clipboard` saves the user's clipboard (refusing to run when it
 //! cannot be saved exactly, a format that renders no data included), writes
@@ -285,7 +285,6 @@ mod windows_main {
 
     /// One delivery of `text` into the foreground window, as a dictation's.
     fn direct(text: &str, move_to: Option<HWND>, copy_during: Option<Snapshot>, cancel: bool) -> PasteOutcome {
-        paste::allow_clipboard(!flag("--clipboard-off"));
         paste::arm(focus::capture());
         std::thread::sleep(Duration::from_millis(500));
         if let Some(window) = move_to {
@@ -316,6 +315,7 @@ mod windows_main {
         error: Option<String>,
         message: Option<String>,
         transcript: Option<String>,
+        history_persisted: bool,
         outcome: Option<Value>,
         hold_ms: u128,
         release_to_idle_ms: u128,
@@ -341,11 +341,7 @@ mod windows_main {
     fn dictation(data_dir: &Path, wav: &Path, move_to: Option<HWND>, cancel: bool) -> Result<Dictation, String> {
         let clip = load_clip(wav)?;
         let length = Duration::from_secs_f64(clip.0.len() as f64 / f64::from(clip.1));
-        let settings = Settings {
-            language_codes: vec!["vi".into()],
-            clipboard_insert: !flag("--clipboard-off"),
-            ..Settings::default()
-        };
+        let settings = Settings { language_codes: vec!["vi".into()], ..Settings::default() };
         Store::new(data_dir).save_settings(&settings).map_err(|e| e.to_string())?;
         audio::inject(Some(clip));
         let engine = Engine::start(Store::new(data_dir));
@@ -404,12 +400,20 @@ mod windows_main {
         let snapshot = engine.snapshot();
         engine.shutdown(Duration::from_secs(3));
         let transcript = snapshot.latest.as_ref().map(|e| e.transcript.clone());
+        let history_persisted = snapshot.latest.as_ref().is_some_and(|latest| {
+            Store::new(data_dir)
+                .load_history()
+                .entries
+                .iter()
+                .any(|saved| saved.id == latest.id && saved.transcript == latest.transcript)
+        });
         let (log_lines, log_leaks) = log_leaks(data_dir, transcript.as_deref().unwrap_or(""));
         Ok(Dictation {
             phase: snapshot.phase.to_owned(),
             error,
             message: snapshot.message,
             transcript,
+            history_persisted,
             outcome: last_logged(data_dir, "paste.deliver", "outcome"),
             hold_ms: hold.as_millis(),
             release_to_idle_ms,
@@ -467,6 +471,7 @@ mod windows_main {
                     result["error"] = json!(d.error);
                     result["message"] = json!(d.message);
                     result["transcript"] = text_summary(d.transcript.as_deref());
+                    result["history_persisted"] = json!(d.history_persisted);
                     result["outcome"] = d.outcome.unwrap_or(Value::Null);
                     result["hold_ms"] = json!(d.hold_ms);
                     result["release_to_idle_ms"] = json!(d.release_to_idle_ms);
@@ -485,8 +490,6 @@ mod windows_main {
             result["outcome"] = json!(outcome);
             result["transcript"] = text_summary(Some(&text));
         }
-        // Past the restore delay (500 ms, 3 s for a remote desktop target).
-        std::thread::sleep(Duration::from_millis(3600));
         let after = fingerprint();
         result["foreground_after_is_target"] = json!(foreground() == target);
         result["clipboard_before"] = json!(before.map(|f| format!("{f:016x}")));

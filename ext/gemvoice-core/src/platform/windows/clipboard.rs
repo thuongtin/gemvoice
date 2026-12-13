@@ -1,27 +1,11 @@
-//! The Windows clipboard, used in two places only: the Copy buttons (the
-//! user asked for the text on the clipboard) and the clipboard insertion
-//! into fields that take no write bound to them (see `paste.rs`).
-//!
-//! For an insertion the whole clipboard is saved first, every format byte
-//! for byte, inside the same `OpenClipboard` session that then puts the
-//! transcript there, so no other app can copy in between. A clipboard that
-//! cannot be saved exactly (a format that is only a handle, data its owner
-//! fails to lock) is left untouched and the insertion refused. A
-//! delayed-rendered format whose owner renders nothing (`GetClipboardData`
-//! gives no data, as the Remote Desktop clipboard does for a format the
-//! other side cannot supply) holds nothing any app could paste, so it is
-//! left out and counted. The transcript goes on the clipboard marked for no clipboard history, no
-//! cloud sync and no clipboard monitors. Restoring checks the sequence
-//! number before and inside its own session, so a newer copy by another
-//! app is never overwritten.
-
+//! Windows clipboard access for explicit Copy and test fixture snapshots.
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{DeleteEnhMetaFile, GetEnhMetaFileBits, SetEnhMetaFileBits};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
-    GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
@@ -29,8 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow
 
 use super::clipboard_policy::{self, Save};
 
-/// The most a saved clipboard may hold; a larger one is not saved (and the
-/// insertion refused) rather than doubled in memory.
+/// The most a fixture clipboard may hold before snapshotting is refused.
 const MAX_SAVED_BYTES: usize = 128 * 1024 * 1024;
 
 /// How often and how long opening a busy clipboard is retried.
@@ -69,15 +52,6 @@ impl Owner {
             )
         };
         Owner(window)
-    }
-
-    /// Samples the sequence after the write session closes. The live owner
-    /// identifies this write even if another app copies identical data.
-    pub fn owned_sequence(&self) -> Option<u32> {
-        let now = sequence();
-        // SAFETY: no arguments. Sample ownership after the sequence so we
-        // cannot accept a replacement owner's sequence as our own.
-        (!self.0.is_null() && unsafe { GetClipboardOwner() } == self.0).then_some(now)
     }
 
     /// Opens the clipboard, retrying while another app holds it.
@@ -247,32 +221,6 @@ impl Session<'_> {
         Ok(Snapshot(saved, unrendered))
     }
 
-    /// Empties the clipboard and puts `text` there as Unicode text, marked
-    /// for no clipboard history, no cloud clipboard and no clipboard
-    /// monitors. Whether every part went in.
-    pub fn put_private_text(&self, text: &str) -> bool {
-        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: plain byte views of the slices below.
-        let bytes = unsafe { std::slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2) };
-        let Some(text_block) = global_from(bytes) else { return false };
-        let zero = 0u32.to_le_bytes();
-        let marks: Vec<(u32, HANDLE)> =
-            PRIVACY_FORMATS.iter().filter_map(|name| Some((register(name)?, global_from(&zero)?))).collect();
-        let complete = marks.len() == PRIVACY_FORMATS.len();
-        // SAFETY: the clipboard is open on this thread and owned by our window after emptying.
-        if unsafe { EmptyClipboard() } == 0 {
-            free(text_block);
-            marks.into_iter().for_each(|(_, h)| free(h));
-            return false;
-        }
-        // The marks go first so a monitor never sees the text unmarked.
-        let mut ok = complete;
-        for (format, block) in marks {
-            ok &= set(format, block);
-        }
-        ok && set(u32::from(CF_UNICODETEXT), text_block)
-    }
-
     /// Empties the clipboard and puts `snapshot` back. Every block is made
     /// before the clipboard is emptied. Whether every format went in.
     pub fn put_back(&self, snapshot: &Snapshot) -> bool {
@@ -320,23 +268,12 @@ impl Session<'_> {
 
 /// The formats that keep a clipboard entry out of the clipboard history
 /// (Win+V), the cloud clipboard and clipboard monitors.
-const PRIVACY_FORMATS: [&str; 3] =
-    ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard", "ExcludeClipboardContentFromMonitorProcessing"];
-
-/// The name of a registered format (empty for a standard one).
 fn format_name(format: u32) -> String {
     use windows_sys::Win32::System::DataExchange::GetClipboardFormatNameW;
     let mut buffer = [0u16; 64];
     // SAFETY: the buffer and its length match.
     let len = unsafe { GetClipboardFormatNameW(format, buffer.as_mut_ptr(), buffer.len() as i32) };
     String::from_utf16_lossy(&buffer[..usize::try_from(len).unwrap_or(0)])
-}
-
-fn register(name: &str) -> Option<u32> {
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: a NUL-terminated name.
-    let id = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
-    (id != 0).then_some(id)
 }
 
 fn set(format: u32, block: HANDLE) -> bool {

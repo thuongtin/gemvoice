@@ -473,3 +473,41 @@ fn a_late_delivery_result_never_touches_the_next_session() {
     f.runner.pasted(new, PasteOutcome::Pasted);
     assert_eq!(f.view().message.as_deref(), Some("Inserted into the app"));
 }
+
+#[cfg(windows)]
+#[test]
+fn history_only_persists_the_transcript_without_insertion() {
+    let mut f = Fixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let shared = Arc::get_mut(&mut f.runner.shared).unwrap();
+    shared.store = Store::new(dir.path());
+    lock(&shared.data).settings.paste_method = PasteMethod::CopyOnly;
+
+    f.runner.machine.apply(Event::Start).unwrap();
+    f.runner.machine.apply(Event::Stop).unwrap();
+    let session = f.runner.machine.session();
+    let transcript = "History fixture Đà Nẵng 😀";
+    f.runner.transcribed(
+        session,
+        Ok(Outcome {
+            text: transcript.into(),
+            mode: Mode::Vocabulary,
+            model: "fixture".into(),
+            language_code: Some("vi".into()),
+            duration_ms: 100,
+            latency_ms: 0,
+            audio_tokens: 0,
+            output_tokens: 0,
+            cost_usd: 0.0,
+            segments: vec![],
+            truncated: false,
+        }),
+    );
+    let command = f.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(command, Command::Pasted { outcome: PasteOutcome::Kept, .. }));
+    f.runner.handle(command);
+    assert_eq!(f.view().phase, Phase::Idle);
+    let saved = Store::new(dir.path()).load_history();
+    assert_eq!(saved.entries.len(), 1);
+    assert_eq!(saved.entries[0].transcript, transcript);
+}

@@ -605,8 +605,6 @@ impl Runner {
             };
             let paste_now = settings.paste_method == PasteMethod::Paste;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                #[cfg(windows)]
-                paste::allow_clipboard(settings.clipboard_insert);
                 paste::deliver(&text, paste_now, settings.restore_clipboard, done);
             }));
             if result.is_err() && !sent.get() {

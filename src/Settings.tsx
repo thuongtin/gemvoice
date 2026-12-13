@@ -225,19 +225,10 @@ function PasteCard() {
         onChange={(method) => updatePrefs({ pasteMethod: method })}
       />
       {IS_WINDOWS ? (
-        <>
-          <Text class="text-xs leading-normal text-ink-3">
-            GemVoice inserts the text once, into the field that had the focus when you started. Classic text boxes
-            such as Notepad get it directly, without the clipboard. If the focus moved, nothing is typed and the text
-            waits in History.
-          </Text>
-          <Toggle
-            label="Use the clipboard for apps that need it"
-            hint="Browsers, VS Code, Slack, Windows Terminal: GemVoice saves your clipboard, pastes, then puts it back. Off: those apps keep the text in History only."
-            checked={p()?.clipboardInsert ?? true}
-            onChange={(on) => updatePrefs({ clipboardInsert: on })}
-          />
-        </>
+        <Text class="text-xs leading-normal text-ink-3">
+          GemVoice inserts directly into supported fields such as Notepad. If the field is unsupported or the focus
+          moved, find the transcript in History and use Copy. Automatic insertion never uses the clipboard.
+        </Text>
       ) : (
         <Toggle
           label="Restore the clipboard after pasting"
