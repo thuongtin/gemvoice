@@ -58,8 +58,11 @@ của bạn hoặc kèm mốc thời gian và tên người nói.
   Một HUD dạng viên thuốc nổi lên trên màn hình đang có con trỏ chuột, đặt ở
   Top, Bottom, Pointer hoặc tắt hẳn (Off) giống Hex; chế độ Pointer giữ HUD
   ngay dưới con trỏ và đi theo nó. Vòng tròn rỗng báo đã nhận phím trong lúc
-  micro khởi động; khi vòng chuyển đỏ thì bắt đầu nói. Sóng âm và đồng hồ
-  chạy theo lượt ghi; buông phím trước khi micro sẵn sàng thì lượt ghi bị
+  micro khởi động; khi vòng chuyển đỏ thì bắt đầu nói. Ở chế độ Live (mặc
+  định, Settings > Recording > Dictation mode) chữ hiện ngay trên viên thuốc
+  trong lúc bạn nói, chữ mới nhất ở bên phải, qua `gemini-transcribe-live-1`;
+  nếu luồng trực tiếp lỗi, bản ghi được gửi sang `gemini-transcribe-1` như
+  cũ. Ở chế độ Batch, sóng âm và đồng hồ chạy theo lượt ghi; buông phím trước khi micro sẵn sàng thì lượt ghi bị
   hủy và không gửi âm thanh nào. Micro luôn đóng khi không ghi, trừ khi bạn
   tự bật đồng hồ đo mức âm.
 - **Dán thông minh (macOS)**: dán bằng Cmd+V vào ô đang có con trỏ nhập
@@ -294,6 +297,12 @@ token đầu ra. Một bản ghi 5 giây tốn khoảng 0,0003 USD. Qua 128 bả
 (mỗi bản khoảng 12 từ, nói trong 4 giây), chi phí trung bình là 0,000245 USD
 mỗi câu. Google đặt giá và có thể thay đổi; mỗi mục trong lịch sử đều ghi
 số token và chi phí của riêng nó.
+
+Đọc chính tả Live (`gemini-transcribe-live-1`) đắt gấp đôi: 2,50 USD cho
+mỗi 1 triệu token âm thanh đầu vào và 15,00 USD cho mỗi 1 triệu token đầu
+ra. Live API không trả số token, nên GemVoice ước tính (25 token mỗi giây âm
+thanh, 1 token đầu ra cho mỗi 4 ký tự). Lịch sử ghi rõ mỗi lượt là Live hay
+Batch.
 
 ## Giới hạn đã biết
 

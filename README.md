@@ -54,8 +54,12 @@ with your custom vocabulary or with timestamps and speaker labels.
   while it is held cancels instead. A floating pill HUD (Top, Bottom,
   Pointer or Off, as in Hex; Pointer keeps it just below the mouse pointer
   and follows it) opens on the display under the pointer. The hollow ring
-  acknowledges the press while the mic starts. Speak when it turns red. The
-  waveform and timer track recording; releasing before startup completes
+  acknowledges the press while the mic starts. Speak when it turns red. In
+  Live mode (the default, Settings > Recording > Dictation mode) the words
+  appear on the pill while you speak, newest on the right, through
+  `gemini-transcribe-live-1`; if the stream fails, the recording goes to
+  `gemini-transcribe-1` as before. In Batch mode the waveform and timer
+  track recording; releasing before startup completes
   cancels without sending audio. The mic stays closed while idle unless you
   explicitly turn on the level meter.
 - **Smart paste (macOS)**: pastes with Cmd+V into the focused field (checked
@@ -271,7 +275,13 @@ cargo run --release --bin gemvoice -- transcribe meeting.mp4 --diarize
 cargo run --release --bin gemvoice -- transcribe note.wav --vocab --hex-vocab
 cargo run --release --bin gemvoice -- test-connection
 cargo run --release --bin gemvoice -- import-hex
+cargo run --release --bin gemvoice -- --env-key live note.wav --json
 ```
+
+`live` streams a WAV to `gemini-transcribe-live-1` in real time, as a Live
+dictation does, and reports the interim updates, the time to the first words
+and the latency of the final. `--env-key` reads only `GEMINI_API_KEY` (no
+Keychain prompt).
 
 `--hex-vocab` adds Hex's terms to an in-memory copy of the vocabulary and
 switches them on even if the saved copy has them disabled. `--term` values
@@ -286,6 +296,11 @@ costs roughly $0.0003. Across 128 real recordings (about 12 words spoken in
 4 seconds each) the average was $0.000245 per sentence. Google sets these
 prices and may change them; every history entry records its own tokens and
 cost.
+
+Live dictation (`gemini-transcribe-live-1`) costs twice as much: $2.50 per
+1M audio input tokens and $15.00 per 1M output tokens. The Live API reports
+no usage, so GemVoice estimates it (25 tokens per second of audio, one output
+token per 4 characters). History marks each dictation Live or Batch.
 
 ## Known limitations
 
