@@ -1,3 +1,8 @@
+# Link the C runtime statically on Windows: a clean Windows has the Universal CRT but no Visual C++
+# redistributable, and an executable that imports VCRUNTIME140.dll exits with 0xC0000135 there.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
 # nsh packages the executable in its generated workspace under "runner".
 # Optimize the desktop runtime for size, not the audio or encoding hot paths.
 [profile.runner]

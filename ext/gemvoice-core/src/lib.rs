@@ -10,6 +10,7 @@ pub mod hex_import;
 pub mod history;
 pub mod hotkey;
 pub mod keychain;
+pub mod pe_imports;
 #[cfg(any(target_os = "macos", windows))]
 pub mod platform;
 pub mod settings;
