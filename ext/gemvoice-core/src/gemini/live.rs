@@ -236,8 +236,6 @@ pub struct Progress {
     sent_samples: u64,
     /// How long after the end the server may still be catching up.
     hold: Duration,
-    /// A commit arrived once the server had caught up with the audio.
-    answered: bool,
 }
 
 impl Progress {
@@ -252,7 +250,6 @@ impl Progress {
             ServerEvent::SetupComplete => self.setup = true,
             ServerEvent::SpeechStarted => self.speaking = true,
             ServerEvent::SpeechEnded => self.speaking = false,
-            ServerEvent::Committed(_) => self.answered = self.caught_up().is_some_and(|at| now >= at),
             _ => {}
         }
         self.transcript.apply(event)
@@ -285,15 +282,16 @@ impl Progress {
     }
 
     /// Whether the transcript is final: the audio is over, the server has
-    /// caught up with it, no utterance is open, and either a commit came
-    /// since or the server stayed quiet.
+    /// caught up with it, no utterance is open and the server stayed quiet.
+    /// A commit alone is not enough: an earlier utterance's commit can
+    /// arrive after the end with the next utterance's events right behind.
     pub fn finished(&self, now: Instant) -> bool {
         let (Some(ended), Some(caught_up)) = (self.ended, self.caught_up()) else {
             return false;
         };
         let open = self.speaking || !self.transcript.interim.trim().is_empty();
         let quiet = self.last_event.is_none_or(|at| now.duration_since(at.max(ended)) >= SETTLE);
-        now >= caught_up && !open && (self.answered || quiet)
+        now >= caught_up && !open && quiet
     }
 
     /// Time since the end of the audio.
@@ -439,8 +437,9 @@ mod tests {
         p.apply(&committed("Xin chào."), ms(1400));
         assert!(!p.finished(ms(1400)), "still speaking");
         p.apply(&ServerEvent::SpeechEnded, ms(1410));
-        assert!(p.finished(ms(1410)), "the answer to the end is final at once");
-        assert_eq!(p.since_end(ms(1410)), Some(Duration::from_millis(410)));
+        assert!(!p.finished(ms(1500)), "the next utterance may follow");
+        assert!(p.finished(ms(1710)));
+        assert_eq!(p.since_end(ms(1710)), Some(Duration::from_millis(710)));
     }
 
     #[test]
@@ -453,6 +452,25 @@ mod tests {
         p.end(ms(1000));
         assert!(!p.finished(ms(1000 + SETTLE.as_millis() as u64 - 1)));
         assert!(p.finished(ms(1000 + SETTLE.as_millis() as u64)));
+    }
+
+    #[test]
+    fn an_earlier_commit_after_the_end_waits_for_the_next_utterance() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut p = Progress::new(false);
+        p.apply(&ServerEvent::SetupComplete, ms(0));
+        stream_audio(&mut p, ms(0), 2000);
+        p.apply(&ServerEvent::SpeechStarted, ms(100));
+        p.end(ms(2000));
+        p.apply(&committed("Một."), ms(2050));
+        p.apply(&ServerEvent::SpeechEnded, ms(2050));
+        assert!(!p.finished(ms(2100)));
+        p.apply(&ServerEvent::SpeechStarted, ms(2150));
+        p.apply(&committed(" Hai."), ms(2400));
+        p.apply(&ServerEvent::SpeechEnded, ms(2400));
+        assert!(p.finished(ms(2700)));
+        assert_eq!(p.transcript.committed(), "Một. Hai.");
     }
 
     #[test]

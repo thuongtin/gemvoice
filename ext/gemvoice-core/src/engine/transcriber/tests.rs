@@ -248,6 +248,34 @@ fn cancel_closes_the_socket_without_a_result_or_batch() {
 }
 
 #[test]
+fn silence_is_never_sent() {
+    let (tx, rx) = mpsc::channel();
+    let script: Script = Box::new(move |ws| {
+        let _ = ws.read();
+        send(ws, json!({ "setupComplete": {} }));
+        tx.send(()).unwrap();
+        let mut frames = Vec::new();
+        while let Ok(message) = ws.read() {
+            if let Ok(text) = message.to_text() {
+                frames.extend(text.contains("realtimeInput").then_some(0));
+            }
+        }
+        frames
+    });
+    let (base, server) = serve(script, None);
+    let run = start(base, FINAL_TIMEOUT);
+    rx.recv().unwrap();
+    // Two seconds of a microphone in a quiet room, then the gate rejects it.
+    for piece in vec![3i16; 32_000].chunks(1600) {
+        run.input.send(Input::Pcm(piece.to_vec())).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    run.cancel.store(true, Ordering::Release);
+    assert!(matches!(run.worker.join().unwrap(), Err(GeminiError::Cancelled)));
+    assert!(server.join().unwrap().pcm.is_empty(), "no audio frame reached the server");
+}
+
+#[test]
 fn a_dropped_dictation_ends_the_worker() {
     let script: Script = Box::new(|ws| {
         let _ = ws.read();

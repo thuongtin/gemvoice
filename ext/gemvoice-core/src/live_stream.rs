@@ -13,7 +13,8 @@ use crate::debug_log;
 use crate::gemini::live::{LiveTranscript, Progress, ServerEvent, audio_frame, end_frame, parse_message, setup_frame};
 use crate::gemini::live_socket::{LiveSocket, Polled};
 use crate::gemini::{Client, GeminiError};
-use crate::live_pcm::PcmQueue;
+use crate::live_pcm::{PcmQueue, VoiceGate};
+use crate::wav::SilenceGate;
 
 /// TCP, TLS and WebSocket upgrade together.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,6 +63,7 @@ pub struct Final {
 pub struct LiveStream<T> {
     rx: Receiver<Input<T>>,
     queue: PcmQueue,
+    voice: VoiceGate,
     end: Option<T>,
     progress: Progress,
     started: Instant,
@@ -74,10 +76,13 @@ pub struct LiveStream<T> {
 }
 
 impl<T> LiveStream<T> {
-    pub fn new(rx: Receiver<Input<T>>) -> LiveStream<T> {
+    /// A session that sends audio only once it passes `gate` (or the
+    /// recording ends, accepted by the same gate).
+    pub fn new(rx: Receiver<Input<T>>, gate: SilenceGate) -> LiveStream<T> {
         LiveStream {
             rx,
             queue: PcmQueue::default(),
+            voice: VoiceGate::new(gate),
             end: None,
             progress: Progress::default(),
             started: Instant::now(),
@@ -143,7 +148,10 @@ impl<T> LiveStream<T> {
     fn pull(&mut self) -> Result<(), Stop> {
         loop {
             match self.rx.try_recv() {
-                Ok(Input::Pcm(pcm)) => self.queue.push(&pcm),
+                Ok(Input::Pcm(pcm)) => {
+                    self.voice.push(&pcm);
+                    self.queue.push(&pcm);
+                }
                 Ok(Input::End(end)) => self.end = Some(end),
                 Err(TryRecvError::Empty) => return Ok(()),
                 Err(TryRecvError::Disconnected) if self.end.is_none() => return Err(Stop::Cancelled),
@@ -169,7 +177,7 @@ impl<T> LiveStream<T> {
             if self.queue.overflowed() {
                 return Err(Stop::Fallback("queue_overflow"));
             }
-            if self.progress.setup {
+            if self.progress.setup && (self.voice.open() || self.end.is_some()) {
                 while let Some(frame) = self.queue.frame() {
                     self.send_audio(socket, &frame)?;
                 }
@@ -244,7 +252,7 @@ mod tests {
     #[test]
     fn wait_end_takes_the_end_after_pcm_and_stops_when_dropped() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut stream = LiveStream::new(rx);
+        let mut stream = LiveStream::new(rx, SilenceGate::default());
         let cancel = AtomicBool::new(false);
         tx.send(Input::Pcm(vec![1, 2])).unwrap();
         tx.send(Input::End(42)).unwrap();

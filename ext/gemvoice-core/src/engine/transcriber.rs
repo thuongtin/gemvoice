@@ -150,7 +150,8 @@ pub(super) struct Worker {
 
 impl Worker {
     pub(super) fn new(session: u64, shared: Arc<Shared>, cancel: Arc<AtomicBool>, rx: Receiver<LiveInput>) -> Worker {
-        Worker { session, shared, cancel, stream: LiveStream::new(rx) }
+        let gate = shared.settings().silence_gate();
+        Worker { session, shared, cancel, stream: LiveStream::new(rx, gate) }
     }
 
     pub(super) fn run(&mut self) -> Result<Outcome, GeminiError> {

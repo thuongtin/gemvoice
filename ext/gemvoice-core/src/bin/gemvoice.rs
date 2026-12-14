@@ -212,7 +212,7 @@ fn run_live(store: &Store, args: LiveArgs, env_key: bool) -> Result<(), String> 
         drop(tap);
         let _ = tx.send(Input::End(()));
     });
-    let mut stream = LiveStream::new(rx);
+    let mut stream = LiveStream::new(rx, settings.silence_gate());
     let cancel = AtomicBool::new(false);
     let started = Instant::now();
     let mut first_text_ms = None;

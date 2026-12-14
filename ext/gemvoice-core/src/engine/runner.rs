@@ -25,7 +25,7 @@ use crate::settings::{DictationMode, HotkeyMode, PasteMethod};
 use crate::state_machine::{Event, Machine, Phase};
 use crate::storage::now_ms;
 use crate::transcribe::Outcome;
-use crate::wav::{Rejection, SilenceGate, duration_ms, peak_dbfs, rms_dbfs};
+use crate::wav::{Rejection, duration_ms, peak_dbfs, rms_dbfs};
 
 /// How long an error stays on screen before returning to idle.
 const ERROR_HOLD: Duration = Duration::from_secs(5);
@@ -495,7 +495,7 @@ impl Runner {
             return;
         }
         let settings = self.shared.settings();
-        let gate = SilenceGate { threshold_dbfs: settings.silence_threshold_dbfs, ..SilenceGate::default() };
+        let gate = settings.silence_gate();
         let verdict = gate.check(&recording.mono, recording.sample_rate);
         debug_log::event(
             "dictation.stop",

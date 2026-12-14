@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::hotkey::Hotkey;
+use crate::wav::SilenceGate;
 
 /// How the dictation hotkey behaves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -123,6 +124,11 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The gate a dictation must pass to be sent.
+    pub fn silence_gate(&self) -> SilenceGate {
+        SilenceGate { threshold_dbfs: self.silence_threshold_dbfs, ..SilenceGate::default() }
+    }
+
     /// Clamps values a hand-edited file could put out of range.
     pub fn normalized(mut self) -> Settings {
         self.duck_percent = self.duck_percent.min(100);

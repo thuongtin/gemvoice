@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 
 use crate::gemini::live::FRAME_SAMPLES;
-use crate::wav::TARGET_RATE;
+use crate::wav::{SilenceGate, TARGET_RATE, rms_dbfs};
 
 /// Mixes interleaved chunks to mono the way [`crate::wav::downmix`] does a
 /// whole recording, deciding from the energy heard so far: the average while
@@ -210,9 +210,70 @@ impl PcmQueue {
     }
 }
 
+/// The 20 ms frames [`SilenceGate`] measures, at 16 kHz.
+const GATE_FRAME: usize = TARGET_RATE as usize / 50;
+
+/// Follows 16 kHz PCM as it arrives until it would pass a [`SilenceGate`].
+/// A live session sends nothing before then, so a dictation the gate turns
+/// down on release has reached no server.
+#[derive(Debug, Clone)]
+pub struct VoiceGate {
+    gate: SilenceGate,
+    samples: u64,
+    voiced_ms: u32,
+    frame: Vec<f32>,
+}
+
+impl VoiceGate {
+    pub fn new(gate: SilenceGate) -> VoiceGate {
+        VoiceGate { gate, samples: 0, voiced_ms: 0, frame: Vec::with_capacity(GATE_FRAME) }
+    }
+
+    pub fn push(&mut self, pcm: &[i16]) {
+        if self.open() {
+            return;
+        }
+        self.samples += pcm.len() as u64;
+        for &sample in pcm {
+            self.frame.push(f32::from(sample) / 32768.0);
+            if self.frame.len() == GATE_FRAME {
+                if rms_dbfs(&self.frame) > self.gate.threshold_dbfs {
+                    self.voiced_ms += 20;
+                }
+                self.frame.clear();
+            }
+        }
+    }
+
+    /// Long enough and voiced enough; stays open once it is.
+    pub fn open(&self) -> bool {
+        self.samples * 1000 >= u64::from(self.gate.min_duration_ms) * u64::from(TARGET_RATE)
+            && self.voiced_ms >= self.gate.min_voiced_ms
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_voice_gate_opens_on_enough_speech_and_stays_open() {
+        let mut gate = VoiceGate::new(SilenceGate::default());
+        gate.push(&[0; 16_000]);
+        assert!(!gate.open(), "a second of silence");
+        let tone: Vec<i16> = (0..3200).map(|i| if i % 20 < 10 { 3000 } else { -3000 }).collect();
+        gate.push(&tone[..2000]);
+        assert!(!gate.open(), "125 ms of speech is not enough");
+        gate.push(&tone[2000..]);
+        assert!(gate.open());
+        gate.push(&[0; 16_000]);
+        assert!(gate.open());
+        let mut short = VoiceGate::new(SilenceGate::default());
+        short.push(&tone);
+        assert!(!short.open(), "shorter than the minimum length");
+        short.push(&[0; 2400]);
+        assert!(short.open());
+    }
     use crate::wav::{downmix, resample};
     use proptest::prelude::*;
 
