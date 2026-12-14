@@ -28,6 +28,7 @@ import {
   type Measure,
   PILL_HEIGHT,
   PILL_PAD,
+  rtlParagraph,
   TEXT_SIZE,
   WidthSpring,
 } from "./hudMotion";
@@ -286,10 +287,22 @@ export function HudPill(props: HudPillProps) {
     cx.beginPath();
     cx.roundRect(x0 + 1, CY - RADIUS + 1, w - 2, PILL_HEIGHT - 2, RADIUS - 1);
     cx.clip();
-    cx.textAlign = "right";
     cx.textBaseline = "middle";
-    let x = CX + w / 2 - PILL_PAD + line.hidden;
     const runs = inkRuns(props.liveText, props.liveCommitted);
+    if (rtlParagraph(props.liveText)) {
+      // Mirrored: a right-to-left line ends at its visual left, so it is anchored at the inner left
+      // edge and new words slide in from there (one run, see `inkRuns`).
+      cx.textAlign = "left";
+      for (const run of runs) {
+        cx.font = `${run.weight} ${TEXT_SIZE}px system-ui`;
+        cx.fillStyle = run.color;
+        cx.fillText(run.text, x0 + PILL_PAD - line.hidden, CY + 0.5);
+      }
+      cx.restore();
+      return;
+    }
+    cx.textAlign = "right";
+    let x = CX + w / 2 - PILL_PAD + line.hidden;
     for (let i = runs.length - 1; i >= 0 && x > x0; i--) {
       const run = runs[i];
       cx.font = `${run.weight} ${TEXT_SIZE}px system-ui`;
@@ -300,12 +313,18 @@ export function HudPill(props: HudPillProps) {
     cx.restore();
   };
 
-  /** The left fade over the words, while the line slides out of the pill. */
+  /** The fade over the line's oldest end (left, or right on a right-to-left line), while the line
+   * slides out of the pill. */
   const wordsMask = () => {
     frame();
     const fade = line.fade();
     if (fade <= 0) return undefined;
-    const x0 = CX - width() / 2;
+    const w = width();
+    if (rtlParagraph(props.liveText)) {
+      const x1 = CX + w / 2;
+      return `linear-gradient(to right, rgba(0, 0, 0, 1) ${x1 - fade}px, rgba(0, 0, 0, 0) ${x1 - 2}px)`;
+    }
+    const x0 = CX - w / 2;
     return `linear-gradient(to right, rgba(0, 0, 0, 0) ${x0 + 2}px, rgba(0, 0, 0, 1) ${x0 + fade}px)`;
   };
 

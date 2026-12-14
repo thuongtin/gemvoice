@@ -13,6 +13,7 @@ import {
   PILL_HEIGHT,
   PILL_MAX,
   PILL_PAD,
+  rtlParagraph,
   springStep,
   stablePrefix,
   tailDelta,
@@ -204,6 +205,33 @@ describe("inks", () => {
     const motion = new LiveMotion(measure);
     motion.update("שלום עולם", 4);
     expect(motion.hidden).toBe(motion.textWidth);
+  });
+
+  test("the paragraph direction follows the first letter", () => {
+    expect(rtlParagraph("שלום עולם")).toBe(true);
+    expect(rtlParagraph("  123 مرحبا ok")).toBe(true);
+    expect(rtlParagraph("ok שלום")).toBe(false);
+    expect(rtlParagraph("Xin chào")).toBe(false);
+    expect(rtlParagraph("123 ...")).toBe(false);
+  });
+
+  test("an overflowing right-to-left line keeps its newest words in view", () => {
+    // Drawn mirrored: the line's visual left (its logical end) sits at the inner left edge minus
+    // `hidden`, so once the slide settles the newest words start right at that edge.
+    const motion = new LiveMotion(measure);
+    const long = "שלום עולם מה שלומך היום ".repeat(4).trim();
+    motion.update(long, Array.from(long).length);
+    runFor(motion, 400);
+    const next = `${long} תודה רבה`;
+    motion.update(next, Array.from(long).length);
+    // Nothing on screen jumps: the old text stays where it was.
+    expect(motion.hidden).toBe(measure(" תודה רבה", 400));
+    runFor(motion, 400);
+    expect(motion.settled()).toBe(true);
+    expect(motion.overflow() > 0).toBe(true);
+    expect(motion.fade() > 0).toBe(true);
+    // The newest word's visual left is at the inner left edge, inside the clip.
+    expect(motion.hidden).toBe(0);
   });
 });
 

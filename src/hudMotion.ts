@@ -63,6 +63,18 @@ export function hasRtl(text: string): boolean {
   return RTL.test(text);
 }
 
+/** Whether the line reads right to left as a paragraph: its first letter is right to left (the first
+ * strong character, as the bidi algorithm picks the base direction). Such a line ends at its visual
+ * left, so the HUD anchors, slides and fades it mirrored. A left-to-right sentence with an embedded
+ * Hebrew or Arabic phrase keeps the left-to-right motion. */
+export function rtlParagraph(text: string): boolean {
+  for (const ch of text) {
+    if (RTL.test(ch)) return true;
+    if (/\p{L}/u.test(ch)) return false;
+  }
+  return false;
+}
+
 /** The line's runs, oldest first: older committed words, the last few committed ones, the running guess.
  * A line with right-to-left letters is one run, in the recent ink. */
 export function inkRuns(text: string, committed: number): Run[] {
@@ -120,7 +132,8 @@ export function tailDelta(a: Transcript, b: Transcript, measure: Measure): numbe
  * the part of the line still waiting past that edge. A new chunk adds its width to `hidden` (so nothing
  * on screen moves), and a critically damped spring brings `hidden` back to 0: new letters slide in from
  * the right edge, the pill widens around its center until it is `PILL_MAX` wide, then the line slides
- * left. A correction of the tail moves only what follows the stable prefix.
+ * left. A correction of the tail moves only what follows the stable prefix. A right-to-left paragraph
+ * is the mirror image: anchored at the inner left edge minus `hidden`, it slides right.
  */
 export class LiveMotion {
   hidden = 0;
@@ -183,7 +196,8 @@ export class LiveMotion {
     return Math.max(0, this.shown() - (PILL_MAX - 2 * PILL_PAD));
   }
 
-  /** The left fade's length: none while the line fits, growing to `FADE_LEN` as it slides out. */
+  /** The fade's length at the line's oldest end (left, or right on a right-to-left line): none while
+   * the line fits, growing to `FADE_LEN` as it slides out. */
   fade(): number {
     const over = this.overflow();
     return over > 0 ? Math.min(FADE_LEN, PILL_PAD + over) : 0;
