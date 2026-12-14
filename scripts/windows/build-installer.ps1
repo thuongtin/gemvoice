@@ -45,20 +45,23 @@ if ($TestSetup) {
 # archive) may import the Visual C++ redistributable, which a clean Windows does not have (0.2.5
 # imported VCRUNTIME140.dll and exited with 0xC0000135 there). The setup payload is $app.
 $update = Join-Path $pkg "GemVoice-$version-windows-x86_64.zip"
-$unpacked = Join-Path $Out "pe-check"
-if (Test-Path $unpacked) { Remove-Item -Recurse -Force $unpacked }
-$scan = @($app, $setup)
-if ($TestSetup) { $scan += $installTest }
-foreach ($archive in @($zip, $update)) {
-  if (-not (Test-Path $archive)) { throw "missing $archive" }
-  $dest = Join-Path $unpacked ([IO.Path]::GetFileNameWithoutExtension($archive))
-  Expand-Archive -Path $archive -DestinationPath $dest
-  $scan += $dest
+# The archives are expanded into a scratch folder of this run only, removed afterwards.
+$unpacked = Join-Path ([IO.Path]::GetTempPath()) ("gemvoice-pe-check-" + [guid]::NewGuid().ToString("N"))
+try {
+  $scan = @($app, $setup)
+  if ($TestSetup) { $scan += $installTest }
+  foreach ($archive in @($zip, $update)) {
+    if (-not (Test-Path $archive)) { throw "missing $archive" }
+    $dest = Join-Path $unpacked ([IO.Path]::GetFileNameWithoutExtension($archive))
+    Expand-Archive -Path $archive -DestinationPath $dest
+    $scan += $dest
+  }
+  cargo run --quiet --manifest-path (Join-Path $root "ext\gemvoice-core\Cargo.toml") --bin gemvoice-pe-check -- @scan |
+    Tee-Object -FilePath (Join-Path $Out "pe-imports.txt")
+  if ($LASTEXITCODE -ne 0) { throw "VC++ runtime import check failed (exit $LASTEXITCODE, see pe-imports.txt)" }
+} finally {
+  if (Test-Path $unpacked) { Remove-Item -Recurse -Force $unpacked }
 }
-cargo run --quiet --manifest-path (Join-Path $root "ext\gemvoice-core\Cargo.toml") --bin gemvoice-pe-check -- @scan |
-  Tee-Object -FilePath (Join-Path $Out "pe-imports.txt")
-if ($LASTEXITCODE -ne 0) { throw "VC++ runtime import check failed (exit $LASTEXITCODE, see pe-imports.txt)" }
-Remove-Item -Recurse -Force $unpacked
 
 $sums = foreach ($file in @((Join-Path $app "GemVoice.exe"), $zip, $setup)) {
   "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower(), (Split-Path -Leaf $file)
