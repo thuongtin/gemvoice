@@ -75,14 +75,24 @@ export function rtlParagraph(text: string): boolean {
   return false;
 }
 
+/** The text the HUD shows for a transcript: its newest part (`hudLayout.liveLine`). Direction and run
+ * splitting are decided on this, not on the whole transcript, whose start may have scrolled away. */
+export function shownText(text: string, committed: number): string {
+  const line = liveLine(text, committed);
+  return line.older + line.recent + line.interim;
+}
+
+/** Whether the shown line is a right-to-left paragraph, so the HUD draws it mirrored. */
+export function shownRtl(text: string, committed: number): boolean {
+  return rtlParagraph(shownText(text, committed));
+}
+
 /** The line's runs, oldest first: older committed words, the last few committed ones, the running guess.
  * A line with right-to-left letters is one run, in the recent ink. */
 export function inkRuns(text: string, committed: number): Run[] {
   const line = liveLine(text, committed);
-  if (hasRtl(text)) {
-    const whole = line.older + line.recent + line.interim;
-    return whole === "" ? [] : [{ text: whole, weight: WEIGHT_SETTLED, color: INK_RECENT }];
-  }
+  const whole = line.older + line.recent + line.interim;
+  if (hasRtl(whole)) return [{ text: whole, weight: WEIGHT_SETTLED, color: INK_RECENT }];
   return [
     { text: line.older, weight: WEIGHT_SETTLED, color: INK_OLD },
     { text: line.recent, weight: WEIGHT_SETTLED, color: INK_RECENT },
@@ -111,7 +121,7 @@ export function stablePrefix(a: Transcript, b: Transcript): number {
  * regular on a right-to-left line, drawn as one run). */
 function tailWidth(t: Transcript, from: number, measure: Measure): number {
   const chars = Array.from(t.text);
-  if (hasRtl(t.text)) {
+  if (hasRtl(shownText(t.text, t.committed))) {
     const tail = chars.slice(from).join("");
     return tail ? measure(tail, WEIGHT_SETTLED) : 0;
   }

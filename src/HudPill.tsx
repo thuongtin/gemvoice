@@ -28,7 +28,7 @@ import {
   type Measure,
   PILL_HEIGHT,
   PILL_PAD,
-  rtlParagraph,
+  shownRtl,
   TEXT_SIZE,
   WidthSpring,
 } from "./hudMotion";
@@ -289,7 +289,7 @@ export function HudPill(props: HudPillProps) {
     cx.clip();
     cx.textBaseline = "middle";
     const runs = inkRuns(props.liveText, props.liveCommitted);
-    if (rtlParagraph(props.liveText)) {
+    if (shownRtl(props.liveText, props.liveCommitted)) {
       // Mirrored: a right-to-left line ends at its visual left, so it is anchored at the inner left
       // edge and new words slide in from there (one run, see `inkRuns`).
       cx.textAlign = "left";
@@ -320,7 +320,7 @@ export function HudPill(props: HudPillProps) {
     const fade = line.fade();
     if (fade <= 0) return undefined;
     const w = width();
-    if (rtlParagraph(props.liveText)) {
+    if (shownRtl(props.liveText, props.liveCommitted)) {
       const x1 = CX + w / 2;
       return `linear-gradient(to right, rgba(0, 0, 0, 1) ${x1 - fade}px, rgba(0, 0, 0, 0) ${x1 - 2}px)`;
     }

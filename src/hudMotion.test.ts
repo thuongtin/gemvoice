@@ -14,6 +14,7 @@ import {
   PILL_MAX,
   PILL_PAD,
   rtlParagraph,
+  shownRtl,
   springStep,
   stablePrefix,
   tailDelta,
@@ -213,6 +214,23 @@ describe("inks", () => {
     expect(rtlParagraph("ok שלום")).toBe(false);
     expect(rtlParagraph("Xin chào")).toBe(false);
     expect(rtlParagraph("123 ...")).toBe(false);
+  });
+
+  test("the direction follows the shown tail once a right-to-left start scrolls away", () => {
+    const english = "The new deadline is Friday and the review is next week. ".repeat(4).trim();
+    const text = `שלום ${english}`;
+    const committed = Array.from(text).length;
+    expect(rtlParagraph(text)).toBe(true);
+    // The shown line keeps only the newest words, all English: drawn left to right in age inks.
+    expect(shownRtl(text, committed)).toBe(false);
+    const runs = inkRuns(text, committed);
+    expect(runs.length > 1).toBe(true);
+    expect(runs.some((run) => hasRtl(run.text))).toBe(false);
+    // The motion measures the same runs it draws, so the line settles with its newest end in view.
+    const motion = new LiveMotion(measure);
+    motion.update(text, committed);
+    expect(motion.textWidth).toBe(runs.reduce((sum, run) => sum + measure(run.text, run.weight), 0));
+    expect(shownRtl("שלום עולם", 4)).toBe(true);
   });
 
   test("an overflowing right-to-left line keeps its newest words in view", () => {
