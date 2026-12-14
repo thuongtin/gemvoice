@@ -53,14 +53,15 @@ with your custom vocabulary or with timestamps and speaker labels.
   Cmd+Shift+Tab and other chords leave it alone; adding an extra modifier
   while it is held cancels instead. A floating pill HUD (Top, Bottom,
   Pointer or Off, as in Hex; Pointer keeps it just below the mouse pointer
-  and follows it) opens on the display under the pointer. A dim circle
-  acknowledges the press while the mic starts. Speak when its teal ring
-  lights up. In Live mode (the default, Settings > Recording > Dictation
-  mode) the circle grows into a pill and the words slide in from the right
-  while you speak, newest in white, through
-  `gemini-transcribe-live-1`; if the stream fails, the recording goes to
-  `gemini-transcribe-1` as before. In Batch mode the waveform and timer
-  track recording; releasing before startup completes
+  and follows it) opens on the display under the pointer. In Batch mode
+  (the default, Settings > Recording > Dictation mode) the waveform and
+  timer track recording and the whole recording goes to
+  `gemini-transcribe-1` on release. In Live mode a teal arc spins on a
+  dark circle until the first words arrive, then the circle grows into a
+  pill and the words glide in from its lit right end at 60 fps while you
+  speak, newest in white, through `gemini-transcribe-live-1`; if the
+  stream fails, the recording goes to `gemini-transcribe-1`. A saved Live
+  choice stays as it was. Releasing before startup completes
   cancels without sending audio. The mic stays closed while idle unless you
   explicitly turn on the level meter.
 - **Smart paste (macOS)**: pastes with Cmd+V into the focused field (checked
