@@ -1,8 +1,10 @@
 // A throwaway app that draws `HudPill` through a Live dictation with made-up words, one step per press
 // of "Next" ("Slow" plays the motion ten times slower): for HudPill.test.tsx and for screenshots in the
-// `work` VM (`nsh run src/HudPillPreview.tsx`).
+// `work` VM (`nsh run src/HudPillPreview.tsx`). "Stream" plays a Live dictation as the live model sends
+// it (a short wait, then 2 to 5 words every 200 to 350 ms) and "Hide" orders the pill out; the counter
+// shows the pill's animation frames per second, to measure them.
 
-import { mount, signal, Text, View } from "nsh";
+import { cleanup, mount, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { HudPill, type HudPillProps } from "./HudPill";
 import { HUD_SIZE, silentWave } from "./hudLayout";
@@ -36,10 +38,65 @@ export const STEPS: HudPillProps[] = [
   { ...BASE, phase: "error", error: "No microphone input" },
 ];
 
+/** The streamed dictation, in the chunks the live model sends. */
+const CHUNKS = [
+  "Xin chào",
+  "cả nhà, hôm nay",
+  "mình review xong",
+  "pull request, chiều",
+  "nay đội ngũ sẽ họp",
+  "về những tính năng",
+  "tiếng Việt mới và",
+  "cách đo khung hình",
+  "của HUD trên máy thật.",
+];
+/** The wait for the stream before the first words, in milliseconds. */
+const FIRST_WORDS_MS = 1200;
+
 function Preview() {
   const step = signal(0);
   const slow = signal(false);
-  const now = () => STEPS[step()];
+  const streamed = signal<HudPillProps | null>(null);
+  const hidden = signal(false);
+  const fps = signal(0);
+  let frames = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const counter = setInterval(() => {
+    fps.set(frames);
+    frames = 0;
+  }, 1000);
+  cleanup(() => {
+    clearInterval(counter);
+    if (timer !== undefined) clearTimeout(timer);
+  });
+  const scale = () => (slow() ? 10 : 1);
+
+  /** Plays the dictation chunk by chunk, each committing the one before, at the live model's pace. */
+  const stream = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    if (streamed()) {
+      timer = undefined;
+      streamed.set(null);
+      return;
+    }
+    hidden.set(false);
+    streamed.set({ ...BASE, ready: false });
+    let index = 0;
+    let text = "";
+    const send = () => {
+      const committed = chars(text);
+      text = text ? `${text} ${CHUNKS[index]}` : CHUNKS[index];
+      streamed.set({ ...BASE, liveText: text, liveCommitted: committed });
+      index = (index + 1) % CHUNKS.length;
+      if (index === 0) text = "";
+      timer = setTimeout(send, (200 + ((index * 53) % 150)) * scale());
+    };
+    timer = setTimeout(send, FIRST_WORDS_MS * scale());
+  };
+  const now = (): HudPillProps => {
+    const shown = streamed() ?? STEPS[step()];
+    return hidden() ? { ...shown, stage: "rest" } : shown;
+  };
   return (
     <View class="flex-1 items-center justify-center gap-6 bg-ground">
       <View style={{ width: HUD_SIZE.width, height: HUD_SIZE.height }}>
@@ -54,14 +111,22 @@ function Preview() {
           liveCommitted={now().liveCommitted}
           stage={now().stage}
           timeScale={slow() ? 0.1 : 1}
+          onFrame={() => frames++}
         />
       </View>
+      <Text class="font-mono text-xs text-ink">{`${fps()} fps`}</Text>
       <View class="flex-row gap-3">
         <Button onPress={() => step.set((step() + 1) % STEPS.length)} class="rounded-lg bg-pick px-4 py-2">
           <Text class="text-sm text-ink">Next</Text>
         </Button>
         <Button onPress={() => slow.set(!slow())} class="rounded-lg bg-pick px-4 py-2">
           <Text class="text-sm text-ink">{slow() ? "Normal" : "Slow"}</Text>
+        </Button>
+        <Button onPress={stream} class="rounded-lg bg-pick px-4 py-2">
+          <Text class="text-sm text-ink">{streamed() ? "Stop" : "Stream"}</Text>
+        </Button>
+        <Button onPress={() => hidden.set(!hidden())} class="rounded-lg bg-pick px-4 py-2">
+          <Text class="text-sm text-ink">{hidden() ? "Show" : "Hide"}</Text>
         </Button>
       </View>
     </View>

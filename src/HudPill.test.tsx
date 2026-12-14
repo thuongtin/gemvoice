@@ -3,7 +3,8 @@ import { describe, expect, open, test } from "nsh/test";
 describe("HudPill", () => {
   test("a circle waits for words, the line grows and stays through the release", async () => {
     const app = await open("./HudPillPreview.tsx", { platform: "macos", width: 640, height: 240 });
-    const texts = () => app.texts().filter((text) => text !== "Next" && text !== "Slow");
+    const controls = ["Next", "Slow", "Stream", "Hide"];
+    const texts = () => app.texts().filter((text) => !controls.includes(text) && !text.endsWith(" fps"));
     const words = () => app.accessibility("id:hud-words")?.label ?? null;
     const next = async (until: () => boolean) => {
       await app.press("text:Next");

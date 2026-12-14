@@ -1,5 +1,5 @@
-// Motion for the HUD pill, kept apart from drawing so it is unit tested headless: the live line's
-// catch-up spring, the pill's width, the glow's breathing and pulsing, and the frame loop that runs
+// Motion for the HUD pill, kept apart from drawing so it is unit tested headless: the loading arc, the
+// live line's tape, the pill's width, the glow's breathing and pulsing, and the frame loop that runs
 // them only while something moves.
 
 import { liveLine } from "./hudLayout";
@@ -14,17 +14,26 @@ export const PILL_MAX = 500;
 export const FADE_LEN = 56;
 /** Live words, in points. */
 export const TEXT_SIZE = 14;
-/** How long the line takes to catch up with new words, in milliseconds (about 99 % of the way). */
+/** The pill's spring between states that are not live words, in milliseconds (about 99 % of the way). */
 export const CATCH_UP_MS = 180;
+/** The tape's cruising speed, in points per second: a chunk of words glides in over many frames. */
+export const TAPE_SPEED = 260;
+/** The most the tape lags behind the words it has, in seconds: past `TAPE_SPEED * TAPE_LAG` points
+ * waiting, it runs faster, so fast speech never leaves the line far behind. */
+export const TAPE_LAG = 0.25;
+/** How fast the tape speeds up and brakes, in points per second squared: no jolt when a chunk lands,
+ * no overshoot when it is all in. */
+export const TAPE_ACCEL = 12000;
 /** The exit: the pill folds into a circle and fades out after the paste. */
 export const EXIT_MS = 180;
 /** The running guess's weight; committed words are regular. */
 export const WEIGHT_NEW = 600;
 export const WEIGHT_SETTLED = 400;
-/** Inks by age: the running guess, the last committed words, older ones. */
+/** Inks by age: the running guess, the last committed words, older ones. The drawn line also darkens
+ * from right to left (`INK_RAMP`). */
 export const INK_NEW = "#FFFFFF";
-export const INK_RECENT = "#C8CCD2";
-export const INK_OLD = "#9EA3AC";
+export const INK_RECENT = "#B4BAC6";
+export const INK_OLD = "#8E94A0";
 /** Lag past this many points jumps instead of sliding: the line never falls far behind. */
 export const MAX_LAG = PILL_MAX;
 
@@ -42,9 +51,10 @@ export function springStep(x: number, v: number, omega: number, dt: number): [nu
   return [(x + b * dt) * decay, (v - omega * b * dt) * decay];
 }
 
-/** A faster spring when much is still hidden, so fast speech does not leave the line behind. */
-export function catchUpOmega(lag: number): number {
-  return OMEGA * Math.min(2.5, Math.max(1, Math.sqrt(Math.abs(lag) / 120)));
+/** The speed the tape aims for with `backlog` points still to come in, in points per second:
+ * `TAPE_SPEED`, faster as the backlog grows so it is all in within about `TAPE_LAG`. */
+export function tapeSpeed(backlog: number): number {
+  return Math.max(TAPE_SPEED, Math.abs(backlog) / TAPE_LAG);
 }
 
 /** One run of the line, in one weight and ink. */
@@ -138,12 +148,13 @@ export function tailDelta(a: Transcript, b: Transcript, measure: Measure): numbe
 }
 
 /**
- * The live line's motion. Words are drawn right-aligned at the pill's inner right edge plus `hidden`,
- * the part of the line still waiting past that edge. A new chunk adds its width to `hidden` (so nothing
- * on screen moves), and a critically damped spring brings `hidden` back to 0: new letters slide in from
- * the right edge, the pill widens around its center until it is `PILL_MAX` wide, then the line slides
- * left. A correction of the tail moves only what follows the stable prefix. A right-to-left paragraph
- * is the mirror image: anchored at the inner left edge minus `hidden`, it slides right.
+ * The live line's motion, a tape. Words are drawn right-aligned at the pill's inner right edge plus
+ * `hidden`, the part of the line still waiting past that edge. A new chunk adds its width to `hidden`
+ * (so nothing on screen moves), and the tape feeds it in at `tapeSpeed`: letters glide in from the
+ * right edge a few points a frame, the pill widens around its center until it is `PILL_MAX` wide, then
+ * the line slides left. A correction of the tail moves only what follows the stable prefix, and the
+ * tape keeps its speed through it. A right-to-left paragraph is the mirror image: anchored at the inner
+ * left edge minus `hidden`, it slides right.
  */
 export class LiveMotion {
   hidden = 0;
@@ -172,12 +183,23 @@ export class LiveMotion {
     if (this.still) this.settle();
   }
 
-  /** Moves `dtMs` on; true while it still moves. */
+  /** Moves `dtMs` on; true while it still moves. `velocity` is the change of `hidden` per second. */
   step(dtMs: number): boolean {
     if (this.settled()) return false;
     const dt = Math.min(Math.max(dtMs, 0), 64) / 1000;
-    [this.hidden, this.velocity] = springStep(this.hidden, this.velocity, catchUpOmega(this.hidden), dt);
-    if (Math.abs(this.hidden) < 0.2 && Math.abs(this.velocity) < 2) this.settle();
+    const dir = Math.sign(this.hidden);
+    // Only speed in the backlog's direction carries over (a correction may have reversed it).
+    const speed = Math.max(0, -dir * this.velocity);
+    // Speeds up at `TAPE_ACCEL` to the speed the backlog asks for, holds it while the backlog drains,
+    // and brakes at `TAPE_ACCEL` onto the last point: a chunk lands within about `TAPE_LAG` and never
+    // overshoots.
+    const want = tapeSpeed(this.hidden);
+    const brake = Math.sqrt(2 * TAPE_ACCEL * Math.abs(this.hidden)) + 30;
+    const next = Math.min(want > speed ? Math.min(want, speed + TAPE_ACCEL * dt) : speed, brake);
+    const move = Math.min(Math.abs(this.hidden), next * dt);
+    this.hidden -= dir * move;
+    this.velocity = -dir * next;
+    if (Math.abs(this.hidden) < 0.25) this.settle();
     return !this.settled();
   }
 
@@ -213,6 +235,12 @@ export class LiveMotion {
     return over > 0 ? Math.min(FADE_LEN, PILL_PAD + over) : 0;
   }
 
+  /** How strongly the oldest end darkens (0..1): none while the line fits, full once it has slid
+   * `FADE_LEN` points out, so the dark edge comes in as smoothly as the tape. */
+  darkening(): number {
+    return Math.min(1, this.overflow() / FADE_LEN);
+  }
+
   reset(): void {
     this.last = { text: "", committed: 0 };
     this.textWidth = 0;
@@ -246,6 +274,79 @@ export class WidthSpring {
   jump(value: number): void {
     this.value = value;
     this.velocity = 0;
+  }
+}
+
+/** The words' alpha from the line's oldest end (0) to the pill's middle (1), once the line overflows:
+ * stops as [fraction of the pill's width, alpha]. The ink also brightens toward the newest words. */
+export const INK_RAMP: [number, number][] = [
+  [0.01, 0],
+  [0.11, 0.25],
+  [0.22, 0.45],
+  [0.4, 1],
+];
+
+/** One turn of the loading arc, in milliseconds. */
+export const SPIN_MS = 900;
+/** The loading arc's length, in radians (about 110 degrees). */
+export const SPIN_SPAN = (110 * Math.PI) / 180;
+/** The longest the arc takes to land on the right cap when the first words arrive, in milliseconds. */
+export const LAND_MS = 360;
+
+/** The loading arc's angle at `nowMs` (radians, clockwise from the right, ever increasing). */
+export function spinAngle(nowMs: number): number {
+  return (2 * Math.PI * nowMs) / SPIN_MS;
+}
+
+/** Where the light ring stands: the middle of its arc (radians, clockwise from the right), its length,
+ * and `cap` (0..1), how far it has become the pill's lit right cap. */
+export interface ArcPose {
+  angle: number;
+  span: number;
+  cap: number;
+}
+
+/**
+ * The loading arc: while a Live dictation waits for its first words, a teal arc runs round the circle;
+ * when they arrive it keeps turning forward, braking onto the right (a whole number of turns), and
+ * opens into the half ring that is the pill's lit right cap, so the light never jumps.
+ */
+export class LoadingArc {
+  private landing: { from: number; to: number; at: number; ms: number } | undefined;
+  private spun = false;
+
+  /** The pose at `nowMs`; `loading` while no words have come. */
+  pose(nowMs: number, loading: boolean): ArcPose {
+    if (loading) {
+      this.landing = undefined;
+      this.spun = true;
+      return { angle: spinAngle(nowMs), span: SPIN_SPAN, cap: 0 };
+    }
+    if (!this.spun) return { angle: 0, span: Math.PI, cap: 1 };
+    if (this.landing === undefined) {
+      const from = spinAngle(nowMs);
+      // Land forward at the spin's own speed or faster, never backward.
+      const turn = 2 * Math.PI;
+      const to = Math.ceil((from + (turn * 120) / SPIN_MS) / turn) * turn;
+      const ms = Math.min(LAND_MS, (2 * (to - from) * SPIN_MS) / turn);
+      this.landing = { from, to, at: nowMs, ms };
+    }
+    const { from, to, at, ms } = this.landing;
+    const t = Math.min(1, Math.max(0, (nowMs - at) / ms));
+    if (t >= 1) return { angle: 0, span: Math.PI, cap: 1 };
+    const out = 1 - (1 - t) * (1 - t);
+    return { angle: from + (to - from) * out, span: SPIN_SPAN + (Math.PI - SPIN_SPAN) * out, cap: out };
+  }
+
+  /** The arc is still landing on the cap (the frame loop runs meanwhile). */
+  landingAt(nowMs: number): boolean {
+    return this.landing !== undefined && nowMs - this.landing.at < this.landing.ms;
+  }
+
+  /** A new dictation spins again. */
+  reset(): void {
+    this.landing = undefined;
+    this.spun = false;
   }
 }
 

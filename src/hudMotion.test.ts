@@ -9,15 +9,22 @@ import {
   hasRtl,
   inkRuns,
   LiveMotion,
+  LoadingArc,
   type Measure,
   PILL_HEIGHT,
   PILL_MAX,
   PILL_PAD,
   rtlParagraph,
   shownRtl,
+  SPIN_SPAN,
+  spinAngle,
   springStep,
   stablePrefix,
+  TAPE_ACCEL,
+  TAPE_LAG,
+  TAPE_SPEED,
   tailDelta,
+  tapeSpeed,
   WEIGHT_NEW,
   WidthSpring,
 } from "./hudMotion";
@@ -104,23 +111,105 @@ describe("live line motion", () => {
     }
   });
 
-  test("catches up within about 200 ms, faster when much is waiting, then stops", () => {
+  test("a new five-word chunk glides in over many frames, evenly and without overshoot, then stops", () => {
     const motion = new LiveMotion(measure);
-    motion.update("one two three four five six seven", 33);
+    motion.update("xin chào cả nhà", 15);
     runFor(motion, 1000);
-    motion.update("one two three four five six seven eight", 33);
-    expect(motion.hidden).toBe(6 * 7.5);
-    runFor(motion, 200);
-    expect(Math.abs(motion.hidden) < 1).toBe(true);
-    runFor(motion, 200);
+    motion.update("xin chào cả nhà hôm nay mình review xong", 15);
+    const chunk = motion.hidden;
+    expect(chunk).toBe(Array.from(" hôm nay mình review xong").length * 7.5);
+    const moves: number[] = [];
+    let before = motion.hidden;
+    while (motion.step(FRAME)) {
+      // Never past the edge: the tape only feeds in what is waiting.
+      expect(motion.hidden >= 0 && motion.hidden < before).toBe(true);
+      moves.push(before - motion.hidden);
+      before = motion.hidden;
+    }
+    moves.push(before);
+    // Not one or two frames: the chunk comes in over about a quarter second at 60 fps.
+    expect(moves.length >= 10).toBe(true);
+    expect(moves.length * FRAME <= 350).toBe(true);
+    for (const move of moves) expect(move > 0 && move <= (tapeSpeed(chunk) * FRAME) / 1000 + 1e-9).toBe(true);
+    // Evenly: from one frame to the next the speed changes by at most the tape's acceleration.
+    const jolt = (TAPE_ACCEL * FRAME * FRAME) / 1e6 + 1e-9;
+    for (let i = 1; i < moves.length - 1; i++) expect(Math.abs(moves[i] - moves[i - 1]) <= jolt).toBe(true);
+    expect(motion.hidden).toBe(0);
     expect(motion.settled()).toBe(true);
     expect(motion.step(FRAME)).toBe(false);
+  });
 
-    // A burst of 300 points catches up in the same time.
-    motion.update(`${"one two three four five six seven eight"} ${"x".repeat(40)}`, 0);
-    expect(motion.hidden > 300).toBe(true);
-    runFor(motion, 220);
-    expect(Math.abs(motion.hidden) < 3).toBe(true);
+  test("the tape cruises at its speed and aims faster with a backlog", () => {
+    expect(tapeSpeed(60)).toBe(TAPE_SPEED);
+    expect(tapeSpeed(400)).toBe(400 / TAPE_LAG);
+    expect(tapeSpeed(-400)).toBe(tapeSpeed(400));
+    expect(tapeSpeed(1)).toBe(TAPE_SPEED);
+    let last = 0;
+    for (let b = 0; b <= 600; b += 3) {
+      const v = tapeSpeed(b);
+      expect(v >= last).toBe(true);
+      last = v;
+    }
+  });
+
+  test("streamed chunks of 2 to 5 words every 200 to 350 ms are all in view within about 350 ms", () => {
+    const next = random(5);
+    const words = ["xin", "chào", "cả", "nhà", "hôm", "nay", "mình", "review", "những", "tính", "năng", "tiếng", "Việt"];
+    for (let round = 0; round < 20; round++) {
+      const motion = new LiveMotion(measure);
+      let text = "";
+      let now = 0;
+      let at = 0;
+      // Each chunk's arrival time and where the line's end then was, in points of the whole line.
+      const chunks: { at: number; end: number }[] = [];
+      let total = 0;
+      let revealed = 0;
+      let worst = 0;
+      while (now < 6000) {
+        if (now >= at && at < 5000) {
+          const add = Array.from({ length: 2 + next(4) }, () => words[next(words.length)]).join(" ");
+          const grown = text ? `${text} ${add}` : add;
+          total += measure(Array.from(grown).slice(Array.from(text).length).join(""), WEIGHT_NEW);
+          text = grown;
+          motion.update(text, 0);
+          chunks.push({ at: now, end: total });
+          at += 200 + next(151);
+        }
+        motion.step(FRAME);
+        now += FRAME;
+        revealed = total - motion.hidden;
+        while (chunks.length > 0 && revealed >= chunks[0].end - 1e-6) {
+          worst = Math.max(worst, now - chunks[0].at);
+          chunks.shift();
+        }
+      }
+      expect(chunks.length).toBe(0);
+      expect(worst <= 370).toBe(true);
+    }
+  });
+
+  test("a running tape stops with its frame loop when the HUD hides", () => {
+    let id = 0;
+    const pending = new Map<number, (time: number) => void>();
+    const motion = new LiveMotion(measure);
+    const loop = new FrameLoop(
+      (dt) => motion.step(dt),
+      (cb) => {
+        pending.set(++id, cb);
+        return id;
+      },
+      (handle) => {
+        pending.delete(handle);
+      },
+    );
+    motion.update("một hai ba bốn năm", 0);
+    loop.start();
+    for (let i = 1; i <= 5; i++) for (const [key, cb] of [...pending]) (pending.delete(key), cb(i * FRAME));
+    expect(motion.hidden > 0).toBe(true);
+    expect(loop.running()).toBe(true);
+    loop.stop();
+    expect(loop.running()).toBe(false);
+    expect(pending.size).toBe(0);
   });
 
   test("never lags more than the widest pill", () => {
@@ -239,7 +328,7 @@ describe("inks", () => {
     const motion = new LiveMotion(measure);
     const long = "שלום עולם מה שלומך היום ".repeat(4).trim();
     motion.update(long, Array.from(long).length);
-    runFor(motion, 400);
+    runFor(motion, 1000);
     const next = `${long} תודה רבה`;
     motion.update(next, Array.from(long).length);
     // Nothing on screen jumps: the old text stays where it was.
@@ -250,6 +339,49 @@ describe("inks", () => {
     expect(motion.fade() > 0).toBe(true);
     // The newest word's visual left is at the inner left edge, inside the clip.
     expect(motion.hidden).toBe(0);
+  });
+});
+
+describe("loading arc", () => {
+  test("the spin angle only grows, one turn per period", () => {
+    let last = -Infinity;
+    for (let t = 0; t < 5000; t += 7) {
+      const a = spinAngle(t);
+      expect(a > last).toBe(true);
+      last = a;
+    }
+  });
+
+  test("spins while waiting, then lands forward on the right cap and opens into it", () => {
+    const arc = new LoadingArc();
+    let last = -Infinity;
+    for (let t = 0; t < 1300; t += FRAME) {
+      const pose = arc.pose(t, true);
+      expect(pose.cap).toBe(0);
+      expect(pose.span).toBe(SPIN_SPAN);
+      expect(pose.angle > last).toBe(true);
+      last = pose.angle;
+    }
+    // The first words: the arc keeps turning forward, never back, and its light grows into the cap.
+    let cap = 0;
+    let span = SPIN_SPAN;
+    let t = 1300;
+    for (; arc.landingAt(t) || t === 1300; t += FRAME) {
+      const pose = arc.pose(t, false);
+      expect(pose.angle >= last).toBe(true);
+      expect(pose.cap >= cap && pose.span >= span).toBe(true);
+      last = pose.angle;
+      cap = pose.cap;
+      span = pose.span;
+    }
+    expect(t - 1300 <= 400).toBe(true);
+    // Landed: a whole number of turns, so the head is at the right, as the half ring of the cap.
+    expect(Math.abs(Math.cos(last) - 1) < 0.02).toBe(true);
+    expect(arc.pose(t, false)).toEqual({ angle: 0, span: Math.PI, cap: 1 });
+    // A new dictation spins again; a HUD that never loaded shows the cap at once.
+    arc.reset();
+    expect(arc.pose(t, true).cap).toBe(0);
+    expect(new LoadingArc().pose(10, false)).toEqual({ angle: 0, span: Math.PI, cap: 1 });
   });
 });
 

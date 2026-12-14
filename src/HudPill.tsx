@@ -1,8 +1,9 @@
-// The HUD's pill, in the Quiet Graphite look with a teal right cap: a small breathing circle when a Live
-// dictation starts, widening around its center as words slide in from the right edge, then sliding the
-// line left under a fade; a waveform in Batch mode; a check while pasting and short failure notices in
-// amber. It takes plain props (no native calls), so previews and tests can draw it. Motion lives in
-// `hudMotion.ts`; a frame loop runs only while something moves.
+// The HUD's pill, in the Quiet Graphite look with a teal right cap: a small circle with a teal loading arc
+// when a Live dictation starts, the arc landing on the right as the circle widens around its center and
+// words glide in from the right edge, then the line slides left, dark on the left and lit on the right; a
+// waveform in Batch mode; a check while pasting and short failure notices in amber. It takes plain props
+// (no native calls), so previews and tests can draw it. Motion lives in `hudMotion.ts`; a frame loop runs
+// only while something moves.
 
 import {
   Canvas,
@@ -23,8 +24,13 @@ import {
   exitEase,
   FrameLoop,
   glowAt,
+  INK_NEW,
+  INK_OLD,
+  INK_RAMP,
+  INK_RECENT,
   inkRuns,
   LiveMotion,
+  LoadingArc,
   type Measure,
   PILL_HEIGHT,
   PILL_PAD,
@@ -56,6 +62,8 @@ export interface HudPillProps {
   stage: "on" | "leaving" | "rest";
   /** Slows the motion down (previews only, to look at it frame by frame). */
   timeScale?: number;
+  /** Called on each animation frame (previews only, to count them). */
+  onFrame?: () => void;
 }
 
 const CX = HUD_SIZE.width / 2;
@@ -67,7 +75,7 @@ const SIDE = 14;
 
 type Rgb = [number, number, number];
 const TEAL: Rgb = [60, 200, 180];
-const TEAL_HI: Rgb = [94, 234, 212];
+const TEAL_HI: Rgb = [110, 231, 216];
 const AMBER: Rgb = [245, 158, 11];
 const AMBER_HI: Rgb = [251, 191, 36];
 
@@ -105,6 +113,7 @@ export function HudPill(props: HudPillProps) {
   const still = () => reduceMotion();
   const line = new LiveMotion(measure, untracked(still));
   const shell = new WidthSpring(PILL_HEIGHT);
+  const arc = new LoadingArc();
   const frame = signal(0);
   let now = 0;
   let exitFrom: number | undefined;
@@ -114,6 +123,9 @@ export function HudPill(props: HudPillProps) {
     props.phase !== "error" &&
     props.live &&
     (props.phase === "recording" || !line.empty());
+
+  /** A Live dictation waiting for its first words: the loading arc turns. */
+  const loading = () => props.phase === "recording" && props.live && line.empty();
 
   /** The pill's width when it is not following the line. */
   const restingWidth = (): number => {
@@ -132,8 +144,11 @@ export function HudPill(props: HudPillProps) {
     else folding = shell.step(restingWidth(), dt);
     const leaving = props.stage === "leaving" && exitFrom !== undefined && now - exitFrom < EXIT_MS;
     frame.set(time);
+    props.onFrame?.();
     const breathing =
-      !still() && props.stage === "on" && (props.phase === "transcribing" || (props.phase === "recording" && props.live && props.ready));
+      !still() &&
+      props.stage === "on" &&
+      (props.phase === "transcribing" || (props.phase === "recording" && props.live) || arc.landingAt(now));
     return props.stage !== "rest" && (moving || folding || leaving || breathing);
   });
   cleanup(() => loop.stop());
@@ -149,6 +164,7 @@ export function HudPill(props: HudPillProps) {
       if (stage === "rest") {
         loop.stop();
         line.reset();
+        arc.reset();
         exitFrom = undefined;
         shell.jump(followsLine() ? line.width() : restingWidth());
         frame.set(frame() + 1);
@@ -191,91 +207,134 @@ export function HudPill(props: HudPillProps) {
     });
   };
 
+  /** The light ring: the loading arc, then the lit right cap it lands on. */
+  const pose = () => {
+    frame();
+    if (still() && !loading()) return { angle: 0, span: Math.PI, cap: 1 };
+    return arc.pose(now, loading());
+  };
+
   const drawShell = (cx: CanvasRenderingContext2D) => {
     const w = width();
     const g = glow();
+    const { angle, span, cap } = pose();
     const error = props.phase === "error";
     const accent = error ? AMBER : TEAL;
     const accentHi = error ? AMBER_HI : TEAL_HI;
     const x0 = CX - w / 2;
     const x1 = CX + w / 2;
     const top = CY - RADIUS;
-    // 0 for the circle, 1 once it is a pill: the ring's even light becomes the directional cap.
-    const pill = Math.min(1, Math.max(0, (w - PILL_HEIGHT) / 80));
     const capX = x1 - RADIUS;
+    // The light never drops below most of its strength: the right end stays lit as in the reference.
+    const lit = 0.7 + 0.3 * g;
 
-    // Outer bloom, focused on the right cap.
-    const bloom = cx.createRadialGradient(capX + 4 * pill, CY, 0, capX + 4 * pill, CY, 44);
-    bloom.addColorStop(0, rgba(accent, 0.3 * g));
-    bloom.addColorStop(0.55, rgba(accent, 0.1 * g));
+    // Outer bloom around the light's head: it turns with the loading arc and settles on the right cap.
+    // Its radius keeps it inside the panel, so it never shows a square edge.
+    const k = RADIUS * 0.55 * (1 - cap) + 6 * cap;
+    const bx = capX + Math.cos(angle) * k;
+    const by = CY + Math.sin(angle) * k * (1 - cap);
+    const br = mix(30, 44, cap);
+    const bloom = cx.createRadialGradient(bx, by, 0, bx, by, br);
+    bloom.addColorStop(0, rgba(accent, mix(0.2, 0.34, cap) * lit));
+    bloom.addColorStop(0.5, rgba(accent, mix(0.07, 0.12, cap) * lit));
     bloom.addColorStop(1, rgba(accent, 0));
     cx.fillStyle = bloom;
-    cx.fillRect(capX - 48, CY - 44, 96, 88);
+    cx.fillRect(bx - br, by - br, 2 * br, 2 * br);
 
     // The body, deep graphite, a little see-through, on a soft drop shadow.
     cx.save();
     cx.shadowColor = "rgba(0, 0, 0, 0.45)";
     cx.shadowBlur = 14;
     cx.shadowOffsetY = 4;
-    cx.fillStyle = "rgba(17, 19, 23, 0.94)";
+    cx.fillStyle = mixRgba([12, 14, 18], 0.94, [10, 12, 16], 0.94, cap);
     cx.beginPath();
     cx.roundRect(x0, top, w, PILL_HEIGHT, RADIUS);
     cx.fill();
     cx.restore();
 
-    // Inner glow behind the newest words.
-    cx.save();
-    cx.beginPath();
-    cx.roundRect(x0, top, w, PILL_HEIGHT, RADIUS);
-    cx.clip();
-    cx.translate(capX, CY);
-    cx.scale(1 + 1.6 * pill, 1);
-    const inner = cx.createRadialGradient(0, 0, 0, 0, 0, 26);
-    inner.addColorStop(0, rgba(accent, 0.22 * g));
-    inner.addColorStop(1, rgba(accent, 0));
-    cx.fillStyle = inner;
-    cx.fillRect(-30, -24, 60, 48);
-    cx.restore();
+    // Light spilling in from the right cap over its last third, gone by the middle.
+    if (cap > 0) {
+      cx.save();
+      cx.beginPath();
+      cx.roundRect(x0, top, w, PILL_HEIGHT, RADIUS);
+      cx.clip();
+      const reach = Math.max(PILL_HEIGHT, 0.35 * w);
+      const spill = cx.createLinearGradient(x1, 0, x1 - reach, 0);
+      spill.addColorStop(0, rgba(accent, 0.34 * lit * cap));
+      spill.addColorStop(0.45, rgba(accentHi, 0.18 * lit * cap));
+      spill.addColorStop(1, rgba(accentHi, 0));
+      cx.fillStyle = spill;
+      cx.fillRect(x1 - reach, top, reach, PILL_HEIGHT);
+      cx.translate(capX + 6, CY);
+      cx.scale(1.4, 1);
+      const inner = cx.createRadialGradient(0, 0, 0, 0, 0, 24);
+      inner.addColorStop(0, rgba(accentHi, 0.16 * lit * cap));
+      inner.addColorStop(1, rgba(accentHi, 0));
+      cx.fillStyle = inner;
+      cx.fillRect(-26, -22, 52, 44);
+      cx.restore();
+    }
 
-    // The hairline: faint on the left, teal toward the right cap; an even ring on the circle.
-    const ring = 0.35 + 0.55 * g;
-    const line2 = cx.createLinearGradient(x0, 0, x1, 0);
-    line2.addColorStop(0, mixRgba(accent, ring, [255, 255, 255], 0.08, pill));
-    line2.addColorStop(0.5, mixRgba(accent, ring, accent, 0.12, pill));
-    line2.addColorStop(0.82, mixRgba(accent, ring, accent, 0.2 + 0.35 * g, pill));
-    line2.addColorStop(1, mixRgba(accent, ring, accentHi, 0.5 + 0.5 * g, pill));
-    cx.strokeStyle = line2;
+    // The hairline: dim over the left ~60 %, teal and bright over the right end. A faint even ring on
+    // the loading circle.
+    const ringFaint = (c: Rgb, a: number) => mixRgba([255, 255, 255], 0.08, c, a, cap);
+    const hair = cx.createLinearGradient(x0, 0, x1, 0);
+    hair.addColorStop(0, ringFaint([255, 255, 255], 0.06));
+    hair.addColorStop(0.58, ringFaint(accent, 0.08));
+    hair.addColorStop(0.78, ringFaint(accent, 0.55 * lit));
+    hair.addColorStop(0.9, ringFaint(accent, 0.95 * lit));
+    hair.addColorStop(1, ringFaint(accentHi, lit));
+    cx.strokeStyle = hair;
     cx.lineWidth = 1;
     cx.beginPath();
     cx.roundRect(x0 + 0.5, top + 0.5, w - 1, PILL_HEIGHT - 1, RADIUS - 0.5);
     cx.stroke();
 
-    // The lit cap: a sharper stroke with its own glow, fading in from the left.
-    cx.save();
-    cx.shadowColor = rgba(accent, 0.85 * g);
-    cx.shadowBlur = 8;
-    if (pill > 0) {
-      const cap = cx.createLinearGradient(capX - 18, 0, x1, 0);
-      cap.addColorStop(0, rgba(accentHi, 0));
-      cap.addColorStop(1, rgba(accentHi, (0.35 + 0.65 * g) * pill));
-      cx.strokeStyle = cap;
-      cx.lineWidth = 1.25;
+    // The light ring itself, one arc in a conic gradient: from its fading tail to its bright head while
+    // loading, evenly lit once it is the right half ring (the cap), with a soft wide glow under it.
+    const r = RADIUS - 0.75;
+    const from = angle - span / 2;
+    cx.lineCap = "butt";
+    for (const [width, strength] of [
+      [7, 0.16],
+      [1.75, 1],
+    ]) {
+      const light = cx.createConicGradient(from, capX, CY);
+      const stops = 12;
+      for (let i = 0; i <= stops; i++) {
+        const u = i / stops;
+        const a = mix(0.04 + 0.96 * u ** 1.3, 1, cap) * lit * strength;
+        const hi = mix(u, 1 - Math.abs(2 * u - 1), cap);
+        light.addColorStop((u * span) / (2 * Math.PI), mixRgba(accent, a, accentHi, a, hi));
+      }
+      light.addColorStop(Math.min(1, span / (2 * Math.PI) + 0.001), rgba(accent, 0));
+      cx.strokeStyle = light;
+      cx.lineWidth = width;
       cx.beginPath();
-      cx.moveTo(capX - 18, top + 0.6);
-      cx.lineTo(capX, top + 0.6);
-      cx.arc(capX, CY, RADIUS - 0.6, -Math.PI / 2, Math.PI / 2);
-      cx.lineTo(capX - 18, top + PILL_HEIGHT - 0.6);
+      cx.arc(capX, CY, r, from, from + span);
       cx.stroke();
     }
-    if (pill < 1) {
-      cx.strokeStyle = rgba(accent, ring * (1 - pill));
-      cx.lineWidth = 1.25;
-      cx.beginPath();
-      // The circle's even ring follows the outline as it widens and hands over to the lit cap.
-      cx.roundRect(x0 + 0.6, top + 0.6, w - 1.2, PILL_HEIGHT - 1.2, RADIUS - 0.6);
-      cx.stroke();
+    // The cap runs on a little along the top and bottom edges, fading to the left, glow and line alike
+    // so the glow has no hard edge where the arc ends.
+    if (cap > 0 && w > PILL_HEIGHT) {
+      const run = Math.min(22, w - PILL_HEIGHT);
+      for (const [width, strength] of [
+        [7, 0.16],
+        [1.5, 0.95],
+      ]) {
+        const tail = cx.createLinearGradient(capX - run, 0, capX, 0);
+        tail.addColorStop(0, rgba(accent, 0));
+        tail.addColorStop(1, rgba(accent, strength * lit * cap));
+        cx.strokeStyle = tail;
+        cx.lineWidth = width;
+        cx.beginPath();
+        cx.moveTo(capX - run, top + 0.75);
+        cx.lineTo(capX, top + 0.75);
+        cx.moveTo(capX - run, top + PILL_HEIGHT - 0.75);
+        cx.lineTo(capX, top + PILL_HEIGHT - 0.75);
+        cx.stroke();
+      }
     }
-    cx.restore();
   };
 
   /** The line, right-aligned at the inner right edge plus what is still to slide in, newest run last. */
@@ -289,13 +348,20 @@ export function HudPill(props: HudPillProps) {
     cx.clip();
     cx.textBaseline = "middle";
     const runs = inkRuns(props.liveText, props.liveCommitted);
-    if (shownRtl(props.liveText, props.liveCommitted)) {
+    const rtl = shownRtl(props.liveText, props.liveCommitted);
+    // Settled words brighten from the oldest end to the newest, white by the lit cap; the running
+    // guess is white.
+    const ramp = rtl ? cx.createLinearGradient(x0 + w, 0, x0, 0) : cx.createLinearGradient(x0, 0, x0 + w, 0);
+    ramp.addColorStop(0, INK_OLD);
+    ramp.addColorStop(0.6, INK_RECENT);
+    ramp.addColorStop(0.92, INK_NEW);
+    if (rtl) {
       // Mirrored: a right-to-left line ends at its visual left, so it is anchored at the inner left
       // edge and new words slide in from there (one run, see `inkRuns`).
       cx.textAlign = "left";
       for (const run of runs) {
         cx.font = `${run.weight} ${TEXT_SIZE}px system-ui`;
-        cx.fillStyle = run.color;
+        cx.fillStyle = ramp;
         cx.fillText(run.text, x0 + PILL_PAD - line.hidden, CY + 0.5);
       }
       cx.restore();
@@ -306,26 +372,27 @@ export function HudPill(props: HudPillProps) {
     for (let i = runs.length - 1; i >= 0 && x > x0; i--) {
       const run = runs[i];
       cx.font = `${run.weight} ${TEXT_SIZE}px system-ui`;
-      cx.fillStyle = run.color;
+      cx.fillStyle = run.color === INK_NEW ? INK_NEW : ramp;
       cx.fillText(run.text, x, CY + 0.5);
       x -= measure(run.text, run.weight);
     }
     cx.restore();
   };
 
-  /** The fade over the line's oldest end (left, or right on a right-to-left line), while the line
-   * slides out of the pill. */
+  /** The dark over the line's oldest end (left, or right on a right-to-left line) while the line
+   * slides out of the pill: `INK_RAMP`, coming in as the line overflows. */
   const wordsMask = () => {
     frame();
-    const fade = line.fade();
-    if (fade <= 0) return undefined;
+    const dark = line.darkening();
+    if (dark <= 0) return undefined;
     const w = width();
-    if (shownRtl(props.liveText, props.liveCommitted)) {
-      const x1 = CX + w / 2;
-      return `linear-gradient(to right, rgba(0, 0, 0, 1) ${x1 - fade}px, rgba(0, 0, 0, 0) ${x1 - 2}px)`;
-    }
-    const x0 = CX - w / 2;
-    return `linear-gradient(to right, rgba(0, 0, 0, 0) ${x0 + 2}px, rgba(0, 0, 0, 1) ${x0 + fade}px)`;
+    const rtl = shownRtl(props.liveText, props.liveCommitted);
+    const stops = INK_RAMP.map(([at, alpha]) => {
+      const x = rtl ? CX + w / 2 - at * w : CX - w / 2 + at * w;
+      return { x: Math.round(x * 10) / 10, alpha: Math.round(mix(1, alpha, dark) * 1000) / 1000 };
+    });
+    if (rtl) stops.reverse();
+    return `linear-gradient(to right, ${stops.map((s) => `rgba(0, 0, 0, ${s.alpha}) ${s.x}px`).join(", ")})`;
   };
 
   /** Words are on the pill (re-read every frame, as the line's motion is not a signal). */
