@@ -32,7 +32,9 @@ fn present(mtm: MainThreadMarker) {
         // Early app startup: Hud.tsx will also reconcile when its ref arrives.
         return;
     };
-    if position == HudPosition::Hidden || matches!(phase, Phase::Idle | Phase::Cancelling) {
+    // Idle is left to Hud.tsx, which folds the pill away before ordering
+    // the panel out; a cancel or a hidden HUD goes at once.
+    if position == HudPosition::Hidden || phase == Phase::Cancelling {
         if panel.isVisible() {
             panel.orderOut(None);
         }
@@ -58,8 +60,8 @@ fn present(mtm: MainThreadMarker) {
 }
 
 /// `HUD_GAP`, `POINTER_BELOW` and `POINTER_ABOVE` of hudLayout.ts.
-const GAP: f64 = 10.0;
-const POINTER_BELOW: f64 = 8.0;
+const GAP: f64 = 0.0;
+const POINTER_BELOW: f64 = 0.0;
 const POINTER_ABOVE: f64 = 0.0;
 
 // Same geometry as hudLayout.ts, here in Cocoa coordinates (y up).
@@ -88,12 +90,12 @@ mod tests {
     // hudLayout.test.ts checks the same cases in top-left coordinates.
     fn cocoa_placement_matches_the_overlay_on_a_secondary_display() {
         let r = NSRect::new(NSPoint::new(-1000., -100.), NSSize::new(1000., 800.));
-        let size = NSSize::new(460., 64.);
+        let size = NSSize::new(600., 88.);
         let at = |position, x, y| origin(position, r, NSPoint::new(x, y), size);
-        assert_eq!(at(HudPosition::Bottom, -1., 0.), NSPoint::new(-730., -90.));
-        assert_eq!(at(HudPosition::Top, -1., 0.), NSPoint::new(-730., 626.));
-        assert_eq!(at(HudPosition::Pointer, -400., 350.), NSPoint::new(-630., 278.));
+        assert_eq!(at(HudPosition::Bottom, -1., 0.), NSPoint::new(-800., -100.));
+        assert_eq!(at(HudPosition::Top, -1., 0.), NSPoint::new(-800., 612.));
+        assert_eq!(at(HudPosition::Pointer, -400., 350.), NSPoint::new(-700., 262.));
         assert_eq!(at(HudPosition::Pointer, -990., -95.), NSPoint::new(-1000., -95.));
-        assert_eq!(at(HudPosition::Pointer, -10., 600.), NSPoint::new(-460., 528.));
+        assert_eq!(at(HudPosition::Pointer, -10., 600.), NSPoint::new(-600., 512.));
     }
 }

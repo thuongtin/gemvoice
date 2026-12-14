@@ -1,24 +1,29 @@
 import { describe, expect, open, test } from "nsh/test";
 
 describe("HudPill", () => {
-  test("live words slide in while recording and stay through the release", async () => {
-    const app = await open("./HudPillPreview.tsx", { platform: "macos", width: 600, height: 240 });
-    const words = () => app.texts().filter((text) => text !== "Next");
-    const next = async (until: (texts: string[]) => boolean) => {
+  test("a circle waits for words, the line grows and stays through the release", async () => {
+    const app = await open("./HudPillPreview.tsx", { platform: "macos", width: 640, height: 240 });
+    const texts = () => app.texts().filter((text) => text !== "Next" && text !== "Slow");
+    const words = () => app.accessibility("id:hud-words")?.label ?? null;
+    const next = async (until: () => boolean) => {
       await app.press("text:Next");
-      await app.waitUntil(() => until(words()));
+      await app.waitUntil(until);
     };
-    // Silence: the clock and the waveform, no words yet.
-    expect(words()).toEqual(["0:03"]);
-    await next((texts) => texts.length === 1 && texts[0] === "Xin chào team, hôm nay mình review");
-    // A long line keeps its newest words, starting at a word; the oldest leave on the left.
-    await next((texts) => texts.length === 1 && texts[0].endsWith("họp về API mới"));
-    const long = words()[0];
-    expect(long.startsWith("Xin")).toBe(false);
-    expect(long.startsWith("request rồi deploy")).toBe(true);
-    // Releasing the key keeps the same words and adds no "Transcribing" label, so nothing flickers.
-    await next((texts) => texts.length === 1);
-    expect(words()).toEqual([long]);
-    await next((texts) => texts.includes("Pasting"));
+    // Silence: an empty circle, no clock and no dot.
+    expect(texts()).toEqual([]);
+    expect(words()).toBe(null);
+    await next(() => words() === "Xin chào");
+    await next(() => words() === "Xin chào cả nhà, hôm nay mình review");
+    await next(() => words()?.endsWith("những tính năng tiếng Việt mới") === true);
+    const long = words();
+    // Releasing the key keeps the same words and adds no label, so nothing flickers.
+    await next(() => texts().length === 0);
+    expect(words()).toBe(long);
+    await next(() => words() === long);
+    expect(texts()).toEqual([]);
+    // Batch mode keeps the waveform and the clock.
+    await next(() => texts().includes("0:03"));
+    expect(words()).toBe(null);
+    await next(() => texts().includes("No microphone input"));
   });
 });

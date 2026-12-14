@@ -69,17 +69,17 @@ export function hudOrigin(
   return { x, y: Math.round(area.origin.y + area.size.height - size.height - gap) };
 }
 
-/** The HUD window: larger than the pill (36 points tall, at most about 400 wide with live words) so
- * its shadow and glow have room. `hud.rs` places the first frame from the panel's own size. */
-export const HUD_SIZE = { width: 460, height: 64 };
-/** Window gap inside the visible area's edge; with the 36 point pill centered in the 64 point window,
+/** The HUD window: larger than the pill (40 points tall, at most 500 wide) so its bloom and shadow
+ * are never cut by the window's square edges. `hud.rs` places the first frame from the panel's own size. */
+export const HUD_SIZE = { width: 600, height: 88 };
+/** Window gap inside the visible area's edge; with the 40 point pill centered in the 88 point window,
  * the pill sits 24 points above the Dock or below the menu bar, like Hex's HUD. Mirrored in `hud.rs`. */
-export const HUD_GAP = 10;
-/** How far below the pointer's tip the window starts, clearing the arrow; with the pill 14 points
- * inside the window, the pill's top sits 22 points under the tip. Mirrored in `hud.rs`. */
-export const POINTER_BELOW = 8;
+export const HUD_GAP = 0;
+/** How far below the pointer's tip the window starts; with the pill 24 points inside the window, the
+ * pill's top sits 24 points under the tip, clear of the arrow. Mirrored in `hud.rs`. */
+export const POINTER_BELOW = 0;
 /** How far above the pointer's tip the window ends when it flips up near the bottom (the pill's
- * bottom then sits 14 points above it). Mirrored in `hud.rs`. */
+ * bottom then sits 24 points above it). Mirrored in `hud.rs`. */
 export const POINTER_ABOVE = 0;
 
 /** Where a window of `size` sits to follow the pointer, as Hex's "indicator follows mouse": centered
@@ -147,8 +147,8 @@ export function processingHeight(index: number, bars = WAVE_BARS): number {
   return Math.round(BAR_MIN + (BAR_MAX * 0.45 - BAR_MIN) * wave);
 }
 
-/** Characters of live transcript the pill keeps: about one line of 13 point text in the pill. */
-export const LIVE_CHARS = 56;
+/** Characters of live transcript the pill draws: always wider than the pill, so the line can slide. */
+export const LIVE_CHARS = 160;
 /** The last three committed words, which keep a brighter ink than the older ones. */
 const RECENT_WORDS = /(?:\S+\s*){1,3}$/;
 

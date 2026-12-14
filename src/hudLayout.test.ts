@@ -21,6 +21,7 @@ import {
   silentWave,
   WAVE_BARS,
 } from "./hudLayout";
+import { PILL_HEIGHT } from "./hudMotion";
 
 const rect = (x: number, y: number, width: number, height: number) => ({ origin: { x, y }, size: { width, height } });
 
@@ -65,15 +66,15 @@ describe("hud layout", () => {
 
   test("the window follows the pointer and stays inside the visible area", () => {
     const size = { width: 360, height: 72 };
-    expect(pointerOrigin(LAPTOP, { x: 700, y: 400 }, size, 12)).toEqual({ x: 520, y: 408 });
+    expect(pointerOrigin(LAPTOP, { x: 700, y: 400 }, size, 12)).toEqual({ x: 520, y: 400 });
     // Near the bottom it flips above the pointer.
     expect(pointerOrigin(LAPTOP, { x: 700, y: 880 }, size, 12)).toEqual({ x: 520, y: 808 });
     // Near the left and right edges it slides along, never off the display.
-    expect(pointerOrigin(LAPTOP, { x: 5, y: 400 }, size, 12)).toEqual({ x: 0, y: 408 });
-    expect(pointerOrigin(LAPTOP, { x: 1510, y: 400 }, size, 12)).toEqual({ x: 1152, y: 408 });
+    expect(pointerOrigin(LAPTOP, { x: 5, y: 400 }, size, 12)).toEqual({ x: 0, y: 400 });
+    expect(pointerOrigin(LAPTOP, { x: 1510, y: 400 }, size, 12)).toEqual({ x: 1152, y: 400 });
     // Under the menu bar it stays below it.
     expect(pointerOrigin(LAPTOP, { x: 700, y: 5 }, size, 12)).toEqual({ x: 520, y: 33 });
-    expect(pointerOrigin(EXTERNAL, { x: 2000, y: -118 }, size, 12)).toEqual({ x: 1820, y: -110 });
+    expect(pointerOrigin(EXTERNAL, { x: 2000, y: -118 }, size, 12)).toEqual({ x: 1820, y: -118 });
     // No pointer: the bottom edge.
     expect(pointerOrigin(LAPTOP, null, size, 12)).toEqual(hudOrigin(LAPTOP, size, 12));
   });
@@ -134,16 +135,16 @@ describe("hud layout matches hud.rs", () => {
       const at = flipPointer({ x, y }, screens);
       return cocoa(pointerOrigin(screenAt(screens, at), at, HUD_SIZE, HUD_GAP));
     };
-    expect(HUD_SIZE).toEqual({ width: 460, height: 64 });
-    expect(cocoa(hudOrigin(COCOA_LEFT, HUD_SIZE, HUD_GAP))).toEqual({ x: -730, y: -90 });
-    expect(cocoa(hudOrigin(COCOA_LEFT, HUD_SIZE, HUD_GAP, "top"))).toEqual({ x: -730, y: 626 });
-    expect(pointerAt(-400, 350)).toEqual({ x: -630, y: 278 });
+    expect(HUD_SIZE).toEqual({ width: 600, height: 88 });
+    expect(cocoa(hudOrigin(COCOA_LEFT, HUD_SIZE, HUD_GAP))).toEqual({ x: -800, y: -100 });
+    expect(cocoa(hudOrigin(COCOA_LEFT, HUD_SIZE, HUD_GAP, "top"))).toEqual({ x: -800, y: 612 });
+    expect(pointerAt(-400, 350)).toEqual({ x: -700, y: 262 });
     expect(pointerAt(-990, -95)).toEqual({ x: -1000, y: -95 });
-    expect(pointerAt(-10, 600)).toEqual({ x: -460, y: 528 });
+    expect(pointerAt(-10, 600)).toEqual({ x: -600, y: 512 });
   });
 
   test("the pill keeps 24 points from the Dock and the menu bar", () => {
-    const pillInset = (HUD_SIZE.height - 36) / 2;
+    const pillInset = (HUD_SIZE.height - PILL_HEIGHT) / 2;
     expect(HUD_GAP + pillInset).toBe(24);
   });
 });

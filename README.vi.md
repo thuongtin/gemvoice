@@ -57,10 +57,10 @@ của bạn hoặc kèm mốc thời gian và tên người nói.
   hưởng; bấm thêm một phím bổ trợ trong lúc đang giữ sẽ hủy lượt ghi.
   Một HUD dạng viên thuốc nổi lên trên màn hình đang có con trỏ chuột, đặt ở
   Top, Bottom, Pointer hoặc tắt hẳn (Off) giống Hex; chế độ Pointer giữ HUD
-  ngay dưới con trỏ và đi theo nó. Vòng tròn rỗng báo đã nhận phím trong lúc
-  micro khởi động; khi vòng chuyển đỏ thì bắt đầu nói. Ở chế độ Live (mặc
-  định, Settings > Recording > Dictation mode) chữ hiện ngay trên viên thuốc
-  trong lúc bạn nói, chữ mới nhất ở bên phải, qua `gemini-transcribe-live-1`;
+  ngay dưới con trỏ và đi theo nó. Vòng tròn mờ báo đã nhận phím trong lúc
+  micro khởi động; khi viền teal sáng lên thì bắt đầu nói. Ở chế độ Live (mặc
+  định, Settings > Recording > Dictation mode) vòng tròn giãn thành viên thuốc
+  và chữ trượt vào từ bên phải trong lúc bạn nói, chữ mới nhất màu trắng, qua `gemini-transcribe-live-1`;
   nếu luồng trực tiếp lỗi, bản ghi được gửi sang `gemini-transcribe-1` như
   cũ. Ở chế độ Batch, sóng âm và đồng hồ chạy theo lượt ghi; buông phím trước khi micro sẵn sàng thì lượt ghi bị
   hủy và không gửi âm thanh nào. Micro luôn đóng khi không ghi, trừ khi bạn

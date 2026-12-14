@@ -1,0 +1,272 @@
+// Motion for the HUD pill, kept apart from drawing so it is unit tested headless: the live line's
+// catch-up spring, the pill's width, the glow's breathing and pulsing, and the frame loop that runs
+// them only while something moves.
+
+import { liveLine } from "./hudLayout";
+
+/** The pill's height, and the circle's diameter before any word arrives. */
+export const PILL_HEIGHT = 40;
+/** Text inset from each end of the pill. */
+export const PILL_PAD = 16;
+/** The widest the pill gets; longer lines slide left inside it. */
+export const PILL_MAX = 500;
+/** How far the left edge fades a line that slides out of the pill. */
+export const FADE_LEN = 56;
+/** Live words, in points. */
+export const TEXT_SIZE = 14;
+/** How long the line takes to catch up with new words, in milliseconds (about 99 % of the way). */
+export const CATCH_UP_MS = 180;
+/** The exit: the pill folds into a circle and fades out after the paste. */
+export const EXIT_MS = 180;
+/** The running guess's weight; committed words are regular. */
+export const WEIGHT_NEW = 600;
+export const WEIGHT_SETTLED = 400;
+/** Inks by age: the running guess, the last committed words, older ones. */
+export const INK_NEW = "#FFFFFF";
+export const INK_RECENT = "#C8CCD2";
+export const INK_OLD = "#9EA3AC";
+/** Lag past this many points jumps instead of sliding: the line never falls far behind. */
+export const MAX_LAG = PILL_MAX;
+
+/** A critically damped spring's stiffness for `CATCH_UP_MS`: e^{-wt}(1 + wt) falls under 1 % at wt = 6.64. */
+const OMEGA = 6.64 / (CATCH_UP_MS / 1000);
+
+/** Measures `text` in points in the system font at `weight` and `size`. */
+export type Measure = (text: string, weight: number, size?: number) => number;
+
+/** One exact step of a critically damped spring toward 0: stable for any `dt` (seconds), never overshoots
+ * from rest. Returns the new position and velocity. */
+export function springStep(x: number, v: number, omega: number, dt: number): [number, number] {
+  const decay = Math.exp(-omega * dt);
+  const b = v + omega * x;
+  return [(x + b * dt) * decay, (v - omega * b * dt) * decay];
+}
+
+/** A faster spring when much is still hidden, so fast speech does not leave the line behind. */
+export function catchUpOmega(lag: number): number {
+  return OMEGA * Math.min(2.5, Math.max(1, Math.sqrt(Math.abs(lag) / 120)));
+}
+
+/** One run of the line, in one weight and ink. */
+export interface Run {
+  text: string;
+  weight: number;
+  color: string;
+}
+
+/** The line's runs, oldest first: older committed words, the last few committed ones, the running guess. */
+export function inkRuns(text: string, committed: number): Run[] {
+  const line = liveLine(text, committed);
+  return [
+    { text: line.older, weight: WEIGHT_SETTLED, color: INK_OLD },
+    { text: line.recent, weight: WEIGHT_SETTLED, color: INK_RECENT },
+    { text: line.interim, weight: WEIGHT_NEW, color: INK_NEW },
+  ].filter((run) => run.text !== "");
+}
+
+/** A transcript as the engine sends it: text and how many code points are committed. */
+export interface Transcript {
+  text: string;
+  committed: number;
+}
+
+/** Where two transcripts stop agreeing, in code points: the first change of a character or of its
+ * weight (committed or not). Everything before it draws the same in both. */
+export function stablePrefix(a: Transcript, b: Transcript): number {
+  const x = Array.from(a.text);
+  const y = Array.from(b.text);
+  const n = Math.min(x.length, y.length);
+  let p = 0;
+  while (p < n && x[p] === y[p] && (p < a.committed) === (p < b.committed)) p++;
+  return p;
+}
+
+/** The width of `t` from code point `from` on, committed part regular and the rest semibold. */
+function tailWidth(t: Transcript, from: number, measure: Measure): number {
+  const chars = Array.from(t.text);
+  const cut = Math.min(chars.length, Math.max(from, t.committed));
+  const settled = chars.slice(from, cut).join("");
+  const guess = chars.slice(cut).join("");
+  return (settled ? measure(settled, WEIGHT_SETTLED) : 0) + (guess ? measure(guess, WEIGHT_NEW) : 0);
+}
+
+/** How far the line's right end moves when `a` becomes `b`: what changed after their stable prefix. */
+export function tailDelta(a: Transcript, b: Transcript, measure: Measure): number {
+  const p = stablePrefix(a, b);
+  return tailWidth(b, p, measure) - tailWidth(a, p, measure);
+}
+
+/**
+ * The live line's motion. Words are drawn right-aligned at the pill's inner right edge plus `hidden`,
+ * the part of the line still waiting past that edge. A new chunk adds its width to `hidden` (so nothing
+ * on screen moves), and a critically damped spring brings `hidden` back to 0: new letters slide in from
+ * the right edge, the pill widens around its center until it is `PILL_MAX` wide, then the line slides
+ * left. A correction of the tail moves only what follows the stable prefix.
+ */
+export class LiveMotion {
+  hidden = 0;
+  velocity = 0;
+  /** The drawn tail's width (at least the pill's inner width once the line is long). */
+  textWidth = 0;
+  private last: Transcript = { text: "", committed: 0 };
+
+  constructor(
+    private readonly measure: Measure,
+    private readonly still = false,
+  ) {}
+
+  /** Takes the engine's newest transcript. */
+  update(text: string, committed: number): void {
+    const next = { text, committed: Math.max(0, Math.floor(committed) || 0) };
+    if (next.text === this.last.text && next.committed === this.last.committed) return;
+    if (text.trim() === "") {
+      this.reset();
+      return;
+    }
+    const delta = tailDelta(this.last, next, this.measure);
+    this.last = next;
+    this.textWidth = inkRuns(text, next.committed).reduce((sum, run) => sum + this.measure(run.text, run.weight), 0);
+    this.hidden = Math.min(MAX_LAG, Math.max(-MAX_LAG, this.hidden + delta));
+    if (this.still) this.settle();
+  }
+
+  /** Moves `dtMs` on; true while it still moves. */
+  step(dtMs: number): boolean {
+    if (this.settled()) return false;
+    const dt = Math.min(Math.max(dtMs, 0), 64) / 1000;
+    [this.hidden, this.velocity] = springStep(this.hidden, this.velocity, catchUpOmega(this.hidden), dt);
+    if (Math.abs(this.hidden) < 0.2 && Math.abs(this.velocity) < 2) this.settle();
+    return !this.settled();
+  }
+
+  settled(): boolean {
+    return this.hidden === 0 && this.velocity === 0;
+  }
+
+  /** The words on screen: none, so the pill is a circle. */
+  empty(): boolean {
+    return this.textWidth === 0;
+  }
+
+  /** How much of the line is in view. */
+  shown(): number {
+    return Math.max(0, this.textWidth - this.hidden);
+  }
+
+  /** The pill's width: a circle before words, then the shown line plus padding up to `PILL_MAX`. */
+  width(): number {
+    if (this.empty()) return PILL_HEIGHT;
+    return Math.min(PILL_MAX, Math.max(PILL_HEIGHT, this.shown() + 2 * PILL_PAD));
+  }
+
+  /** How much of the line has slid past the pill's inner left edge. */
+  overflow(): number {
+    return Math.max(0, this.shown() - (PILL_MAX - 2 * PILL_PAD));
+  }
+
+  /** The left fade's length: none while the line fits, growing to `FADE_LEN` as it slides out. */
+  fade(): number {
+    const over = this.overflow();
+    return over > 0 ? Math.min(FADE_LEN, PILL_PAD + over) : 0;
+  }
+
+  reset(): void {
+    this.last = { text: "", committed: 0 };
+    this.textWidth = 0;
+    this.settle();
+  }
+
+  private settle(): void {
+    this.hidden = 0;
+    this.velocity = 0;
+  }
+}
+
+/** A width that springs to its target (the pill between states that are not live words). */
+export class WidthSpring {
+  velocity = 0;
+  constructor(public value: number) {}
+
+  /** Moves toward `target`; true while it still moves. */
+  step(target: number, dtMs: number): boolean {
+    const dt = Math.min(Math.max(dtMs, 0), 64) / 1000;
+    const [x, v] = springStep(this.value - target, this.velocity, OMEGA * 0.8, dt);
+    if (Math.abs(x) < 0.2 && Math.abs(v) < 2) {
+      this.jump(target);
+      return false;
+    }
+    this.value = target + x;
+    this.velocity = v;
+    return true;
+  }
+
+  jump(value: number): void {
+    this.value = value;
+    this.velocity = 0;
+  }
+}
+
+/** The ring's dim light while the microphone starts: the press is seen, speaking can wait. */
+export const GLOW_WAITING = 0.2;
+
+/** The glow's strength (0..1) at `nowMs`: dim while the microphone starts (`ready` false), breathing
+ * with the microphone before words, brighter while words arrive, a soft pulse while the last words are
+ * on their way, full while pasting. */
+export function glowAt(state: {
+  phase: string;
+  level: number;
+  lag: number;
+  nowMs: number;
+  still: boolean;
+  ready?: boolean;
+}): number {
+  const voiced = Math.min(1, Math.max(0, (state.level - 0.2) / 0.6));
+  if (state.phase === "pasting" || state.phase === "error") return 1;
+  if (state.phase === "recording" && state.ready === false) return GLOW_WAITING;
+  if (state.still) return 0.75;
+  if (state.phase === "transcribing") return 0.6 + 0.4 * (0.5 + 0.5 * Math.sin((2 * Math.PI * state.nowMs) / 900));
+  const breath = 0.5 + 0.5 * Math.sin((2 * Math.PI * state.nowMs) / 1600);
+  const arriving = Math.min(1, Math.abs(state.lag) / 40);
+  return Math.min(1, 0.45 + 0.2 * breath + 0.35 * Math.max(voiced, arriving));
+}
+
+/** The exit's progress (0..1) eased in: the pill folds and fades. */
+export function exitEase(elapsedMs: number): number {
+  const t = Math.min(1, Math.max(0, elapsedMs / EXIT_MS));
+  return t * t;
+}
+
+/** A `requestAnimationFrame` loop that runs while its frame callback says it moves, and not at all
+ * otherwise: no timer exists while the HUD is hidden or at rest. */
+export class FrameLoop {
+  private id: number | undefined;
+  private last: number | undefined;
+
+  constructor(
+    private readonly onFrame: (dtMs: number, nowMs: number) => boolean,
+    private readonly raf: (callback: (time: number) => void) => number = (cb) => requestAnimationFrame(cb),
+    private readonly caf: (id: number) => void = (id) => cancelAnimationFrame(id),
+  ) {}
+
+  running(): boolean {
+    return this.id !== undefined;
+  }
+
+  start(): void {
+    if (this.id !== undefined) return;
+    this.last = undefined;
+    this.id = this.raf(this.tick);
+  }
+
+  stop(): void {
+    if (this.id !== undefined) this.caf(this.id);
+    this.id = undefined;
+  }
+
+  private tick = (time: number): void => {
+    this.id = undefined;
+    const dt = this.last === undefined ? 1000 / 60 : time - this.last;
+    this.last = time;
+    if (this.onFrame(dt, time)) this.id = this.raf(this.tick);
+  };
+}
