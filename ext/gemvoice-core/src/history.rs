@@ -12,6 +12,17 @@ pub enum EntryKind {
     File,
 }
 
+/// Which API produced a transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    /// One `generateContent` request after the recording (older entries too).
+    #[default]
+    Batch,
+    /// Streamed to the Live API while recording.
+    Live,
+}
+
 /// One transcription.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -34,6 +45,8 @@ pub struct HistoryEntry {
     /// Gemini stopped at its output limit: the end of the speech is missing.
     /// Older history files lack it and read as `false`.
     pub truncated: bool,
+    /// Live or batch; older entries read as batch.
+    pub transport: Transport,
 }
 
 /// The persisted list.

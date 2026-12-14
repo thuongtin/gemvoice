@@ -26,6 +26,7 @@ use serde_json::json;
 
 use crate::debug_log;
 
+use crate::live_pcm::{LiveSink, LiveTap};
 use crate::wav::{FLOOR_DBFS, downmix_owned, peak_dbfs, rms_dbfs};
 
 /// Chunks queued between the callback and the owner thread.
@@ -242,6 +243,8 @@ pub(crate) struct Open {
     pub monitor_lost: Option<Box<dyn FnOnce() + Send>>,
     pub preflight: Box<dyn FnOnce() -> bool + Send>,
     pub reply: Box<dyn FnOnce(Result<Opened, String>) + Send>,
+    /// Live dictation: receives the audio as 16 kHz PCM while it records.
+    pub live: Option<LiveSink>,
 }
 
 pub(crate) struct Opened {
@@ -364,6 +367,7 @@ struct Active {
     sample_rate: u32,
     channels: u16,
     device: String,
+    live: Option<LiveTap>,
 }
 
 impl Active {
@@ -381,6 +385,9 @@ impl Active {
                     );
                 }
                 append_capped(&mut self.buffer, &chunk.samples, cap);
+                if let Some(live) = self.live.as_mut() {
+                    live.push(&chunk.samples);
+                }
             }
             let mut spent = chunk.samples;
             spent.clear();
@@ -435,7 +442,7 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
             Some(Command::Start(request)) => {
                 drop(active.take());
                 levels.reset();
-                let Open { device, collect, requested, cancelled, monitor_lost, preflight, reply } = request;
+                let Open { device, collect, requested, cancelled, monitor_lost, preflight, reply, live } = request;
                 let stale = || cancelled.load(Ordering::Acquire);
                 if stale() || !preflight() || stale() {
                     continue;
@@ -462,6 +469,7 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 match result {
                     Ok(mut a) => {
                         a.monitor_lost = monitor_lost;
+                        a.live = live.map(|sink| sink.bind(a.sample_rate, a.channels));
                         a.last_chunk = playing;
                         reply(Ok(Opened { device: a.device.clone(), playing }));
                         debug_log::event(
@@ -639,6 +647,7 @@ fn open_stream(
         sample_rate: stream_config.sample_rate,
         channels: stream_config.channels,
         device: name,
+        live: None,
     })
 }
 
@@ -824,6 +833,7 @@ mod tests {
             cancelled: Arc::new(AtomicBool::new(false)),
             monitor_lost: None,
             preflight: Box::new(|| true),
+            live: None,
             reply: Box::new(move |r| {
                 let _ = opened.send(r.is_ok());
             }),

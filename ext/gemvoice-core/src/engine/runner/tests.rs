@@ -95,6 +95,34 @@ fn release_and_escape_during_startup_revoke_capture_without_stop_or_transcriptio
 }
 
 #[test]
+fn live_mode_streams_the_recording_and_cancel_ends_the_worker() {
+    let mut f = Fixture::new();
+    // A refused port: the worker fails fast instead of reading the Keychain.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let config = crate::gemini::ClientConfig { base_url: format!("http://127.0.0.1:{port}"), ..Default::default() };
+    let client = Arc::new(crate::gemini::Client::new("test-key", config).unwrap());
+    *lock(&f.runner.shared.client) =
+        Some(crate::engine::CachedClient { client, secret: "test-key".into(), checked: Instant::now() });
+    lock(&f.runner.shared.data).settings.dictation_mode = DictationMode::Live;
+    let request = f.press();
+    assert!(request.live.is_some() && f.runner.live.is_some());
+    assert!(f.view().live && f.view().live_text == LiveText::default());
+    let session = f.runner.machine.session();
+    f.runner.shared.set_live_text(session, LiveText { text: "Xin".into(), committed_chars: 0 });
+    assert_eq!(f.view().live_text.text, "Xin");
+    f.runner.shared.set_live_text(session + 1, LiveText { text: "stale".into(), committed_chars: 0 });
+    assert_eq!(f.view().live_text.text, "Xin", "another session's text is dropped");
+    f.key(down(KEY_ESCAPE));
+    assert!(f.runner.live.is_none());
+    drop(request);
+    let command = f.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(command, Command::Transcribed { result, .. } if matches!(*result, Err(GeminiError::Cancelled))));
+    f.runner.shared.set_live_text(session, LiveText { text: "late".into(), committed_chars: 0 });
+    assert_eq!(f.view().phase, Phase::Idle);
+    assert_ne!(f.view().live_text.text, "late", "idle drops live text");
+}
+
+#[test]
 fn open_failure_missing_key_and_timeout_show_error_then_dismiss() {
     for cause in 0..3 {
         let mut f = Fixture::new();
@@ -201,9 +229,9 @@ fn the_error_hold_wakes_exactly_when_it_ends() {
 
 #[test]
 fn a_panicking_transcription_becomes_an_error() {
-    let result = guard_transcription(|| panic!("boom"));
+    let result = transcriber::guard(|| panic!("boom"));
     assert!(matches!(result, Err(GeminiError::Decode(_))));
-    let result = guard_transcription(|| Err(GeminiError::Timeout));
+    let result = transcriber::guard(|| Err(GeminiError::Timeout));
     assert!(matches!(result, Err(GeminiError::Timeout)));
 }
 
@@ -501,6 +529,7 @@ fn history_only_persists_the_transcript_without_insertion() {
             cost_usd: 0.0,
             segments: vec![],
             truncated: false,
+            transport: crate::history::Transport::Batch,
         }),
     );
     let command = f.commands.recv_timeout(Duration::from_secs(5)).unwrap();

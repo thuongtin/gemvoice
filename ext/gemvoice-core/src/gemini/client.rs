@@ -251,6 +251,12 @@ impl Client {
         *self.last_used.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
     }
 
+    /// Opens a Live API WebSocket to the configured base URL; the key goes
+    /// only in the upgrade request's `x-goog-api-key` header.
+    pub fn connect_live(&self, timeout: Duration) -> Result<super::live_socket::LiveSocket, GeminiError> {
+        super::live_socket::LiveSocket::connect(&self.config.base_url, &self.key, timeout)
+    }
+
     /// Transcribes in-memory audio sent inline.
     pub fn transcribe_inline(
         &self,

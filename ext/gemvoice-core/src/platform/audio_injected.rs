@@ -129,5 +129,6 @@ pub(super) fn open(clip: &Arc<Clip>, collect: bool, levels: &Arc<Levels>, reques
         sample_rate: clip.rate,
         channels: 1,
         device: "Injected test audio".into(),
+        live: None,
     }
 }

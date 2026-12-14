@@ -26,6 +26,19 @@ pub enum PasteMethod {
     CopyOnly,
 }
 
+/// How a dictation reaches Gemini.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationMode {
+    /// Streams to `gemini-transcribe-live-1` while recording; the HUD shows
+    /// the words as they arrive.
+    #[default]
+    Live,
+    /// Sends the whole recording to `gemini-transcribe-1` after release; the
+    /// HUD shows a waveform.
+    Batch,
+}
+
 /// Where the floating HUD appears, as in Hex.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -65,6 +78,7 @@ impl HudPosition {
 pub struct Settings {
     pub hotkey: Hotkey,
     pub hotkey_mode: HotkeyMode,
+    pub dictation_mode: DictationMode,
     /// Input device id (from the microphone list); `None` is the system default.
     pub microphone: Option<String>,
     pub paste_method: PasteMethod,
@@ -90,6 +104,7 @@ impl Default for Settings {
         Settings {
             hotkey: Hotkey::default(),
             hotkey_mode: HotkeyMode::Hold,
+            dictation_mode: DictationMode::Live,
             microphone: None,
             paste_method: PasteMethod::Paste,
             restore_clipboard: true,
@@ -142,6 +157,9 @@ mod tests {
         assert_eq!(settings.duck_percent, 100);
         assert_eq!(settings.hotkey, Hotkey::default());
         assert_eq!(settings.hud_position, HudPosition::Bottom);
+        assert_eq!(settings.dictation_mode, DictationMode::Live, "live is the default, older files included");
+        let batch: Settings = serde_json::from_str(r#"{"dictation_mode":"batch"}"#).unwrap();
+        assert_eq!(batch.dictation_mode, DictationMode::Batch);
     }
 
     #[test]

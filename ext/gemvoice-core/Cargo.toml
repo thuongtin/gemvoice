@@ -62,6 +62,10 @@ clap = { version = "4.6", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# Live dictation: a WebSocket over the same rustls (aws-lc-rs) stack ureq uses.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+webpki-roots = "1"
 ureq = { version = "3.5", features = ["json"] }
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]

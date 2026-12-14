@@ -9,6 +9,7 @@
 mod diag;
 mod files;
 mod runner;
+mod transcriber;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -70,6 +71,17 @@ struct View {
     message: Option<String>,
     file: FileView,
     file_cancel: Option<Arc<AtomicBool>>,
+    /// This dictation streams to the Live API.
+    live: bool,
+    live_text: LiveText,
+}
+
+/// What the Live API has heard so far in this dictation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LiveText {
+    pub text: String,
+    /// Characters at the start of `text` the server has finalized.
+    pub committed_chars: usize,
 }
 
 impl Default for View {
@@ -85,6 +97,8 @@ impl Default for View {
             message: None,
             file: FileView::default(),
             file_cancel: None,
+            live: false,
+            live_text: LiveText::default(),
         }
     }
 }
@@ -312,6 +326,16 @@ impl Shared {
         Ok(out)
     }
 
+    /// Shows live words without a version bump (the HUD's meter poll picks
+    /// them up), only while `session` is the live dictation on screen: a
+    /// late update of a cancelled session is dropped.
+    fn set_live_text(&self, session: u64, text: LiveText) {
+        let mut view = lock(&self.view);
+        if view.live && view.session == session && matches!(view.phase, Phase::Recording | Phase::Transcribing) {
+            view.live_text = text;
+        }
+    }
+
     fn record(&self, entry: HistoryEntry) {
         if let Err(e) = self.change_history(|h, limit| h.push(entry, limit)) {
             self.update_view(|v| v.message = Some(e));
@@ -325,6 +349,7 @@ pub struct Meter {
     pub elapsed_ms: u64,
     pub rms_dbfs: f32,
     pub peak_dbfs: f32,
+    pub live_text: LiveText,
 }
 
 impl View {
@@ -334,6 +359,7 @@ impl View {
             elapsed_ms: self.recording_started.map_or(0, |t| t.elapsed().as_millis() as u64),
             rms_dbfs: if live { levels.rms_dbfs() } else { crate::wav::FLOOR_DBFS },
             peak_dbfs: if live { levels.peak_dbfs() } else { crate::wav::FLOOR_DBFS },
+            live_text: self.live_text.clone(),
         }
     }
 }
@@ -346,6 +372,9 @@ pub struct Snapshot {
     pub elapsed_ms: u64,
     pub rms_dbfs: f32,
     pub peak_dbfs: f32,
+    /// The dictation on screen streams to the Live API.
+    pub live: bool,
+    pub live_text: LiveText,
     pub capturing_hotkey: bool,
     pub monitoring: bool,
     pub device: Option<String>,
@@ -483,6 +512,8 @@ impl Engine {
             elapsed_ms: meter.elapsed_ms,
             rms_dbfs: meter.rms_dbfs,
             peak_dbfs: meter.peak_dbfs,
+            live: view.live,
+            live_text: meter.live_text,
             capturing_hotkey: view.capturing_hotkey,
             monitoring: view.monitoring,
             device: view.device,
@@ -809,7 +840,8 @@ fn test_shared(recorder: &Recorder) -> Arc<Shared> {
     Arc::new(Shared {
         store: Store::new("unused"),
         data: Mutex::new(Data {
-            settings: Default::default(),
+            // Live dictation has its own tests; these drive the runner offline.
+            settings: Settings { dictation_mode: crate::settings::DictationMode::Batch, ..Default::default() },
             history: Default::default(),
             vocabulary: Default::default(),
         }),
