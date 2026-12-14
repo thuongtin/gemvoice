@@ -6,6 +6,8 @@ import {
   FrameLoop,
   GLOW_WAITING,
   glowAt,
+  hasRtl,
+  inkRuns,
   LiveMotion,
   type Measure,
   PILL_HEIGHT,
@@ -180,6 +182,28 @@ describe("live line motion", () => {
     still.update("hello there", 0);
     expect(still.settled()).toBe(true);
     expect(still.width()).toBe(11 * 7.5 + 2 * PILL_PAD);
+  });
+});
+
+describe("inks", () => {
+  test("committed words and the guess get their own runs, oldest first", () => {
+    const runs = inkRuns("một hai ba bốn năm sáu", 15);
+    expect(runs.map((run) => run.text).join("")).toBe("một hai ba bốn năm sáu");
+    expect(runs[runs.length - 1]).toEqual({ text: "năm sáu", weight: WEIGHT_NEW, color: "#FFFFFF" });
+  });
+
+  test("a right-to-left line stays one run, so the text engine keeps its reading order", () => {
+    for (const text of ["שלום עולם מה שלומך", "مرحبا بالعالم كيف حالك", "ok שלום"]) {
+      expect(hasRtl(text)).toBe(true);
+      const runs = inkRuns(text, 6);
+      expect(runs.length).toBe(1);
+      expect(runs[0].text).toBe(text);
+    }
+    expect(hasRtl("Xin chào đội ngũ")).toBe(false);
+    // The motion measures it the same way it is drawn, so the slide still lands exactly.
+    const motion = new LiveMotion(measure);
+    motion.update("שלום עולם", 4);
+    expect(motion.hidden).toBe(motion.textWidth);
   });
 });
 

@@ -54,9 +54,23 @@ export interface Run {
   color: string;
 }
 
-/** The line's runs, oldest first: older committed words, the last few committed ones, the running guess. */
+/** Hebrew, Arabic, Syriac, Thaana, N'Ko and their presentation forms: scripts read right to left. */
+const RTL = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]|\uD802[\uDC00-\uDFFF]|\uD83A[\uDD00-\uDDFF]/;
+
+/** Whether `text` has right-to-left letters. Separate runs would fix their visual order left to right,
+ * so such a line is drawn and measured as one run and the text engine lays it out in reading order. */
+export function hasRtl(text: string): boolean {
+  return RTL.test(text);
+}
+
+/** The line's runs, oldest first: older committed words, the last few committed ones, the running guess.
+ * A line with right-to-left letters is one run, in the recent ink. */
 export function inkRuns(text: string, committed: number): Run[] {
   const line = liveLine(text, committed);
+  if (hasRtl(text)) {
+    const whole = line.older + line.recent + line.interim;
+    return whole === "" ? [] : [{ text: whole, weight: WEIGHT_SETTLED, color: INK_RECENT }];
+  }
   return [
     { text: line.older, weight: WEIGHT_SETTLED, color: INK_OLD },
     { text: line.recent, weight: WEIGHT_SETTLED, color: INK_RECENT },
@@ -81,9 +95,14 @@ export function stablePrefix(a: Transcript, b: Transcript): number {
   return p;
 }
 
-/** The width of `t` from code point `from` on, committed part regular and the rest semibold. */
+/** The width of `t` from code point `from` on, committed part regular and the rest semibold (all
+ * regular on a right-to-left line, drawn as one run). */
 function tailWidth(t: Transcript, from: number, measure: Measure): number {
   const chars = Array.from(t.text);
+  if (hasRtl(t.text)) {
+    const tail = chars.slice(from).join("");
+    return tail ? measure(tail, WEIGHT_SETTLED) : 0;
+  }
   const cut = Math.min(chars.length, Math.max(from, t.committed));
   const settled = chars.slice(from, cut).join("");
   const guess = chars.slice(cut).join("");
