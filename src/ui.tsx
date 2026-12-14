@@ -2,7 +2,7 @@
 // the colors are the theme tokens of `nsh.json` (`bg-panel`, `text-ink-2`, `bg-gem`, ...). Text uses
 // the system font; corners stay small and borders are hairlines.
 
-import { Image, Text, View, type ImageAsset, type JSX } from "nsh";
+import { Image, Text, View, type ImageAsset, type JSX, type ViewRef } from "nsh";
 import { Button, Input, Switch } from "nsh/base";
 /** An SVG icon at its own size. */
 export function Icon(props: { src: ImageAsset; size?: number }) {
@@ -200,12 +200,17 @@ export function Field(props: {
   masked?: boolean;
   icon?: ImageAsset;
   testID?: string;
+  /** Return reports `onSubmit` and keeps the focus, for a field that takes one entry after another. */
+  keepFocus?: boolean;
+  ref?: (node: ViewRef) => void;
   onChange: (value: string) => void;
   onSubmit?: () => void;
 }) {
   const input = (box: string) => (
     <Input
+      ref={props.ref}
       testID={props.testID}
+      submitBehavior={props.keepFocus ? "submit" : undefined}
       value={props.value}
       placeholder={props.placeholder}
       masked={props.masked}

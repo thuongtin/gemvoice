@@ -1,6 +1,6 @@
 // Vocabulary: the custom terms sent to gemini-transcribe-1, with Hex import.
 
-import { computed, Scroll, signal, Text, View } from "nsh";
+import { computed, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { GemVoice, type Term } from "gemvoice-native";
 import { parseSpellings } from "./format";
 import { attempt, fail, inform, status, version } from "./state";
@@ -16,7 +16,11 @@ export function Vocabulary() {
     version();
     return attempt(() => GemVoice.vocabulary(query())) ?? [];
   });
+  let field: ViewRef | undefined;
+  // The field keeps the focus through Return (an nsh input blurs on submit by default) and takes it
+  // back after Add, so terms can be typed one after another.
   const add = () => {
+    field?.focus();
     const text = draft().trim();
     if (!text) return;
     if (attempt(() => GemVoice.addTerm(text)) !== undefined) draft.set("");
@@ -56,7 +60,11 @@ export function Vocabulary() {
         />
       </View>
       <View class="flex-row items-center gap-2">
-        <Field testID="vocab-new" value={draft()} placeholder="Add a term, like Kubernetes" onChange={draft.set} onSubmit={add} />
+        <Field
+          testID="vocab-new"
+          ref={(node) => (field = node)}
+          keepFocus
+          value={draft()} placeholder="Add a term, like Kubernetes" onChange={draft.set} onSubmit={add} />
         <Btn label="Add" tone="primary" disabled={draft().trim().length === 0} onPress={add} />
       </View>
       <View class="flex-row">

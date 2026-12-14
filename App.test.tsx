@@ -158,6 +158,29 @@ describe("GemVoice", () => {
     expect(app.texts()).toContain("Sounds like: gem boi, dem voice");
   });
 
+  test("vocabulary keeps the new-term field focused after Return and after Add", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-vocabulary");
+    await app.waitFor("text:Kubernetes");
+    await app.type("id:vocab-new", "Gemini");
+    await app.submit("id:vocab-new");
+    await app.waitUntil(() => (calls.addTerm ?? []).length === 1);
+    expect(app.value("id:vocab-new")).toBe("");
+    // No click: the keys go on into the field, and Return adds the next term.
+    for (const key of ["l", "i", "v", "e"]) await app.keyboard.press(key);
+    expect(app.value("id:vocab-new")).toBe("live");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => (calls.addTerm ?? []).length === 2);
+    expect(calls.addTerm).toEqual([["Gemini"], ["live"]]);
+    // Add, a click away from the field, hands the focus back to it too.
+    await app.type("id:vocab-new", "Orca");
+    await app.press("role:button[Add]");
+    await app.waitUntil(() => (calls.addTerm ?? []).length === 3);
+    for (const key of ["n", "s", "h"]) await app.keyboard.press(key);
+    expect(app.value("id:vocab-new")).toBe("nsh");
+  });
+
   test("vocabulary edits sounds-like spellings", async () => {
     const calls: Calls = {};
     const app = await launch(calls);
