@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::debug_log;
-use crate::gemini::live::{LiveTranscript, Progress, ServerEvent, audio_frame, end_frame, parse_message};
+use crate::gemini::live::{LiveTranscript, Progress, ServerEvent, audio_frame, end_frame, parse_message, setup_frame};
 use crate::gemini::live_socket::{LiveSocket, Polled};
 use crate::gemini::{Client, GeminiError};
 use crate::live_pcm::PcmQueue;
@@ -87,18 +87,20 @@ impl<T> LiveStream<T> {
         }
     }
 
-    /// Runs the session; `on_text` sees the transcript whenever its visible
-    /// text changes.
+    /// Runs the session with `vocabulary` and smart formatting on or off;
+    /// `on_text` sees the transcript whenever its visible text changes.
     pub fn run(
         &mut self,
         client: &Client,
-        setup: String,
+        vocabulary: &[String],
+        smart: bool,
         cancel: &AtomicBool,
         mut on_text: impl FnMut(&LiveTranscript),
     ) -> Result<Final, Stop> {
+        self.progress = Progress::new(smart);
         let connecting = Instant::now();
         let socket = client.connect_live(CONNECT_TIMEOUT).and_then(|mut socket| {
-            socket.send(setup)?;
+            socket.send(setup_frame(vocabulary, smart))?;
             Ok(socket)
         });
         debug_log::event(
@@ -169,13 +171,11 @@ impl<T> LiveStream<T> {
             }
             if self.progress.setup {
                 while let Some(frame) = self.queue.frame() {
-                    socket.send(audio_frame(&frame))?;
-                    self.frames += 1;
+                    self.send_audio(socket, &frame)?;
                 }
                 if self.end.is_some() && !ended {
                     if let Some(rest) = self.queue.rest() {
-                        socket.send(audio_frame(&rest))?;
-                        self.frames += 1;
+                        self.send_audio(socket, &rest)?;
                     }
                     socket.send(end_frame())?;
                     self.progress.end(Instant::now());
@@ -194,7 +194,8 @@ impl<T> LiveStream<T> {
             if self.progress.finished(now) {
                 return Ok(self.progress.since_end(now).unwrap_or_default().as_millis() as u64);
             }
-            if self.progress.since_end(now).is_some_and(|d| d >= self.final_timeout) {
+            // Audio queued while connecting is still being transcribed.
+            if self.progress.since_end(now).is_some_and(|d| d >= self.final_timeout + self.progress.hold()) {
                 return Err(Stop::Fallback("final_timeout"));
             }
             if !self.progress.setup && self.started.elapsed() >= SETUP_TIMEOUT {
@@ -204,6 +205,13 @@ impl<T> LiveStream<T> {
                 return Err(Stop::Fallback("session_limit"));
             }
         }
+    }
+
+    fn send_audio(&mut self, socket: &mut LiveSocket, pcm: &[i16]) -> Result<(), Stop> {
+        socket.send(audio_frame(pcm))?;
+        self.progress.sent(pcm.len(), Instant::now());
+        self.frames += 1;
+        Ok(())
     }
 
     fn receive(&mut self, text: &str, on_text: &mut impl FnMut(&LiveTranscript)) -> Result<(), Stop> {

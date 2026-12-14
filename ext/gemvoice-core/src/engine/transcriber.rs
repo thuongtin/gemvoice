@@ -17,7 +17,7 @@ use serde_json::json;
 use super::{Command, LiveText, Shared};
 use crate::debug_log;
 use crate::gemini::cost::{AUDIO_TOKENS_PER_SECOND, Usage};
-use crate::gemini::live::{LIVE_MODEL, LIVE_PRICING, setup_frame};
+use crate::gemini::live::{LIVE_MODEL, LIVE_PRICING};
 use crate::gemini::{GeminiError, Mode, TranscribeOptions};
 use crate::history::Transport;
 use crate::live_pcm::LiveSink;
@@ -180,9 +180,9 @@ impl Worker {
                 Stop::Fallback("missing_key")
             });
         };
-        let setup = setup_frame(&self.shared.active_terms(), self.shared.settings().smart_formatting);
+        let (terms, smart) = (self.shared.active_terms(), self.shared.settings().smart_formatting);
         let (session, shared) = (self.session, self.shared.clone());
-        let done = self.stream.run(&client, setup, &self.cancel, |transcript| {
+        let done = self.stream.run(&client, &terms, smart, &self.cancel, |transcript| {
             let text = LiveText { text: transcript.display(), committed_chars: transcript.committed_chars() };
             shared.set_live_text(session, text);
         })?;

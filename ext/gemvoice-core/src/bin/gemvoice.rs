@@ -11,13 +11,14 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
 use gemvoice_core::gemini::cost::format_usd;
-use gemvoice_core::gemini::live::{LIVE_PRICING, setup_frame};
+use gemvoice_core::gemini::live::LIVE_PRICING;
 use gemvoice_core::gemini::{Client, ClientConfig, Mode, TranscribeOptions};
 use gemvoice_core::live_pcm::LiveSink;
 use gemvoice_core::live_stream::{Input, LiveStream, Stop};
@@ -184,7 +185,6 @@ fn run_live(store: &Store, args: LiveArgs, env_key: bool) -> Result<(), String> 
     let settings = store.load_settings();
     let profile = store.load_vocabulary();
     let client = client(env_key)?;
-    let setup = setup_frame(&profile.active_terms(), settings.smart_formatting);
     let (tx, rx) = mpsc::channel();
     let pcm = tx.clone();
     let mut tap = LiveSink::new(move |chunk| {
@@ -194,9 +194,15 @@ fn run_live(store: &Store, args: LiveArgs, env_key: bool) -> Result<(), String> 
     // Feed the file at the pace of a microphone, in 25 ms pieces as the recorder does.
     let step = (info.sample_rate as usize / 40) * usize::from(info.channels);
     let audio_ms = samples.len() as u64 * 1000 / (u64::from(info.sample_rate) * u64::from(info.channels));
+    // Set once the session is over, so a failure does not wait out the file.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
     let feeder = std::thread::spawn(move || {
         let start = Instant::now();
         for (i, piece) in samples.chunks(step.max(1)).enumerate() {
+            if stopped.load(Ordering::Acquire) {
+                return;
+            }
             let floats: Vec<f32> = piece.iter().map(|&s| f32::from(s) / 32768.0).collect();
             tap.push(&floats);
             std::thread::sleep(
@@ -211,12 +217,13 @@ fn run_live(store: &Store, args: LiveArgs, env_key: bool) -> Result<(), String> 
     let started = Instant::now();
     let mut first_text_ms = None;
     let quiet = args.json;
-    let result = stream.run(&client, setup, &cancel, |transcript| {
+    let result = stream.run(&client, &profile.active_terms(), settings.smart_formatting, &cancel, |transcript| {
         first_text_ms.get_or_insert(started.elapsed().as_millis() as u64);
         if !quiet {
             eprintln!("  {}", transcript.display());
         }
     });
+    stop.store(true, Ordering::Release);
     let _ = feeder.join();
     let done = result.map_err(|stop| match stop {
         Stop::Cancelled => "cancelled".to_owned(),

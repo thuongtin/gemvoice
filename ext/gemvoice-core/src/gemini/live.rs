@@ -65,8 +65,9 @@ pub enum ServerEvent {
     SetupComplete,
     /// The running hypothesis of the current utterance.
     Interim(String),
-    /// Final text of an utterance. After the end of the audio the server
-    /// sends the whole session again, earlier utterances included.
+    /// Text the server committed when an utterance ended: the whole session
+    /// so far with `mode: SMART`, otherwise only what is new (measured live:
+    /// "Vâng." then "Vâng. Vâng." against "Vâng." twice).
     Committed(String),
     /// The server heard speech start.
     SpeechStarted,
@@ -125,16 +126,22 @@ fn live_usage(usage: &Value) -> Usage {
     Usage { prompt_tokens: count("promptTokenCount"), audio_tokens: audio, output_tokens: output }
 }
 
-/// The transcript of a session: committed utterances plus the hypothesis
-/// of the one still being spoken.
+/// The transcript of a session: the committed text plus the hypothesis of
+/// the utterance still being spoken.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LiveTranscript {
-    committed: Vec<String>,
+    committed: String,
     interim: String,
     usage: Usage,
+    /// Each commit repeats the session (`mode: SMART`) rather than adding to it.
+    cumulative: bool,
 }
 
 impl LiveTranscript {
+    pub fn new(smart: bool) -> LiveTranscript {
+        LiveTranscript { cumulative: smart, ..LiveTranscript::default() }
+    }
+
     /// Applies one event; whether the visible text changed.
     pub fn apply(&mut self, event: &ServerEvent) -> bool {
         match event {
@@ -143,14 +150,13 @@ impl LiveTranscript {
                 self.interim = text.clone();
                 changed
             }
+            ServerEvent::Committed(text) if self.cumulative => {
+                self.committed = text.trim().to_owned();
+                self.interim.clear();
+                true
+            }
             ServerEvent::Committed(text) => {
-                let text = text.trim();
-                if covers(text, &self.committed()) {
-                    self.committed.clear();
-                }
-                if !text.is_empty() {
-                    self.committed.push(text.to_owned());
-                }
+                append(&mut self.committed, text);
                 self.interim.clear();
                 true
             }
@@ -164,17 +170,19 @@ impl LiveTranscript {
 
     /// Committed text only.
     pub fn committed(&self) -> String {
-        join(self.committed.iter().map(String::as_str))
+        self.committed.clone()
     }
 
     /// Committed text followed by the current hypothesis.
     pub fn display(&self) -> String {
-        join(self.committed.iter().map(String::as_str).chain(std::iter::once(self.interim.trim())))
+        let mut text = self.committed.clone();
+        append(&mut text, &self.interim);
+        text
     }
 
     /// Number of committed characters at the start of [`Self::display`].
     pub fn committed_chars(&self) -> usize {
-        self.committed().chars().count()
+        self.committed.chars().count()
     }
 
     pub fn has_commit(&self) -> bool {
@@ -186,22 +194,35 @@ impl LiveTranscript {
     }
 }
 
-/// Whether `text` repeats everything in `committed` first (letters and
-/// digits compared without case, so re-punctuated text still matches).
-fn covers(text: &str, committed: &str) -> bool {
-    let key = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
-    let earlier = key(committed);
-    !earlier.is_empty() && key(text).starts_with(&earlier)
-}
-
-fn join<'a>(parts: impl Iterator<Item = &'a str>) -> String {
-    parts.filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
+/// Adds the text of the next utterance, which the server may start with its
+/// own space or with the punctuation that closes the previous one.
+fn append(text: &mut String, next: &str) {
+    let next = next.trim_end();
+    if text.is_empty() || next.trim_start().is_empty() {
+        text.push_str(next.trim_start());
+        return;
+    }
+    let joined = next.starts_with(|c: char| {
+        c.is_whitespace()
+            || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | '\u{2026}' | '\u{3002}' | '\u{FF0C}' | '\u{3001}')
+    });
+    if !joined {
+        text.push(' ');
+    }
+    text.push_str(next);
 }
 
 /// How long the server must stay quiet after the end of the audio before a
 /// transcript committed earlier is taken as final (speech it has not
 /// reported yet would start a new utterance within this window).
 pub const SETTLE: Duration = Duration::from_millis(300);
+
+/// Audio sent faster than real time (queued while the socket connected) is
+/// still being worked through when the end goes out. The server catches up
+/// at least this many times faster than real time (measured live: 9.5 s sent
+/// at once was transcribed 2.5 s after the end), so until `backlog / 2` has
+/// passed a commit may be one of several still to come.
+const CATCH_UP_SPEED: u32 = 2;
 
 /// Decides when a session's transcript is final.
 #[derive(Debug, Clone, Default)]
@@ -211,10 +232,19 @@ pub struct Progress {
     speaking: bool,
     ended: Option<Instant>,
     last_event: Option<Instant>,
-    committed_after_end: bool,
+    first_sent: Option<Instant>,
+    sent_samples: u64,
+    /// How long after the end the server may still be catching up.
+    hold: Duration,
+    /// A commit arrived once the server had caught up with the audio.
+    answered: bool,
 }
 
 impl Progress {
+    pub fn new(smart: bool) -> Progress {
+        Progress { transcript: LiveTranscript::new(smart), ..Progress::default() }
+    }
+
     /// Applies one event received at `now`; whether the visible text changed.
     pub fn apply(&mut self, event: &ServerEvent, now: Instant) -> bool {
         self.last_event = Some(now);
@@ -222,26 +252,48 @@ impl Progress {
             ServerEvent::SetupComplete => self.setup = true,
             ServerEvent::SpeechStarted => self.speaking = true,
             ServerEvent::SpeechEnded => self.speaking = false,
-            ServerEvent::Committed(_) if self.ended.is_some() => self.committed_after_end = true,
+            ServerEvent::Committed(_) => self.answered = self.caught_up().is_some_and(|at| now >= at),
             _ => {}
         }
         self.transcript.apply(event)
     }
 
-    /// The end of the audio was sent at `now`.
-    pub fn end(&mut self, now: Instant) {
-        self.ended.get_or_insert(now);
+    /// `samples` of 16 kHz audio were sent at `now`.
+    pub fn sent(&mut self, samples: usize, now: Instant) {
+        self.first_sent.get_or_insert(now);
+        self.sent_samples += samples as u64;
     }
 
-    /// Whether the transcript is final: the audio is over, no utterance is
-    /// open, and either the server answered the end or stayed quiet.
+    /// The end of the audio was sent at `now`.
+    pub fn end(&mut self, now: Instant) {
+        if self.ended.is_some() {
+            return;
+        }
+        self.ended = Some(now);
+        let audio = Duration::from_millis(self.sent_samples * 100 / FRAME_SAMPLES as u64);
+        let streamed = self.first_sent.map_or(Duration::ZERO, |at| now.duration_since(at));
+        self.hold = audio.saturating_sub(streamed) / CATCH_UP_SPEED;
+    }
+
+    /// How long after the end the server may still be catching up.
+    pub fn hold(&self) -> Duration {
+        self.hold
+    }
+
+    fn caught_up(&self) -> Option<Instant> {
+        self.ended.map(|at| at + self.hold)
+    }
+
+    /// Whether the transcript is final: the audio is over, the server has
+    /// caught up with it, no utterance is open, and either a commit came
+    /// since or the server stayed quiet.
     pub fn finished(&self, now: Instant) -> bool {
-        let Some(ended) = self.ended else {
+        let (Some(ended), Some(caught_up)) = (self.ended, self.caught_up()) else {
             return false;
         };
         let open = self.speaking || !self.transcript.interim.trim().is_empty();
         let quiet = self.last_event.is_none_or(|at| now.duration_since(at.max(ended)) >= SETTLE);
-        !open && (self.committed_after_end || quiet)
+        now >= caught_up && !open && (self.answered || quiet)
     }
 
     /// Time since the end of the audio.
@@ -320,8 +372,8 @@ mod tests {
     }
 
     #[test]
-    fn turns_concatenate_and_the_final_replaces_them() {
-        let mut t = LiveTranscript::default();
+    fn smart_commits_replace_the_session_text() {
+        let mut t = LiveTranscript::new(true);
         assert!(t.apply(&interim("Phần")));
         assert!(t.apply(&interim("Phần một,")));
         assert!(!t.apply(&interim("Phần một,")));
@@ -331,22 +383,54 @@ mod tests {
         t.apply(&interim(" Phần hai,"));
         assert_eq!(t.display(), "Phần một: deploy. Phần hai,");
         assert_eq!(t.committed_chars(), "Phần một: deploy.".chars().count());
-        t.apply(&committed("Phần hai: review."));
+        t.apply(&committed("Phần một: deploy. Phần hai: review."));
         assert_eq!(t.committed(), "Phần một: deploy. Phần hai: review.");
-        // After the end of the audio the server re-sends the whole session.
-        t.apply(&committed("Phần một, deploy. Phần hai, review PR."));
-        assert_eq!(t.committed(), "Phần một, deploy. Phần hai, review PR.");
+        assert_eq!(t.display(), t.committed());
         assert!(t.has_commit());
         t.apply(&ServerEvent::Usage(Usage { prompt_tokens: 5, audio_tokens: 5, output_tokens: 2 }));
         assert_eq!(t.usage().output_tokens, 2);
     }
 
     #[test]
+    fn verbatim_commits_add_each_utterance() {
+        let mut t = LiveTranscript::new(false);
+        t.apply(&committed("Phần 1 employment production"));
+        t.apply(&interim(". Phần 2"));
+        assert_eq!(t.display(), "Phần 1 employment production. Phần 2");
+        t.apply(&committed(". Phần 2 review to request rồi họp."));
+        assert_eq!(t.committed(), "Phần 1 employment production. Phần 2 review to request rồi họp.");
+        t.apply(&committed(" ba"));
+        t.apply(&committed("bốn"));
+        t.apply(&committed(""));
+        assert_eq!(t.committed(), "Phần 1 employment production. Phần 2 review to request rồi họp. ba bốn");
+    }
+
+    #[test]
+    fn a_phrase_said_twice_stays_twice() {
+        let mut smart = LiveTranscript::new(true);
+        smart.apply(&committed("Vâng."));
+        smart.apply(&committed("Vâng. Vâng."));
+        assert_eq!(smart.committed(), "Vâng. Vâng.");
+        let mut verbatim = LiveTranscript::new(false);
+        verbatim.apply(&committed("Vâng."));
+        verbatim.apply(&committed("Vâng."));
+        assert_eq!(verbatim.committed(), "Vâng. Vâng.");
+    }
+
+    /// Sends `ms` of audio in real time from `from`, in 100 ms frames.
+    fn stream_audio(p: &mut Progress, from: Instant, ms: u64) {
+        for i in 0..ms / 100 {
+            p.sent(FRAME_SAMPLES, from + Duration::from_millis(i * 100));
+        }
+    }
+
+    #[test]
     fn a_session_is_final_only_after_the_end_and_a_closed_utterance() {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
-        let mut p = Progress::default();
+        let mut p = Progress::new(true);
         p.apply(&ServerEvent::SetupComplete, ms(0));
+        stream_audio(&mut p, ms(0), 1000);
         assert!(p.setup && !p.finished(ms(5000)));
         p.apply(&ServerEvent::SpeechStarted, ms(100));
         p.apply(&interim("Xin chào"), ms(200));
@@ -363,11 +447,35 @@ mod tests {
     fn a_transcript_committed_before_the_end_settles_after_silence() {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
-        let mut p = Progress::default();
+        let mut p = Progress::new(true);
+        stream_audio(&mut p, ms(0), 1000);
         p.apply(&committed("Xin chào."), ms(500));
         p.end(ms(1000));
         assert!(!p.finished(ms(1000 + SETTLE.as_millis() as u64 - 1)));
         assert!(p.finished(ms(1000 + SETTLE.as_millis() as u64)));
+    }
+
+    #[test]
+    fn audio_sent_at_once_waits_for_the_server_to_catch_up() {
+        // As measured: 9.5 s sent in one burst; the first turn's commit
+        // comes 1 s after the end, the second 2.5 s after it.
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut p = Progress::new(true);
+        p.apply(&ServerEvent::SetupComplete, ms(0));
+        (0..95).for_each(|_| p.sent(FRAME_SAMPLES, ms(10)));
+        p.end(ms(10));
+        assert_eq!(p.hold(), Duration::from_millis(4750));
+        p.apply(&ServerEvent::SpeechStarted, ms(50));
+        p.apply(&committed("Phần một."), ms(1010));
+        p.apply(&ServerEvent::SpeechEnded, ms(1010));
+        assert!(!p.finished(ms(1300)), "more turns may still come");
+        p.apply(&ServerEvent::SpeechStarted, ms(1210));
+        p.apply(&committed("Phần một. Phần hai."), ms(2460));
+        p.apply(&ServerEvent::SpeechEnded, ms(2460));
+        assert!(!p.finished(ms(4000)));
+        assert!(p.finished(ms(4760)), "quiet once caught up");
+        assert_eq!(p.transcript.committed(), "Phần một. Phần hai.");
     }
 
     #[test]
