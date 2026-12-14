@@ -127,7 +127,7 @@ function AudioCard() {
           { value: "live", label: "Live (real-time HUD)" },
           { value: "batch", label: "Batch (compact waveform)" },
         ]}
-        value={p()?.dictationMode}
+        value={p()?.dictationMode ?? "batch"}
         onChange={(mode) => updatePrefs({ dictationMode: mode })}
       />
       <Text class="text-xs leading-normal text-ink-3">

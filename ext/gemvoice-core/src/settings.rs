@@ -33,10 +33,11 @@ pub enum PasteMethod {
 pub enum DictationMode {
     /// Streams to `gemini-transcribe-live-1` while recording; the HUD shows
     /// the words as they arrive.
-    #[default]
     Live,
     /// Sends the whole recording to `gemini-transcribe-1` after release; the
-    /// HUD shows a waveform.
+    /// HUD shows a waveform. The default: a file without the field gets it,
+    /// a saved `live` stays.
+    #[default]
     Batch,
 }
 
@@ -105,7 +106,7 @@ impl Default for Settings {
         Settings {
             hotkey: Hotkey::default(),
             hotkey_mode: HotkeyMode::Hold,
-            dictation_mode: DictationMode::Live,
+            dictation_mode: DictationMode::Batch,
             microphone: None,
             paste_method: PasteMethod::Paste,
             restore_clipboard: true,
@@ -163,9 +164,10 @@ mod tests {
         assert_eq!(settings.duck_percent, 100);
         assert_eq!(settings.hotkey, Hotkey::default());
         assert_eq!(settings.hud_position, HudPosition::Bottom);
-        assert_eq!(settings.dictation_mode, DictationMode::Live, "live is the default, older files included");
-        let batch: Settings = serde_json::from_str(r#"{"dictation_mode":"batch"}"#).unwrap();
-        assert_eq!(batch.dictation_mode, DictationMode::Batch);
+        assert_eq!(settings.dictation_mode, DictationMode::Batch, "batch is the default, older files included");
+        assert_eq!(Settings::default().dictation_mode, DictationMode::Batch);
+        let live: Settings = serde_json::from_str(r#"{"dictation_mode":"live"}"#).unwrap();
+        assert_eq!(live.normalized().dictation_mode, DictationMode::Live, "a saved live is kept");
     }
 
     #[test]

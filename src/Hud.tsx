@@ -41,7 +41,7 @@ function restingView(): PillView {
     wave: silentWave(),
     elapsedMs: 0,
     error: null,
-    live: prefs()?.dictationMode !== "batch",
+    live: prefs()?.dictationMode === "live",
     liveText: "",
     liveCommitted: 0,
   };

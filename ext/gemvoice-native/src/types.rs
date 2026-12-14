@@ -530,10 +530,10 @@ mod tests {
         prefs.paste_method = "copy_only".into();
         prefs.duck_percent = 250;
         prefs.hud_position = "top".into();
-        assert_eq!(prefs.dictation_mode, "live");
-        prefs.dictation_mode = "batch".into();
+        assert_eq!(prefs.dictation_mode, "batch");
+        prefs.dictation_mode = "live".into();
         let out = prefs.apply(&base).unwrap();
-        assert_eq!(out.dictation_mode, DictationMode::Batch);
+        assert_eq!(out.dictation_mode, DictationMode::Live);
         assert_eq!(out.hud_position, HudPosition::Top);
         assert_eq!(out.hotkey, base.hotkey);
         assert_eq!(out.hotkey_mode, HotkeyMode::Toggle);
