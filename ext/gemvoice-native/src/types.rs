@@ -2,10 +2,10 @@
 //! types so the boundary stays typed in `.nsh/types`.
 
 use gemvoice_core::engine::{FileResult, FileView, KeyStatus, Snapshot};
-use gemvoice_core::history::{EntryKind, HistoryEntry};
+use gemvoice_core::history::{EntryKind, HistoryEntry, Transport};
 use gemvoice_core::platform::audio::MicInfo;
 use gemvoice_core::platform::permissions::{Access, Permissions};
-use gemvoice_core::settings::{HotkeyMode, HudPosition, PasteMethod, Settings};
+use gemvoice_core::settings::{DictationMode, HotkeyMode, HudPosition, PasteMethod, Settings};
 use gemvoice_core::vocab::{ImportSummary, VocabEntry, VocabSource};
 use gemvoice_core::wav::FLOOR_DBFS;
 use nsh_core::prelude::*;
@@ -41,6 +41,8 @@ pub struct Entry {
     pub source_name: Option<String>,
     /// True when the model stopped before the end of the audio.
     pub truncated: bool,
+    /// `live` (streamed while speaking) or `batch`.
+    pub transport: String,
 }
 
 impl From<&HistoryEntry> for Entry {
@@ -64,6 +66,11 @@ impl From<&HistoryEntry> for Entry {
             language_code: e.language_code.clone(),
             source_name: e.source_name.clone(),
             truncated: e.truncated,
+            transport: match e.transport {
+                Transport::Live => "live",
+                Transport::Batch => "batch",
+            }
+            .into(),
         }
     }
 }
@@ -168,6 +175,12 @@ pub struct Status {
     pub capturing_hotkey: bool,
     /// The meter listens to the microphone outside a recording.
     pub monitoring: bool,
+    /// This dictation streams to the live model and the pill shows its words.
+    pub live: bool,
+    /// The live transcript so far: committed words, then the running guess.
+    pub live_text: String,
+    /// How many characters at the start of `live_text` are committed.
+    pub live_committed: u32,
     /// Name of the input device in use.
     pub device: Option<String>,
     /// The last error, shown until dismissed or the next recording.
@@ -205,6 +218,9 @@ impl Default for Status {
             level: 0.0,
             capturing_hotkey: false,
             monitoring: false,
+            live: false,
+            live_text: String::new(),
+            live_committed: 0,
             device: None,
             error: None,
             message: None,
@@ -251,6 +267,9 @@ impl From<&Snapshot> for Status {
             level: meter_level(s.rms_dbfs),
             capturing_hotkey: s.capturing_hotkey,
             monitoring: s.monitoring,
+            live: s.live,
+            live_text: s.live_text.text.clone(),
+            live_committed: count(s.live_text.committed_chars),
             device: s.device.clone(),
             error: s.error.clone(),
             message: s.message.clone(),
@@ -333,6 +352,8 @@ impl From<ImportSummary> for ImportReport {
 pub struct Prefs {
     /// `hold` or `toggle`.
     pub hotkey_mode: String,
+    /// `live` (words on the HUD while speaking) or `batch`.
+    pub dictation_mode: String,
     /// Input device id; `null` follows the system default.
     pub microphone: Option<String>,
     /// `paste` or `copy_only`.
@@ -367,6 +388,11 @@ impl From<&Settings> for Prefs {
                 HotkeyMode::Toggle => "toggle",
             }
             .into(),
+            dictation_mode: match s.dictation_mode {
+                DictationMode::Live => "live",
+                DictationMode::Batch => "batch",
+            }
+            .into(),
             microphone: s.microphone.clone(),
             paste_method: match s.paste_method {
                 PasteMethod::Paste => "paste",
@@ -395,6 +421,11 @@ impl Prefs {
             "hold" => HotkeyMode::Hold,
             "toggle" => HotkeyMode::Toggle,
             other => return Err(format!("Unknown hotkey mode {other}")),
+        };
+        out.dictation_mode = match self.dictation_mode.as_str() {
+            "live" => DictationMode::Live,
+            "batch" => DictationMode::Batch,
+            other => return Err(format!("Unknown dictation mode {other}")),
         };
         out.paste_method = match self.paste_method.as_str() {
             "paste" => PasteMethod::Paste,
@@ -499,7 +530,10 @@ mod tests {
         prefs.paste_method = "copy_only".into();
         prefs.duck_percent = 250;
         prefs.hud_position = "top".into();
+        assert_eq!(prefs.dictation_mode, "live");
+        prefs.dictation_mode = "batch".into();
         let out = prefs.apply(&base).unwrap();
+        assert_eq!(out.dictation_mode, DictationMode::Batch);
         assert_eq!(out.hud_position, HudPosition::Top);
         assert_eq!(out.hotkey, base.hotkey);
         assert_eq!(out.hotkey_mode, HotkeyMode::Toggle);
@@ -515,6 +549,9 @@ mod tests {
         assert!(prefs.apply(&base).is_err());
         let mut prefs = Prefs::from(&base);
         prefs.hud_position = "left".into();
+        assert!(prefs.apply(&base).is_err());
+        let mut prefs = Prefs::from(&base);
+        prefs.dictation_mode = "fast".into();
         assert!(prefs.apply(&base).is_err());
     }
 }

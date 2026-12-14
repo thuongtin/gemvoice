@@ -69,11 +69,18 @@ export function hudOrigin(
   return { x, y: Math.round(area.origin.y + area.size.height - size.height - gap) };
 }
 
-/** How far below the pointer's tip the window starts, clearing the arrow; with the pill 10 points
- * inside the window, the pill's top sits 22 points under the tip. */
-export const POINTER_BELOW = 12;
-/** How far above the pointer's tip the window ends when it flips up near the bottom. */
-export const POINTER_ABOVE = 4;
+/** The HUD window: larger than the pill (36 points tall, at most about 400 wide with live words) so
+ * its shadow and glow have room. `hud.rs` places the first frame from the panel's own size. */
+export const HUD_SIZE = { width: 460, height: 64 };
+/** Window gap inside the visible area's edge; with the 36 point pill centered in the 64 point window,
+ * the pill sits 24 points above the Dock or below the menu bar, like Hex's HUD. Mirrored in `hud.rs`. */
+export const HUD_GAP = 10;
+/** How far below the pointer's tip the window starts, clearing the arrow; with the pill 14 points
+ * inside the window, the pill's top sits 22 points under the tip. Mirrored in `hud.rs`. */
+export const POINTER_BELOW = 8;
+/** How far above the pointer's tip the window ends when it flips up near the bottom (the pill's
+ * bottom then sits 14 points above it). Mirrored in `hud.rs`. */
+export const POINTER_ABOVE = 0;
 
 /** Where a window of `size` sits to follow the pointer, as Hex's "indicator follows mouse": centered
  * under the pointer, above it when there is no room below, and kept inside the visible area. Without
@@ -138,4 +145,44 @@ export function barOpacity(index: number, bars = WAVE_BARS): number {
 export function processingHeight(index: number, bars = WAVE_BARS): number {
   const wave = 0.5 + 0.5 * Math.sin((2 * Math.PI * 2 * index) / bars - Math.PI / 2);
   return Math.round(BAR_MIN + (BAR_MAX * 0.45 - BAR_MIN) * wave);
+}
+
+/** Characters of live transcript the pill keeps: about one line of 13 point text in the pill. */
+export const LIVE_CHARS = 56;
+/** The last three committed words, which keep a brighter ink than the older ones. */
+const RECENT_WORDS = /(?:\S+\s*){1,3}$/;
+
+/** The tail of a live transcript the pill shows, in three inks: older committed words (dimmest),
+ * the last few committed words, and the running guess the model may still revise (brightest). */
+export interface LiveLine {
+  older: string;
+  recent: string;
+  interim: string;
+  /** Words before `older` were left out, so the left edge fades. */
+  clipped: boolean;
+}
+
+/** The newest `maxChars` characters of `text` (whose first `committedChars` characters, counted in
+ * code points as the engine counts them, are committed), starting at a word when one starts in that
+ * window, split by ink. Older words leave on the left as new ones arrive on the right. */
+export function liveLine(text: string, committedChars: number, maxChars = LIVE_CHARS): LiveLine {
+  const chars = Array.from(text);
+  const committed = Math.min(chars.length, Math.max(0, Math.floor(committedChars) || 0));
+  const space = (c: string | undefined) => c !== undefined && /\s/.test(c);
+  let start = Math.max(0, chars.length - Math.max(1, maxChars));
+  if (start > 0) {
+    let word = start;
+    while (word < chars.length && !space(chars[word - 1])) word++;
+    if (word < chars.length) start = word;
+  }
+  while (start < chars.length && space(chars[start])) start++;
+  const cut = Math.max(start, committed);
+  const settled = chars.slice(start, cut).join("");
+  const recent = RECENT_WORDS.exec(settled)?.[0] ?? "";
+  return {
+    older: settled.slice(0, settled.length - recent.length),
+    recent,
+    interim: chars.slice(cut).join(""),
+    clipped: chars.slice(0, start).some((c) => !space(c)),
+  };
 }

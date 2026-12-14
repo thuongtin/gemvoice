@@ -15,10 +15,12 @@ const ENTRY = {
   languageCode: "en",
   sourceName: null,
   truncated: false,
+  transport: "live",
 };
 
 const PREFS = {
   hotkeyMode: "hold",
+  dictationMode: "live",
   microphone: null,
   pasteMethod: "paste",
   restoreClipboard: true,
@@ -121,6 +123,7 @@ describe("GemVoice", () => {
     await app.press("id:nav-history");
     await app.waitFor("text:Deploy the Kubernetes cluster tomorrow");
     expect(app.texts()).toContain("Dictation");
+    expect(app.texts()).toContain("Live");
     expect(calls.copy ?? []).toEqual([]);
     await app.press("role:button[Copy]");
     await app.waitUntil(() => (calls.copy ?? []).length === 1);
@@ -178,6 +181,17 @@ describe("GemVoice", () => {
     await app.press("role:button[Copy only]");
     await app.waitUntil(() => (calls.savePrefs ?? []).length === 1);
     expect(calls.savePrefs[0]).toEqual([{ ...PREFS, pasteMethod: "copy_only" }]);
+  });
+
+  test("settings switches dictation between Live and Batch", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-settings");
+    await app.waitFor("text:Dictation mode");
+    expect(app.texts()).toContain("Live (real-time HUD)");
+    await app.press("role:button[Batch (compact waveform)]");
+    await app.waitUntil(() => (calls.savePrefs ?? []).length === 1);
+    expect(calls.savePrefs[0]).toEqual([{ ...PREFS, dictationMode: "batch" }]);
   });
 
   test("settings moves the recording pill like Hex", async () => {

@@ -57,6 +57,11 @@ fn present(mtm: MainThreadMarker) {
     }
 }
 
+/// `HUD_GAP`, `POINTER_BELOW` and `POINTER_ABOVE` of hudLayout.ts.
+const GAP: f64 = 10.0;
+const POINTER_BELOW: f64 = 8.0;
+const POINTER_ABOVE: f64 = 0.0;
+
 // Same geometry as hudLayout.ts, here in Cocoa coordinates (y up).
 // Subsequent moves follow the pointer in Hud.tsx, not a native timer.
 fn origin(position: HudPosition, r: NSRect, p: NSPoint, size: NSSize) -> NSPoint {
@@ -64,13 +69,13 @@ fn origin(position: HudPosition, r: NSRect, p: NSPoint, size: NSSize) -> NSPoint
     let top = r.origin.y + r.size.height - size.height;
     let (x, y) = match position {
         HudPosition::Pointer => {
-            let below = p.y - 12.0 - size.height;
-            let y = if below >= r.origin.y { below } else { p.y + 4.0 };
+            let below = p.y - POINTER_BELOW - size.height;
+            let y = if below >= r.origin.y { below } else { p.y + POINTER_ABOVE };
             let right = r.origin.x + r.size.width - size.width;
             ((p.x - size.width / 2.0).min(right).max(r.origin.x), y.min(top).max(r.origin.y))
         }
-        HudPosition::Top => (center, top - 14.0),
-        _ => (center, r.origin.y + 14.0),
+        HudPosition::Top => (center, top - GAP),
+        _ => (center, r.origin.y + GAP),
     };
     NSPoint::new(x.round(), y.round())
 }
@@ -80,14 +85,15 @@ mod tests {
     use super::*;
 
     #[test]
+    // hudLayout.test.ts checks the same cases in top-left coordinates.
     fn cocoa_placement_matches_the_overlay_on_a_secondary_display() {
         let r = NSRect::new(NSPoint::new(-1000., -100.), NSSize::new(1000., 800.));
-        let size = NSSize::new(320., 56.);
+        let size = NSSize::new(460., 64.);
         let at = |position, x, y| origin(position, r, NSPoint::new(x, y), size);
-        assert_eq!(at(HudPosition::Bottom, -1., 0.), NSPoint::new(-660., -86.));
-        assert_eq!(at(HudPosition::Top, -1., 0.), NSPoint::new(-660., 630.));
-        assert_eq!(at(HudPosition::Pointer, -400., 350.), NSPoint::new(-560., 282.));
-        assert_eq!(at(HudPosition::Pointer, -990., -95.), NSPoint::new(-1000., -91.));
-        assert_eq!(at(HudPosition::Pointer, -10., 600.), NSPoint::new(-320., 532.));
+        assert_eq!(at(HudPosition::Bottom, -1., 0.), NSPoint::new(-730., -90.));
+        assert_eq!(at(HudPosition::Top, -1., 0.), NSPoint::new(-730., 626.));
+        assert_eq!(at(HudPosition::Pointer, -400., 350.), NSPoint::new(-630., 278.));
+        assert_eq!(at(HudPosition::Pointer, -990., -95.), NSPoint::new(-1000., -95.));
+        assert_eq!(at(HudPosition::Pointer, -10., 600.), NSPoint::new(-460., 528.));
     }
 }

@@ -7,6 +7,8 @@ import { GemVoice } from "gemvoice-native";
 import { HudPill } from "./HudPill";
 import {
   flipPointer,
+  HUD_GAP,
+  HUD_SIZE,
   hudOrigin,
   hudVisible,
   PANEL_BARS,
@@ -20,11 +22,6 @@ import {
 } from "./hudLayout";
 import { status } from "./state";
 
-/** The window is larger than the pill so its shadow has room. */
-const SIZE = { width: 320, height: 56 };
-/** Window gap inside the visible area's edge; with the 36 point pill centered in the window, the pill
- * sits 24 points above the Dock or below the menu bar, like Hex's HUD. */
-const GAP = 14;
 /** How often the pill catches up with the pointer, in milliseconds (about 30 frames a second). */
 const FOLLOW_MS = 33;
 
@@ -46,8 +43,8 @@ function pointer(screens: Screen[]): { x: number; y: number } | null {
 /** Where the window goes for `position` with the pointer at `at`, on the display under it. */
 function originFor(position: string, screens: Screen[], at: Point | null): Point {
   const screen = screenAt(screens, at);
-  if (position === "pointer") return pointerOrigin(screen, at, SIZE, GAP);
-  return hudOrigin(screen, SIZE, GAP, position === "top" ? "top" : "bottom");
+  if (position === "pointer") return pointerOrigin(screen, at, HUD_SIZE, HUD_GAP);
+  return hudOrigin(screen, HUD_SIZE, HUD_GAP, position === "top" ? "top" : "bottom");
 }
 
 /** The rolling input levels, oldest first: kept while recording or testing the microphone, for
@@ -108,7 +105,7 @@ export function Hud() {
       shadow={false}
       focusable={false}
       activate={false}
-      defaultSize={SIZE}
+      defaultSize={HUD_SIZE}
       ref={(node: WindowRef) => win.set(node)}
     >
       <View class="flex-1 items-center justify-center">
@@ -120,6 +117,8 @@ export function Hud() {
           wave={shown() ? wave().slice(-WAVE_BARS) : silentWave()}
           elapsedMs={shown() ? status().elapsedMs : 0}
           error={status().error ?? null}
+          liveText={shown() && status().live ? status().liveText : ""}
+          liveCommitted={status().liveCommitted}
         />
       </View>
     </Window>

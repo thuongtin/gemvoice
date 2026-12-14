@@ -1,9 +1,10 @@
-// The HUD's pill, in the Quiet Graphite look: a live teal waveform while recording, a spinner while the
-// transcript is on its way, a check while pasting and short failure notices. It takes plain props (no native calls), so previews and tests can draw it.
+// The HUD's pill, in the Quiet Graphite look: a live teal waveform while recording (or, in Live mode,
+// the words as they are heard, sliding left), a spinner while the transcript is on its way, a check while
+// pasting and short failure notices. It takes plain props (no native calls), so previews and tests can draw it.
 
 import { Text, View } from "nsh";
 import { clock } from "./format";
-import { barHeight, barOpacity, processingHeight, WAVE_BARS } from "./hudLayout";
+import { barHeight, barOpacity, liveLine, processingHeight, WAVE_BARS } from "./hudLayout";
 import { ICONS } from "./icons";
 import { Icon } from "./ui";
 
@@ -17,19 +18,34 @@ export interface HudPillProps {
   wave: number[];
   elapsedMs: number;
   error: string | null;
+  /** The live transcript so far (Live mode), committed words first; empty before the first word. */
+  liveText: string;
+  /** How many characters (code points) at the start of `liveText` are committed. */
+  liveCommitted: number;
 }
 
 export function HudPill(props: HudPillProps) {
   return (
     <View
       class={`h-9 flex-row items-center gap-2 rounded-full border bg-hud px-3 ${
-        props.phase === "error" ? "border-amber-line" : "border-pick"
+        props.phase === "error" ? "border-amber-line" : words(props) ? "border-gem/30" : "border-pick"
       }`}
-      style={{ boxShadow: [{ x: 0, y: 4, blur: 10, color: "#00000066" }] }}
+      style={{
+        boxShadow: [
+          { x: 0, y: 4, blur: 10, color: "#00000066" },
+          // A faint teal glow while words come in.
+          { x: 0, y: 0, blur: 12, color: words(props) ? "#3CC8B426" : "#00000000" },
+        ],
+      }}
     >
       {props.phase === "error" ? <Failure text={props.error ?? ""} /> : <Live {...props} />}
     </View>
   );
+}
+
+/** Live words are on the pill: recording or transcribing with some text heard. */
+function words(props: HudPillProps): boolean {
+  return (props.phase === "recording" || props.phase === "transcribing") && props.liveText.trim() !== "";
 }
 
 /** Recording, transcribing or pasting. */
@@ -37,7 +53,12 @@ function Live(props: HudPillProps) {
   const recording = () => props.phase === "recording";
   return (
     <>
-      {props.phase === "pasting" ? (
+      {words(props) ? (
+        <>
+          {recording() ? <RecordingDot /> : <Spinner />}
+          <Words text={props.liveText} committed={props.liveCommitted} />
+        </>
+      ) : props.phase === "pasting" ? (
         <>
           <View class="h-4 w-4 items-center justify-center rounded-full bg-gem">
             <Icon src={ICONS.check} size={10} />
@@ -58,6 +79,31 @@ function Live(props: HudPillProps) {
         </>
       )}
     </>
+  );
+}
+
+/** The newest words on one right-aligned line: the running guess bold and bright, committed words in
+ * softer inks, older words leaving on the left under a fade into the pill. The text keeps its place
+ * from recording to transcribing, so the pill does not flicker when the key is released. */
+function Words(props: { text: string; committed: number }) {
+  const line = () => liveLine(props.text, props.committed);
+  return (
+    <View class="max-w-[352px] flex-row justify-end overflow-hidden">
+      <Text
+        class="line-clamp-1 text-[13px] text-ink-2"
+        style={{ textOverflow: "ellipsis-start" }}
+      >
+        {line().older}
+        <Text class="text-ink-soft">{line().recent}</Text>
+        <Text class="font-semibold text-ink">{line().interim}</Text>
+      </Text>
+      {line().clipped ? (
+        <View
+          class="absolute bottom-0 left-0 top-0 w-10"
+          style={{ backgroundImage: "linear-gradient(to right, #1C1D21, #1C1D2100)" }}
+        />
+      ) : null}
+    </View>
   );
 }
 
