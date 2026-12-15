@@ -41,7 +41,8 @@ pub struct HudFeedback {
 
 #[derive(Debug, Clone, JsObject)]
 pub struct HistoryHealth {
-    pub revision: f64,
+    pub accepted_revision: f64,
+    pub durable_revision: f64,
     pub failed: bool,
 }
 
@@ -84,23 +85,11 @@ static SHOW_REQUESTS: LazyLock<(async_channel::Sender<()>, async_channel::Receiv
 static QUIT_REQUESTS: LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
     LazyLock::new(|| async_channel::bounded(1));
 
-/// How long a quit request waits for the window's own quit before the
-/// engine is stopped here and the process ends (the installer waits 10 s).
-#[cfg(windows)]
-const QUIT_FALLBACK: Duration = Duration::from_secs(5);
-
-/// A quit request from the installer: the window quits as the tray's Quit
-/// does; should it not within [`QUIT_FALLBACK`] (a busy or hung UI), the
-/// engine is stopped here (microphone closed, ducked volume back) and the
-/// process ends, so the installer never needs to kill it.
+/// An installer request follows the same flush gate as the tray. If the
+/// process remains open, the installer times out instead of forcing exit.
 #[cfg(windows)]
 fn quit_requested() {
     let _ = QUIT_REQUESTS.0.try_send(());
-    gemvoice_core::platform::instance::quit_later(QUIT_FALLBACK, || {
-        if let Some(engine) = ENGINE.get() {
-            engine.shutdown(TERMINATE_LIMIT);
-        }
-    });
 }
 
 /// One GemVoice per user and session (Windows): a later launch of the app
@@ -332,6 +321,11 @@ impl GemVoice {
         global::<HudFeedback>()
     }
 
+    /// Flushes and seals History before an ordinary quit. This can wait on disk.
+    pub async fn prepare_history_quit() -> Result<(), String> {
+        off_main(|| engine().prepare_history_quit()).await?
+    }
+
     /// Stops the engine before the app quits: ducked volume comes back and
     /// the microphone closes. nsh waits 200 ms for quit listeners, so this
     /// waits a little less. A static engine is never dropped, so without
@@ -410,8 +404,8 @@ impl GemVoice {
 
     /// A sticky, separate save indicator: a paste result cannot overwrite it.
     pub fn history_health() -> HistoryHealth {
-        let (revision, failed) = engine().history_status();
-        HistoryHealth { revision: revision as f64, failed }
+        let (accepted, durable, failed) = engine().history_status();
+        HistoryHealth { accepted_revision: accepted as f64, durable_revision: durable as f64, failed }
     }
 
     /// Three earlier Home entries without transferring the entire history.
@@ -420,13 +414,13 @@ impl GemVoice {
     }
 
     /// Deletes one history entry.
-    pub fn delete_entry(id: String) -> Result<bool, String> {
-        engine().delete_history(&id)
+    pub async fn delete_entry(id: String) -> Result<bool, String> {
+        off_main(move || engine().delete_history(&id)).await?
     }
 
     /// Deletes the whole history.
-    pub fn clear_history() -> Result<(), String> {
-        engine().clear_history()
+    pub async fn clear_history() -> Result<(), String> {
+        off_main(|| engine().clear_history()).await?
     }
 
     /// Puts `text` on the clipboard; whether it worked.

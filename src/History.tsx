@@ -6,7 +6,7 @@ import { GemVoice, type Entry } from "gemvoice-native";
 import { dayKey, dayLabel, duration, groupBy, timeOfDay, usd } from "./format";
 import { ICONS } from "./icons";
 import { IS_WINDOWS } from "./platformText";
-import { attempt, copyText, inform, status, version } from "./state";
+import { attempt, copyText, fail, historyHealth, inform, status } from "./state";
 import { Badge, Btn, Field, Heading, IconBtn, Segmented } from "./ui";
 
 const PAGE_SIZE = 50;
@@ -18,11 +18,21 @@ export function History() {
   const kind = signal<Kind>("all");
   const confirming = signal(false);
   const limit = signal(PAGE_SIZE);
-  const health = computed(() => {
-    version();
-    return GemVoice.historyHealth();
-  });
-  const revision = computed(() => health().revision);
+  const deleting = signal(false);
+  const revision = computed(() => historyHealth().acceptedRevision);
+  const clearAll = async () => {
+    if (deleting()) return;
+    deleting.set(true);
+    try {
+      await GemVoice.clearHistory();
+      confirming.set(false);
+      inform("History cleared");
+    } catch (error) {
+      fail(error);
+    } finally {
+      deleting.set(false);
+    }
+  };
   const found = computed(() => {
     revision();
     return attempt(() => GemVoice.historyPage(query(), kind(), limit() + 1)) ?? [];
@@ -44,15 +54,10 @@ export function History() {
               <Btn
                 label="Delete all"
                 tone="danger"
-                onPress={() => {
-                  const accepted = attempt(() => { GemVoice.clearHistory(); return true; });
-                  if (accepted) {
-                    confirming.set(false);
-                    inform("History cleared");
-                  }
-                }}
+                disabled={deleting()}
+                onPress={() => void clearAll()}
               />
-              <Btn label="Keep" tone="quiet" onPress={() => confirming.set(false)} />
+              <Btn label="Keep" tone="quiet" disabled={deleting()} onPress={() => confirming.set(false)} />
             </>
           ) : (
             <Btn
@@ -64,7 +69,6 @@ export function History() {
           )}
         </View>
       </Heading>
-      {health().failed ? <Text class="text-sm text-ink-2">Could not save History to disk. Unsaved changes are only available in this session until saving recovers.</Text> : null}
       <View class="flex-row items-center gap-3">
         <Field
           testID="history-search"
@@ -139,7 +143,7 @@ function EntryRow(props: { entry: Entry }) {
           label="Delete"
           tone="danger"
           icon={ICONS.trash}
-          onPress={() => attempt(() => GemVoice.deleteEntry(entry().id))}
+          onPress={() => void GemVoice.deleteEntry(entry().id).catch(fail)}
         />
       </View>
     </View>

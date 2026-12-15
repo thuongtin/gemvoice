@@ -1,7 +1,7 @@
 // Keep the native status accessor and tray callbacks in the headless app's
 // JS context: the test bridge cannot pass functions between engines.
 import { host, signal } from "nsh";
-import { Tray } from "nsh/desktop";
+import { Application, Tray } from "nsh/desktop";
 import { GemVoice, type MeterSample } from "gemvoice-native";
 import { DEFAULT_HOTKEY, RIGHT_OPTION } from "./src/platformText";
 import { connect, EMPTY_STATUS } from "./src/state";
@@ -15,10 +15,13 @@ GemVoice.meterSample = async () => readMeter;
 connect();
 
 let cancel: (() => void) | undefined;
+let quit: (() => void) | undefined;
 Tray.set = (options) => {
   cancel = undefined;
+  quit = undefined;
   for (const item of options?.menu ?? []) {
     if (item && "label" in item && item.label === "Cancel" && !item.disabled) cancel = item.onSelect;
+    if (item && "label" in item && item.label === "Quit GemVoice" && !item.disabled) quit = item.onSelect;
   }
 };
 host.on<boolean>("replay", (replaying) => {
@@ -52,4 +55,28 @@ host.on<number>("recording", (version) => {
 });
 host.on<{ version: number; elapsedMs: number }>("sample", (sample) => {
   readMeter.set({ ...readMeter(), ...sample });
+});
+
+let finishFlush: ((result: boolean) => void) | undefined;
+let flushes = 0;
+GemVoice.prepareHistoryQuit = async () => {
+  const result = await new Promise<boolean>((resolve) => {
+    finishFlush = resolve;
+    read.set({ ...read(), message: `Fixture flush started ${++flushes}` });
+  });
+  if (!result) throw new Error("Fixture could not commit History");
+};
+Application.quit = () => read.set({ ...read(), message: "Fixture Application.quit called" });
+host.on("trayQuit", () => quit?.());
+host.on<boolean>("finishFlush", (result) => finishFlush?.(result));
+
+let accepted = 0;
+let durable = 0;
+let writeFailed = false;
+GemVoice.historyHealth = () => ({ acceptedRevision: accepted, durableRevision: durable, failed: writeFailed });
+host.on<{ accepted: number; durable: number; failed: boolean }>("historyCommit", (edit) => {
+  accepted = edit.accepted;
+  durable = edit.durable;
+  writeFailed = edit.failed;
+  read.set({ ...read(), version: read().version + 1, message: "Saved to History" });
 });

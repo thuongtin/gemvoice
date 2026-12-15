@@ -8,6 +8,7 @@
 
 mod diag;
 mod files;
+mod history_api;
 mod preferences;
 mod runner;
 mod transcriber;
@@ -675,45 +676,6 @@ impl Engine {
     /// Keeps the microphone open for the level meter while idle.
     pub fn set_monitor(&self, on: bool) {
         self.send(Command::Monitor(on));
-    }
-
-    /// History entries matching `query`, newest first.
-    pub fn history(&self, query: &str) -> Vec<HistoryEntry> {
-        self.shared.history.page(query, "all", usize::MAX)
-    }
-
-    /// Only clone the rows requested by the UI, including its lookahead row.
-    pub fn history_page(&self, query: &str, kind: &str, limit: usize) -> Vec<HistoryEntry> {
-        self.shared.history.page(query, kind, limit)
-    }
-
-    /// History changes independently of dictation and meter updates.
-    pub fn history_status(&self) -> (u64, bool) {
-        self.shared.history.read(|_, revision, failed| (revision, failed))
-    }
-
-    /// Home already shows the latest entry and needs only the next three.
-    pub fn earlier_entries(&self) -> Vec<HistoryEntry> {
-        let prefix = self.shared.history.page("", "all", 4);
-        let history = History { entries: prefix, ..History::default() };
-        let count = history.earlier().len();
-        history.entries.into_iter().skip(1).take(count).collect()
-    }
-
-    /// Deletes one history entry in memory and queues a durable revision.
-    pub fn delete_history(&self, id: &str) -> Result<bool, String> {
-        let deleted = self.shared.history.remove(id)?;
-        if deleted {
-            self.shared.notify();
-        }
-        Ok(deleted)
-    }
-
-    /// Clears History in memory and queues a durable revision.
-    pub fn clear_history(&self) -> Result<(), String> {
-        self.shared.history.clear()?;
-        self.shared.notify();
-        Ok(())
     }
 
     /// Puts `text` on the clipboard.

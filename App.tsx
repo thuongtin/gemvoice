@@ -11,11 +11,13 @@ import { Hud } from "./src/Hud";
 import { Settings } from "./src/Settings";
 import { TranscribeFile } from "./src/TranscribeFile";
 import { Vocabulary } from "./src/Vocabulary";
+import { errorText } from "./src/format";
 import { ICONS, NAV_ICONS } from "./src/icons";
 import {
   attempt,
   canCancel,
   connect,
+  historyHealth,
   keyRevision,
   launchAtLogin,
   notice,
@@ -26,7 +28,7 @@ import {
   toggleLaunchAtLogin,
   type Page,
 } from "./src/state";
-import { Dot, Icon } from "./src/ui";
+import { Btn, Dot, Icon } from "./src/ui";
 import { IS_WINDOWS, KEY_STORE_SHORT } from "./src/platformText";
 import { checkNow, checkQuietly, installedVersion } from "./src/updates";
 
@@ -49,6 +51,21 @@ function App() {
     shown.set(true);
     Window.get("main")?.focus();
     refreshLaunchAtLogin();
+  };
+  const quitting = signal(false);
+  const quitError = signal<string | null>(null);
+  const quit = async () => {
+    if (quitting()) return;
+    quitting.set(true);
+    try {
+      await GemVoice.prepareHistoryQuit();
+      Application.quit();
+    } catch (error) {
+      quitError.set(errorText(error));
+      show();
+    } finally {
+      quitting.set(false);
+    }
   };
   // Closing the window also ends a microphone test and a shortcut capture,
   // which would otherwise go on with no control left to stop them.
@@ -76,18 +93,20 @@ function App() {
     })();
     // The installer asks before it replaces the program: quit as the tray's Quit does.
     void (async () => {
-      if (await GemVoice.nextQuitRequest()) Application.quit();
+      while (await GemVoice.nextQuitRequest()) await quit();
     })();
   }
   const phase = computed(() => status().phase);
   effect(() => {
     const current = phase();
+    const historyFailed = historyHealth().failed;
     Tray.set({
       icon,
-      tooltip: `GemVoice: ${phaseTitle(current)}`,
+      tooltip: historyFailed ? "GemVoice: History save failed" : `GemVoice: ${phaseTitle(current)}`,
       onClick: () => show(),
       menu: [
         { label: phaseTitle(current), disabled: true },
+        historyFailed ? { label: "History save failed", onSelect: () => show("history") } : null,
         {
           label: current === "recording" ? "Stop and transcribe" : "Start dictation",
           disabled: current === "transcribing" || current === "pasting",
@@ -103,7 +122,7 @@ function App() {
         { label: "Check for Updates...", onSelect: () => checkNow() },
         { type: "separator" },
         { label: "Launch at Login", checked: launchAtLogin(), onSelect: toggleLaunchAtLogin },
-        { label: "Quit GemVoice", onSelect: () => Application.quit() },
+        { label: "Quit GemVoice", disabled: quitting(), onSelect: () => void quit() },
       ],
     });
   });
@@ -124,6 +143,21 @@ function App() {
           <View class="flex-1">
             <View class="h-10" desktop={{ windowDrag: true }} />
             <Notice />
+            {historyHealth().failed ? (
+              <Text class="border-b border-danger-line bg-danger-bg px-10 py-2 text-sm text-danger">
+                Could not save History to disk. Unsaved changes are still in memory.
+              </Text>
+            ) : null}
+            {quitError() ? (
+              <View class="gap-2 border-b border-danger-line bg-danger-bg px-10 py-2">
+                <Text class="text-sm text-danger">{quitError()} Quit anyway may lose unsaved changes.</Text>
+                <View class="flex-row gap-2">
+                  <Btn label="Retry and quit" disabled={quitting()} onPress={() => void quit()} />
+                  <Btn label="Stay open" tone="quiet" disabled={quitting()} onPress={() => quitError.set(null)} />
+                  <Btn label="Quit anyway" tone="danger" disabled={quitting()} onPress={() => Application.quit()} />
+                </View>
+              </View>
+            ) : null}
             <Content />
           </View>
         </View>

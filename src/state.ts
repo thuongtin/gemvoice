@@ -37,9 +37,24 @@ const live = signal<{ read: () => Status } | null>(null);
 const liveMeter = signal<{ read: () => MeterSample } | null>(null);
 const snapshot = computed(() => live()?.read() ?? EMPTY_STATUS);
 
+/** History durability changes on engine edges, never on a meter tick. */
+export const historyHealth = computed(() => {
+  snapshot().version;
+  return GemVoice.historyHealth();
+});
+
 /** Join numeric samples to the matching snapshot without crossing the native bridge again. */
 export const status = computed((): Status => {
-  const base = snapshot();
+  const raw = snapshot();
+  const health = raw.message === "Saved to History" ? historyHealth() : null;
+  const base = !health || health.acceptedRevision === health.durableRevision
+    ? raw
+    : {
+      ...raw,
+      message: health.failed
+        ? "Could not save to History. The transcript is still in memory."
+        : "Saving to History...",
+    };
   const meter = liveMeter()?.read();
   if (!meter || meter.version !== base.version) return base;
   const { elapsedMs, rmsDbfs, peakDbfs, level } = meter;

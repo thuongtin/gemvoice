@@ -62,7 +62,7 @@ function fakes(calls: Calls) {
       "GemVoice.savePrefs": record("savePrefs", PREFS),
       "GemVoice.history": [ENTRY],
       "GemVoice.historyPage": [ENTRY],
-      "GemVoice.historyHealth": { revision: 0, failed: false },
+      "GemVoice.historyHealth": { acceptedRevision: 0, durableRevision: 0, failed: false },
       "GemVoice.hudFeedback": () => new Promise(() => undefined),
       "GemVoice.earlierEntries": [{ ...ENTRY, id: "h0", transcript: "Earlier fixture" }],
       "GemVoice.vocabulary": [
@@ -138,6 +138,55 @@ describe("GemVoice", () => {
       await app.host.send("trayCancel");
       expect(calls.cancelDictation).toHaveLength(expected);
     }
+  });
+
+  async function quitFixture(platform: "macos" | "windows" = "macos") {
+    return open("./App.replay.fixture.tsx", {
+      platform, width: 1100, height: 800, modules: fakes({}), host: {},
+    });
+  }
+
+  test("normal quit waits for History before Application.quit", async () => {
+    const app = await quitFixture();
+    await app.waitFor("text:Transcribe a file");
+    await app.host.send("recording", 6);
+    await app.waitFor("text:Recording 0:00");
+    await app.host.send("trayQuit");
+    await app.waitFor("text:Fixture flush started 1");
+    expect(app.texts()).not.toContain("Fixture Application.quit called");
+    await app.host.send("finishFlush", true);
+    await app.waitFor("text:Fixture Application.quit called");
+  });
+
+  test("failed History flush leaves the app open and lets the user retry or quit anyway", async () => {
+    const app = await quitFixture();
+    await app.waitFor("text:Transcribe a file");
+    await app.host.send("recording", 6);
+    await app.waitFor("text:Recording 0:00");
+    await app.host.send("trayQuit");
+    await app.waitFor("text:Fixture flush started 1");
+    await app.host.send("finishFlush", false);
+    await app.waitFor("role:button[Retry and quit]");
+    expect(app.texts()).not.toContain("Fixture Application.quit called");
+    await app.press("role:button[Retry and quit]");
+    await app.waitFor("text:Fixture flush started 2");
+    expect(app.texts()).not.toContain("Fixture Application.quit called");
+    await app.host.send("finishFlush", false);
+    await app.press("role:button[Quit anyway]");
+    await app.waitFor("text:Fixture Application.quit called");
+  });
+
+  test("Windows History-only says saved only after disk commit and surfaces failure", async () => {
+    const app = await quitFixture("windows");
+    await app.waitFor("text:Transcribe a file");
+    await app.host.send("historyCommit", { accepted: 1, durable: 0, failed: false });
+    await app.waitFor("text:Saving to History...");
+    expect(app.texts()).not.toContain("Saved to History");
+    await app.host.send("historyCommit", { accepted: 1, durable: 0, failed: true });
+    await app.waitFor("text:Could not save to History. The transcript is still in memory.");
+    expect(app.texts()).not.toContain("Saved to History");
+    await app.host.send("historyCommit", { accepted: 1, durable: 1, failed: false });
+    await app.waitFor("text:Saved to History");
   });
 
   test("meter clock updates do not cross into a newer recording revision", async () => {

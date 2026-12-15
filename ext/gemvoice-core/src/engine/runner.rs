@@ -592,6 +592,13 @@ impl Runner {
         let settings = self.shared.settings();
         let entry = outcome.history_entry(EntryKind::Dictation, now_ms(), None);
         let history_error = self.shared.append_history(entry).err();
+        #[cfg(windows)]
+        if settings.paste_method == PasteMethod::CopyOnly
+            && let Some(error) = history_error
+        {
+            self.fault("history_not_accepted", error);
+            return;
+        }
         self.publish_with(|view| {
             if let Some(error) = history_error {
                 view.message = Some(error);
