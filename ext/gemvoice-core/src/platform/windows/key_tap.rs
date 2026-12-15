@@ -105,6 +105,11 @@ impl RearmLog {
 #[cfg(feature = "test-hooks")]
 const WM_SIMULATED_KEY: u32 = WM_APP + 0x47;
 
+/// Whether the test seam fed any key. Such a key has no physical state for
+/// a reinstall's reconcile to read, so the watchdog must not cancel it.
+#[cfg(feature = "test-hooks")]
+static SIMULATED_KEYS: AtomicBool = AtomicBool::new(false);
+
 /// The unassigned virtual key injected to mask a bare Alt or Windows release.
 const MASK_KEY: u16 = 0xE8;
 
@@ -163,6 +168,10 @@ fn current_state() -> HookState {
 /// After a reinstall: takes the physical key state where the hook may have
 /// missed edges while Windows had removed it; the modifiers when it differed.
 fn reconcile() -> Option<Modifiers> {
+    #[cfg(feature = "test-hooks")]
+    if SIMULATED_KEYS.load(Ordering::Relaxed) {
+        return None;
+    }
     CONTEXT.with(|c| {
         let mut context = c.borrow_mut();
         let state = &mut context.as_mut()?.state;
@@ -389,6 +398,7 @@ impl KeyTap {
     /// the hook thread is not running.
     #[cfg(feature = "test-hooks")]
     pub fn simulate(&self, vk: u32, down: bool) -> bool {
+        SIMULATED_KEYS.store(true, Ordering::Relaxed);
         let id = self.control.thread_id.load(Ordering::Acquire);
         // SAFETY: as in `request_stop`.
         id != 0 && unsafe { PostThreadMessageW(id, WM_SIMULATED_KEY, vk as WPARAM, LPARAM::from(down)) } != 0

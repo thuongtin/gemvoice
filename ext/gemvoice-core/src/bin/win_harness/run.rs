@@ -133,6 +133,17 @@ fn wait_streams_closed() -> usize {
     audio::open_streams()
 }
 
+fn wait_requests(mock: &Mock, at_least: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if mock.requests() >= at_least {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    false
+}
+
 fn count(text: &str) -> usize {
     text.matches(TRANSCRIPT).count()
 }
@@ -222,6 +233,9 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
     release_shortcut();
     if kind == Kind::EscWhileTranscribing {
         wait_phase(&["transcribing"], Duration::from_secs(5));
+        // Transcribing starts before the upload reaches the server. Escape only
+        // after it does, so the cycle always covers a cancelled in-flight request.
+        wait_requests(mock, r0 + 1, Duration::from_secs(5));
         tap(keys::VK_ESCAPE);
     }
     if kind == Kind::EscWhilePasting {
