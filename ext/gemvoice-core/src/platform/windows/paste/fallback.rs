@@ -116,11 +116,23 @@ fn send(thread: u32, shifted: bool) -> Sent {
     }
 }
 
-fn validate(target: Target) -> Result<u32, PasteOutcome> {
+fn require_input(target: &Target, canvas: bool) -> Result<(), PasteOutcome> {
+    match focus::clipboard_access(target, canvas) {
+        paste_target::Access::Writable => Ok(()),
+        paste_target::Access::ReadOnly => Err(PasteOutcome::ReadOnly),
+        paste_target::Access::Unsupported => Err(PasteOutcome::Unsupported),
+    }
+}
+
+fn validate(target: Target, canvas: bool) -> Result<u32, PasteOutcome> {
     // Only an unchanged, writable, non-classic control can reach this path.
+    let access = require_input(&target, canvas);
     let probe = focus::probe(&target);
     match outcome_of(focus::decide(Some(target), focus::capture(), |_| probe)) {
-        Err(PasteOutcome::Unsupported) => focus::foreground_thread(&target).ok_or(PasteOutcome::TargetChanged),
+        Err(PasteOutcome::Unsupported) => {
+            access?;
+            focus::foreground_thread(&target).ok_or(PasteOutcome::TargetChanged)
+        }
         Ok(_) => Err(PasteOutcome::TargetChanged),
         Err(reason) => Err(reason),
     }
@@ -215,6 +227,12 @@ pub(super) fn paste(
     {
         return refuse(PasteOutcome::Unsupported);
     }
+    // Even the first sequence read follows the positive input check.
+    // Recheck after the modifier wait and again just before SendInput.
+    let canvas = paste_target::console_or_remote(&app, &class);
+    if let Err(reason) = require_input(&target, canvas) {
+        return refuse(reason);
+    }
     let expected = clipboard::sequence();
     let start = Instant::now();
     if !chord::wait_for_modifiers(
@@ -224,7 +242,7 @@ pub(super) fn paste(
     ) {
         return refuse(PasteOutcome::ModifiersHeld);
     }
-    if let Err(reason) = validate(target) {
+    if let Err(reason) = validate(target, canvas) {
         return refuse(reason);
     }
     if slot.peek() != Armed::Ready(target) {
@@ -238,7 +256,7 @@ pub(super) fn paste(
     if remote {
         std::thread::sleep(Duration::from_millis(400));
     }
-    let thread = match validate(target) {
+    let thread = match validate(target, canvas) {
         Ok(thread) => thread,
         Err(reason) => return (slot.settle(reason), pending),
     };

@@ -205,6 +205,15 @@ pub(super) fn foreground_thread(t: &Target) -> Option<u32> {
     }
 }
 
+/// Require positive evidence on the armed UIA element, not merely a
+/// missing read-only flag on an arbitrary focusable control.
+pub(super) fn clipboard_access(target: &Target, canvas: bool) -> super::paste_target::Access {
+    target
+        .element
+        .and_then(super::uia::focused_input)
+        .map_or(super::paste_target::Access::Unsupported, |input| input.access(canvas))
+}
+
 /// What Windows says about `target` now.
 pub fn probe(target: &Target) -> Probe {
     // SAFETY: IsWindow accepts any value and only checks it.

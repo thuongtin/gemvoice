@@ -43,17 +43,18 @@ mod windows_main {
     use super::receipt::{SAMPLE, page_state, pasted_once, sequence_ok};
 
     /// Synthetic values are escaped so even delimiters survive the title.
-    /// The fourth input is a real readonly control, not a probe override.
+    /// Readonly and button cases use real DOM controls, not probe overrides.
     const PAGE: &str = r##"<!doctype html><meta charset="utf-8"><title>GVT|load</title>
 <body style="font:16px sans-serif">
 <input id="a" style="width:90%"><br><textarea id="b" style="width:90%"></textarea>
 <div id="c" contenteditable="true" style="border:1px solid #888;min-height:2em;width:90%"></div>
 <input id="d" readonly style="width:90%">
+<button id="e" type="button">Not an editor</button>
 <script>
 const f = (location.hash || "#a").slice(1);
 let events = 0, pastes = 0, inputs = 0, chords = 0;
 const show = () => {
-  const values = ["a","b","c","d"].map(id => {
+  const values = ["a","b","c","d","e"].map(id => {
     const node = document.getElementById(id);
     return encodeURIComponent(node.value ?? node.textContent);
   });
@@ -218,6 +219,7 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
         Identified,
         HistoryOnly,
         ReadOnly,
+        Button,
         Shell,
         Cancelled,
         Unpreservable,
@@ -233,6 +235,7 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
                 Self::Identified => outcome == PasteOutcome::Pasted,
                 Self::HistoryOnly => outcome == PasteOutcome::Kept,
                 Self::ReadOnly => outcome == PasteOutcome::ReadOnly,
+                Self::Button => outcome == PasteOutcome::Unsupported,
                 Self::Shell => outcome == PasteOutcome::Shell,
                 Self::Cancelled => outcome == PasteOutcome::Cancelled,
                 Self::Unpreservable => outcome == PasteOutcome::ClipboardUnsafe,
@@ -277,7 +280,7 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
             || start.field != field
             || start.focus != field
             || start.events != 0
-            || start.values != [""; 4]
+            || start.values != [""; 5]
         {
             run.case(&label, false, json!({"error":"invalid field or clipboard fixture"}));
             return;
@@ -367,6 +370,7 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
             (Scenario::Identified, "c"),
             (Scenario::HistoryOnly, "a"),
             (Scenario::ReadOnly, "d"),
+            (Scenario::Button, "e"),
             (Scenario::Shell, "a"),
             (Scenario::Cancelled, "b"),
             (Scenario::Unpreservable, "c"),
@@ -417,6 +421,7 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
             for case in [
                 Scenario::HistoryOnly,
                 Scenario::ReadOnly,
+                Scenario::Button,
                 Scenario::Cancelled,
                 Scenario::Shell,
                 Scenario::Unpreservable,
@@ -435,7 +440,7 @@ mod receipt {
     #[derive(PartialEq, Eq)]
     pub(super) struct PageState<'a> {
         pub(super) field: &'a str,
-        pub(super) values: [&'a str; 4],
+        pub(super) values: [&'a str; 5],
         pub(super) events: u32,
         pub(super) pastes: u32,
         pub(super) inputs: u32,
@@ -450,7 +455,7 @@ mod receipt {
         }
         let state = PageState {
             field: parts.next()?,
-            values: [parts.next()?, parts.next()?, parts.next()?, parts.next()?],
+            values: [parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?],
             events: parts.next()?.parse().ok()?,
             pastes: parts.next()?.parse().ok()?,
             inputs: parts.next()?.parse().ok()?,
@@ -475,7 +480,7 @@ mod receipt {
             && state.pastes == 1
             && state.chords == 1
             && state.inputs > 0
-            && ["a", "b", "c", "d"]
+            && ["a", "b", "c", "d", "e"]
                 .into_iter()
                 .zip(state.values)
                 .all(|(id, value)| if id == field { value == expected } else { value.is_empty() })
@@ -499,15 +504,25 @@ mod receipt {
 
         #[test]
         fn exact_refusal_requires_identical_field_focus_and_event_receipts() {
-            let before = page_state("GVT|a|||||0|0|0|0|a|END").unwrap();
-            for changed in ["GVT|a|||||1|0|0|0|a|END", "GVT|a|||||0|0|0|0|b|END", "GVT|a|x||||0|0|0|0|a|END"] {
+            let before = page_state("GVT|a||||||0|0|0|0|a|END").unwrap();
+            for changed in ["GVT|a||||||1|0|0|0|a|END", "GVT|a||||||0|0|0|0|b|END", "GVT|a|x|||||0|0|0|0|a|END"] {
                 assert!(before != page_state(changed).unwrap());
             }
         }
         #[test]
+        fn button_refusal_detects_a_chord_even_if_no_value_changes() {
+            let initial = page_state("GVT|e||||||0|0|0|0|e|END").unwrap();
+            let injected = page_state("GVT|e||||||4|0|0|1|e|END").unwrap();
+            assert_eq!(initial.focus, "e");
+            assert_eq!(initial.values, injected.values);
+            assert!(initial != injected);
+            assert!(!pasted_once(&injected, "e"));
+        }
+
+        #[test]
         fn receipts_require_exact_field_chord_paste_and_restore() {
             let sample = "%C4%90%C3%A0%20N%E1%BA%B5ng%20%F0%9F%98%80%20%F0%9D%94%BE";
-            let title = format!("GVT|b||{sample}|||5|1|1|1|b|END - Microsoft Edge");
+            let title = format!("GVT|b||{sample}||||5|1|1|1|b|END - Microsoft Edge");
             let mut state = page_state(&title).unwrap();
             assert!(pasted_once(&state, "b"));
             assert!(!pasted_once(&state, "c"));
