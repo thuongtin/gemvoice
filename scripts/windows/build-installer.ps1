@@ -11,7 +11,12 @@
 param([string]$Out = "", [switch]$TestSetup)
 $ErrorActionPreference = "Stop"
 $root = Resolve-Path (Join-Path $PSScriptRoot "..\..")
-if (-not $Out) { $Out = Join-Path $root ".nsh\out\windows-release" }
+if (-not $Out) { $Out = Join-Path $root "dist\windows-release" }
+# nsh package cleans .nsh\out, which would delete the staged package before the PE check.
+$nshOut = [IO.Path]::GetFullPath((Join-Path $root ".nsh\out")).TrimEnd('\') + '\'
+if (([IO.Path]::GetFullPath($Out).TrimEnd('\') + '\').StartsWith($nshOut, [StringComparison]::OrdinalIgnoreCase)) {
+  throw "-Out must be outside .nsh\out (nsh package cleans it)"
+}
 $version = (Get-Content (Join-Path $root "nsh.json") -Raw | ConvertFrom-Json).version
 $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
 if (-not $makensis) { $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
