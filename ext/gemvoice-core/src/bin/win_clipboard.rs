@@ -3,7 +3,8 @@
 //! field values and input, keydown and paste counts in the window title.
 //! The cold Edge case goes straight from the first capture to arming.
 //! Separate cases require an identified, stable field before arming.
-//! Clipboard sequence and exact snapshot bytes must stay unchanged.
+//! A successful paste must change the sequence twice and restore all bytes.
+//! Refusals must leave field state, events, bytes and sequence untouched.
 //!
 //! Run on a disposable Windows desktop: gemvoice-win-clipboard --out <dir>
 //! The harness saves and restores the clipboard around its own test writes.
@@ -39,18 +40,33 @@ mod windows_main {
 
     const EDGE: &str = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
 
-    /// The test page: three fields; every change goes into the title as
-    /// `GVT|<field>|<a>|<b>|<c>|<events>|<focus>`, with the field named in the hash focused.
+    use super::receipt::{SAMPLE, page_state, pasted_once, sequence_ok};
+
+    /// Synthetic values are escaped so even delimiters survive the title.
+    /// The fourth input is a real readonly control, not a probe override.
     const PAGE: &str = r##"<!doctype html><meta charset="utf-8"><title>GVT|load</title>
 <body style="font:16px sans-serif">
 <input id="a" style="width:90%"><br><textarea id="b" style="width:90%"></textarea>
 <div id="c" contenteditable="true" style="border:1px solid #888;min-height:2em;width:90%"></div>
+<input id="d" readonly style="width:90%">
 <script>
 const f = (location.hash || "#a").slice(1);
-let events = 0;
-const show = () => { document.title = ["GVT", f, encodeURIComponent(a.value), encodeURIComponent(b.value), encodeURIComponent(c.textContent), events, document.activeElement.id, "END"].join("|"); };
+let events = 0, pastes = 0, inputs = 0, chords = 0;
+const show = () => {
+  const values = ["a","b","c","d"].map(id => {
+    const node = document.getElementById(id);
+    return encodeURIComponent(node.value ?? node.textContent);
+  });
+  document.title = ["GVT", f, ...values, events, pastes, inputs, chords, document.activeElement.id, "END"].join("|");
+};
 for (const event of ["input", "keydown", "keyup", "paste"]) {
-  document.addEventListener(event, () => { events++; show(); }, true);
+  document.addEventListener(event, e => {
+    events++;
+    if (event === "paste") pastes++;
+    if (event === "input") inputs++;
+    if (event === "keydown" && e.ctrlKey && e.code === "KeyV") chords++;
+    show();
+  }, true);
 }
 document.addEventListener("focusin", show);
 window.addEventListener("load", () => { document.getElementById(f).focus(); show(); });
@@ -177,37 +193,49 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
         None
     }
 
-    fn deliver(text: &str, target: focus::Target) -> PasteOutcome {
+    fn deliver(case: Scenario, target: focus::Target) -> (PasteOutcome, u32) {
         paste::arm(Some(target));
         std::thread::sleep(Duration::from_millis(500));
-        let mut result = PasteOutcome::Failed;
-        paste::deliver(text, true, true, |outcome| result = outcome);
+        if case == Scenario::Cancelled && !paste::cancel() {
+            paste::disarm();
+            return (PasteOutcome::Failed, 0);
+        }
+        let mut result = (PasteOutcome::Failed, 0);
+        // The callback runs after SendInput and before the delayed restore.
+        let done = |outcome| result = (outcome, clipboard::sequence());
+        match case {
+            Scenario::Shell | Scenario::Unpreservable => {
+                paste::deliver_restricted(SAMPLE, case == Scenario::Shell, done);
+            }
+            _ => paste::deliver(SAMPLE, case != Scenario::HistoryOnly, true, done),
+        }
         result
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Scenario {
         Cold,
         Identified,
+        HistoryOnly,
+        ReadOnly,
+        Shell,
+        Cancelled,
+        Unpreservable,
     }
 
     impl Scenario {
-        fn name(self) -> &'static str {
+        fn accepts(self, outcome: PasteOutcome) -> bool {
             match self {
-                Self::Cold => "cold",
-                Self::Identified => "identified",
-            }
-        }
-
-        fn accepts(self, field: &str, outcome: PasteOutcome) -> bool {
-            match self {
-                // The first UIA answer can change after the app's own settle
-                // read, or it can stabilize in time to reach Unsupported.
-                Self::Cold => matches!(outcome, PasteOutcome::TargetChanged | PasteOutcome::Unsupported),
-                // Chromium may describe a contenteditable element as read-only.
-                Self::Identified => {
-                    outcome == PasteOutcome::Unsupported || (field == "c" && outcome == PasteOutcome::ReadOnly)
+                // A cold UIA tree can change while the first field settles.
+                Self::Cold => {
+                    matches!(outcome, PasteOutcome::Pasted | PasteOutcome::TargetChanged | PasteOutcome::Unsupported)
                 }
+                Self::Identified => outcome == PasteOutcome::Pasted,
+                Self::HistoryOnly => outcome == PasteOutcome::Kept,
+                Self::ReadOnly => outcome == PasteOutcome::ReadOnly,
+                Self::Shell => outcome == PasteOutcome::Shell,
+                Self::Cancelled => outcome == PasteOutcome::Cancelled,
+                Self::Unpreservable => outcome == PasteOutcome::ClipboardUnsafe,
             }
         }
     }
@@ -230,78 +258,58 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
         None
     }
 
-    #[derive(PartialEq, Eq)]
-    struct PageState<'a> {
-        field: &'a str,
-        values: [&'a str; 3],
-        events: u32,
-        focus: &'a str,
-    }
-
-    fn page_state(title: &str) -> Option<PageState<'_>> {
-        let mut parts = title.split('|');
-        if parts.next()? != "GVT" {
-            return None;
-        }
-        let field = parts.next()?;
-        let values = [parts.next()?, parts.next()?, parts.next()?];
-        let events = parts.next()?.parse().ok()?;
-        let focus = parts.next()?;
-        parts.next()?.starts_with("END").then_some(PageState { field, values, events, focus })
-    }
-
     fn check_case(run: &mut Run, window: HWND, field: &str, case: Scenario) {
-        let label = format!("{} Edge field {field}: no clipboard write or paste keys", case.name());
+        let label = format!("{case:?} Edge field {field}");
         if !bring_front(window) {
             run.case(&label, false, json!({ "error": "window did not take foreground" }));
             return;
         }
-        let staged = clipboard::write_snapshot(&test_clipboard(&format!("{}-{field}", case.name())));
+        let staged = clipboard::write_snapshot(&test_clipboard(&format!("{case:?}-{field}")));
         let before = clipboard::read_snapshot().ok();
         let sequence = clipboard::sequence();
         let initial = title(window);
-        // The first capture is the start of the cold test. No repeat,
-        // identity probe, or harness-driven warm-up before arming.
-        let target = match case {
-            Scenario::Cold => capture(window),
-            Scenario::Identified => wait_for_identified(window),
+        let Some(start) = page_state(&initial) else {
+            run.case(&label, false, json!({"error":"missing initial receipt"}));
+            return;
         };
+        if !staged
+            || before.as_ref().is_none_or(|s| s.formats() < 5 || s.unrendered() != 0)
+            || start.field != field
+            || start.focus != field
+            || start.events != 0
+            || start.values != [""; 4]
+        {
+            run.case(&label, false, json!({"error":"invalid field or clipboard fixture"}));
+            return;
+        }
+        // No identity probe before the cold capture. Every other case
+        // requires a real stable non-root UIA identity, even refusals.
+        let target = if case == Scenario::Cold { capture(window) } else { wait_for_identified(window) };
         let Some(target) = target else {
             run.case(&label, false, json!({ "error": "required target capture missing" }));
             return;
         };
-        let outcome = deliver("Đà Nẵng 😀 𝔾", target);
+        let (outcome, offered) = deliver(case, target);
+        let restored = clipboard::sequence();
         std::thread::sleep(Duration::from_millis(700));
         let final_title = title(window);
-        let start = page_state(&initial);
         let end = page_state(&final_title);
-        let page_ready = start
-            .as_ref()
-            .is_some_and(|s| s.field == field && s.focus == field && s.events == 0 && s.values == ["", "", ""]);
-        let fields_same = matches!((&start, &end), (Some(a), Some(b)) if a.values == b.values && a.focus == b.focus);
-        let no_paste_keys = matches!((&start, &end), (Some(a), Some(b)) if a.events == b.events);
+        let pasted = outcome == PasteOutcome::Pasted;
+        let page_ok = end.is_some_and(|state| if pasted { pasted_once(&state, field) } else { state == start });
         // SAFETY: no arguments; do not query UIA again to check foreground.
         let foreground_same = unsafe { GetForegroundWindow() } == window;
         let after = clipboard::read_snapshot().ok();
-        let sequence_same = sequence == clipboard::sequence();
-        let bytes_same = matches!((&before, &after), (Some(a), Some(b)) if a == b);
+        let marks_ok = sequence_ok(pasted, sequence, offered, restored, clipboard::sequence());
+        let bytes_same = before == after;
         run.case(
             &label,
-            case.accepts(field, outcome)
-                && foreground_same
-                && page_ready
-                && fields_same
-                && no_paste_keys
-                && staged
-                && sequence_same
-                && bytes_same,
+            case.accepts(outcome) && foreground_same && page_ok && marks_ok && bytes_same,
             json!({
                 "outcome": outcome, "initial_element_present": target.element.is_some(),
-                "received_stable_identity": matches!(case, Scenario::Identified),
-                "foreground_same": foreground_same, "page_ready": page_ready,
-                "fields_same": fields_same, "no_input_key_or_paste_events": no_paste_keys,
-                "clipboard_staged": staged, "clipboard_sequence_same": sequence_same,
-                "clipboard_bytes_same": bytes_same,
+                "foreground_same": foreground_same, "field_and_events_ok": page_ok,
+                "clipboard_sequence_ok": marks_ok, "clipboard_bytes_same": bytes_same,
+                "shell_class_fixture":case == Scenario::Shell,
+                "one_byte_snapshot_budget":case == Scenario::Unpreservable,
             }),
         );
     }
@@ -332,7 +340,11 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
         // The user's clipboard comes back at the end; a clipboard that cannot
         // be saved exactly is never touched.
         let users = match clipboard::read_snapshot() {
-            Ok(users) => users,
+            Ok(users) if users.unrendered() == 0 => users,
+            Ok(_) => {
+                eprintln!("the clipboard has unrendered formats; nothing was run");
+                return ExitCode::FAILURE;
+            }
             Err(why) => {
                 eprintln!("the clipboard cannot be saved exactly ({why:?}); nothing was run");
                 return ExitCode::FAILURE;
@@ -353,9 +365,14 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
             (Scenario::Identified, "a"),
             (Scenario::Identified, "b"),
             (Scenario::Identified, "c"),
+            (Scenario::HistoryOnly, "a"),
+            (Scenario::ReadOnly, "d"),
+            (Scenario::Shell, "a"),
+            (Scenario::Cancelled, "b"),
+            (Scenario::Unpreservable, "c"),
         ] {
             let Some(window) = open_page(&profile, &page, field) else {
-                run.case(&format!("open {} Edge field {field}", case.name()), false, json!({ "error": "no window" }));
+                run.case(&format!("open {case:?} Edge field {field}"), false, json!({ "error": "no window" }));
                 continue;
             };
             opened.push(window);
@@ -366,7 +383,7 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
             // SAFETY: closing the harness's own Edge windows.
             unsafe { PostMessageW(*window, WM_CLOSE, 0, 0) };
         }
-        let restored = clipboard::write_snapshot(&users);
+        let restored = clipboard::write_snapshot(&users) && clipboard::read_snapshot().as_ref() == Ok(&users);
         std::thread::sleep(Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&scratch);
         let result = json!({
@@ -392,25 +409,116 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
         use super::*;
 
         #[test]
-        fn cold_identity_drift_is_not_a_pass_for_an_identified_field() {
-            assert!(Scenario::Cold.accepts("a", PasteOutcome::TargetChanged));
-            assert!(Scenario::Cold.accepts("a", PasteOutcome::Unsupported));
-            assert!(!Scenario::Identified.accepts("a", PasteOutcome::TargetChanged));
-            assert!(Scenario::Identified.accepts("a", PasteOutcome::Unsupported));
-            for case in [Scenario::Cold, Scenario::Identified] {
-                assert!(!case.accepts("a", PasteOutcome::Pasted));
-                assert!(!case.accepts("a", PasteOutcome::Copied));
+        fn stable_fields_must_paste_and_refusals_cannot_pass_as_success() {
+            assert!(Scenario::Cold.accepts(PasteOutcome::TargetChanged));
+            assert!(!Scenario::Identified.accepts(PasteOutcome::TargetChanged));
+            assert!(!Scenario::Identified.accepts(PasteOutcome::Unsupported));
+            assert!(Scenario::Identified.accepts(PasteOutcome::Pasted));
+            for case in [
+                Scenario::HistoryOnly,
+                Scenario::ReadOnly,
+                Scenario::Cancelled,
+                Scenario::Shell,
+                Scenario::Unpreservable,
+            ] {
+                assert!(!case.accepts(PasteOutcome::Pasted));
+                assert!(!case.accepts(PasteOutcome::Copied));
             }
         }
+    }
+}
+
+#[cfg(any(windows, test))]
+mod receipt {
+    pub(super) const SAMPLE: &str = "Đà Nẵng 😀 𝔾";
+
+    #[derive(PartialEq, Eq)]
+    pub(super) struct PageState<'a> {
+        pub(super) field: &'a str,
+        pub(super) values: [&'a str; 4],
+        pub(super) events: u32,
+        pub(super) pastes: u32,
+        pub(super) inputs: u32,
+        pub(super) chords: u32,
+        pub(super) focus: &'a str,
+    }
+
+    pub(super) fn page_state(title: &str) -> Option<PageState<'_>> {
+        let mut parts = title.split('|');
+        if parts.next()? != "GVT" {
+            return None;
+        }
+        let state = PageState {
+            field: parts.next()?,
+            values: [parts.next()?, parts.next()?, parts.next()?, parts.next()?],
+            events: parts.next()?.parse().ok()?,
+            pastes: parts.next()?.parse().ok()?,
+            inputs: parts.next()?.parse().ok()?,
+            chords: parts.next()?.parse().ok()?,
+            focus: parts.next()?,
+        };
+        parts.next()?.starts_with("END").then_some(state)
+    }
+
+    pub(super) fn pasted_once(state: &PageState<'_>, field: &str) -> bool {
+        use std::fmt::Write;
+        let mut expected = String::new();
+        for byte in SAMPLE.bytes() {
+            if byte.is_ascii_alphanumeric() {
+                expected.push(char::from(byte));
+            } else {
+                write!(expected, "%{byte:02X}").unwrap();
+            }
+        }
+        state.field == field
+            && state.focus == field
+            && state.pastes == 1
+            && state.chords == 1
+            && state.inputs > 0
+            && ["a", "b", "c", "d"]
+                .into_iter()
+                .zip(state.values)
+                .all(|(id, value)| if id == field { value == expected } else { value.is_empty() })
+    }
+
+    pub(super) fn sequence_ok(pasted: bool, before: u32, offered: u32, restored: u32, final_mark: u32) -> bool {
+        before != 0
+            && offered != 0
+            && restored != 0
+            && restored == final_mark
+            && if pasted {
+                before != offered && offered != restored && before != restored
+            } else {
+                before == offered && offered == restored
+            }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
 
         #[test]
-        fn page_receipt_retains_escaped_values_and_event_count() {
-            let state = page_state("GVT|b||%20%7C|%0A|2|b|END - Microsoft Edge").unwrap();
-            assert_eq!(state.field, "b");
-            assert_eq!(state.values, ["", "%20%7C", "%0A"]);
-            assert_eq!(state.events, 2);
-            assert_eq!(state.focus, "b");
+        fn exact_refusal_requires_identical_field_focus_and_event_receipts() {
+            let before = page_state("GVT|a|||||0|0|0|0|a|END").unwrap();
+            for changed in ["GVT|a|||||1|0|0|0|a|END", "GVT|a|||||0|0|0|0|b|END", "GVT|a|x||||0|0|0|0|a|END"] {
+                assert!(before != page_state(changed).unwrap());
+            }
+        }
+        #[test]
+        fn receipts_require_exact_field_chord_paste_and_restore() {
+            let sample = "%C4%90%C3%A0%20N%E1%BA%B5ng%20%F0%9F%98%80%20%F0%9D%94%BE";
+            let title = format!("GVT|b||{sample}|||5|1|1|1|b|END - Microsoft Edge");
+            let mut state = page_state(&title).unwrap();
+            assert!(pasted_once(&state, "b"));
+            assert!(!pasted_once(&state, "c"));
+            state.pastes = 2;
+            assert!(!pasted_once(&state, "b"));
             assert!(page_state("GVT|b||||0|b").is_none());
+            assert!(sequence_ok(true, 1, 2, 3, 3));
+            assert!(!sequence_ok(true, 1, 2, 2, 2));
+            assert!(!sequence_ok(true, 1, 2, 3, 4));
+            assert!(sequence_ok(false, 1, 1, 1, 1));
+            assert!(!sequence_ok(false, 1, 2, 3, 3));
         }
     }
 }
