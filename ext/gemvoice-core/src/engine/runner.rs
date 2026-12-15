@@ -584,6 +584,9 @@ impl Runner {
             };
             let paste_now = settings.paste_method == PasteMethod::Paste;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(windows)]
+                paste::deliver_with_shortcut(&text, paste_now, Some(settings.hotkey), done);
+                #[cfg(not(windows))]
                 paste::deliver(&text, paste_now, settings.restore_clipboard, done);
             }));
             if result.is_err() && !sent.get() {
@@ -600,8 +603,14 @@ impl Runner {
         let current = self.machine.phase() == Phase::Pasting && self.machine.session() == session;
         let paste_wanted = self.shared.settings().paste_method == PasteMethod::Paste;
         let done = json!({ "session": session, "outcome": outcome, "paste_wanted": paste_wanted });
-        // Windows never copies on its own; a refusal says why nothing was
-        // typed in the HUD and on Home for the error hold.
+        // Show delivery refusals on Home and in the HUD instead of
+        // confirming a paste that did not happen.
+        #[cfg(target_os = "macos")]
+        if current && matches!(outcome, PasteOutcome::PostDenied | PasteOutcome::Interrupted | PasteOutcome::Manual) {
+            debug_log::event("dictation.done", done);
+            self.notice(paste::message(outcome, paste_wanted));
+            return;
+        }
         #[cfg(windows)]
         if outcome.refused() {
             if current {
@@ -615,14 +624,7 @@ impl Runner {
         }
         debug_log::event("dictation.done", done);
         #[cfg(not(windows))]
-        let message = match outcome {
-            PasteOutcome::Pasted => "Pasted",
-            PasteOutcome::Copied if paste_wanted => {
-                "Copied to the clipboard; allow Accessibility to paste automatically"
-            }
-            PasteOutcome::Copied => "Copied to the clipboard",
-            PasteOutcome::Failed => "Could not use the clipboard",
-        };
+        let message = paste::message(outcome, paste_wanted);
         #[cfg(windows)]
         let message = paste::message(outcome);
         self.back_to_idle(Some(message));
@@ -666,7 +668,6 @@ impl Runner {
 
     /// Shows a refused insertion like an error: in the HUD and on Home for
     /// the error hold, then idle. The text is already in History.
-    #[cfg(windows)]
     fn notice(&mut self, message: &str) {
         if self.machine.apply(Event::Fault).is_err() {
             return;

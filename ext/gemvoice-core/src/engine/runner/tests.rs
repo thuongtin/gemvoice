@@ -452,7 +452,6 @@ fn option_click_disarms_a_menu_bar_recording_and_option_drag_cancels_a_hold() {
 }
 
 /// Puts the runner in Pasting for a new session, as a transcript would.
-#[cfg(windows)]
 fn pasting(f: &mut Fixture) -> u64 {
     f.runner.machine.apply(Event::Start).unwrap();
     f.runner.machine.apply(Event::Stop).unwrap();
@@ -539,4 +538,15 @@ fn history_only_persists_the_transcript_without_insertion() {
     let saved = Store::new(dir.path()).load_history();
     assert_eq!(saved.entries.len(), 1);
     assert_eq!(saved.entries[0].transcript, transcript);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn missing_post_access_is_a_notice_not_a_paste_confirmation() {
+    let mut f = Fixture::new();
+    let session = pasting(&mut f);
+    f.runner.pasted(session, PasteOutcome::PostDenied);
+    assert_eq!(f.view().phase, Phase::Error);
+    assert!(f.view().error.as_deref().unwrap().contains("Post Events"));
+    assert!(f.view().message.is_none());
 }

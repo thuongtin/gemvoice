@@ -3,8 +3,8 @@
 //! when a dictation starts and compared again right before the text goes in.
 //! A different (or missing) target means the user moved on, so nothing is
 //! inserted (fail-closed, like the macOS state machine). A classic Edit or
-//! RichEdit control gets `EM_REPLACESEL` at its own handle; any other field
-//! is left alone. Read-only and higher-integrity targets are never written.
+//! RichEdit control gets `EM_REPLACESEL` at its own handle; other fields need
+//! another identity check before a clipboard chord. Read-only and higher-integrity targets are never written.
 
 use serde::Serialize;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -99,7 +99,7 @@ pub fn decide(armed: Option<Target>, current: Option<Target>, probe: impl Fn(&Ta
 /// `ES_READONLY`.
 const ES_READONLY: isize = 0x0800;
 
-fn class_name(window: isize) -> String {
+pub(super) fn class_name(window: isize) -> String {
     let mut buffer = [0u16; 64];
     // SAFETY: the buffer and its length match; a stale handle yields 0.
     let len = unsafe { GetClassNameW(window as _, buffer.as_mut_ptr(), buffer.len() as i32) };
@@ -109,7 +109,7 @@ fn class_name(window: isize) -> String {
 /// Whether a window class is a classic Edit or RichEdit control (Notepad's
 /// `RichEditD2DPT` too), which takes `EM_REPLACESEL` in one message.
 pub fn is_text_control(class: &str) -> bool {
-    class.eq_ignore_ascii_case("Edit") || class.to_ascii_lowercase().starts_with("richedit")
+    super::paste_target::is_edit(class)
 }
 
 /// The integrity level (the RID of the token's mandatory label) of a process.
@@ -166,7 +166,43 @@ pub(crate) fn elevated(window: isize) -> bool {
     unsafe { CloseHandle(process) };
     // SAFETY: the pseudo handle of this process needs no closing.
     let ours = integrity(unsafe { GetCurrentProcess() });
-    matches!((theirs, ours), (Some(t), Some(o)) if t > o)
+    !matches!((theirs, ours), (Some(t), Some(o)) if t <= o)
+}
+
+/// Only the basename is used for dispatch, never logged.
+pub(super) fn application(pid: u32) -> Option<String> {
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+    let mut path = vec![0u16; 32768];
+    let mut len = path.len() as u32;
+    // SAFETY: the process is queried and closed here; len bounds the buffer.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let ok = QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+    }
+    let path = String::from_utf16_lossy(&path[..len as usize]);
+    Some(path.rsplit('\\').next()?.to_ascii_lowercase())
+}
+
+/// Recheck foreground handles after potentially slow UI Automation calls.
+pub(super) fn foreground_thread(t: &Target) -> Option<u32> {
+    let mut pid = 0;
+    let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: these queries take handles and valid local out pointers.
+    unsafe {
+        let window = GetForegroundWindow();
+        let thread = GetWindowThreadProcessId(window, &mut pid);
+        if thread == 0 || window as isize != t.window || pid != t.pid || GetGUIThreadInfo(thread, &mut info) == 0 {
+            return None;
+        }
+        (info.hwndFocus as isize == t.control).then_some(thread)
+    }
 }
 
 /// What Windows says about `target` now.
@@ -183,7 +219,7 @@ pub fn probe(target: &Target) -> Probe {
         alive,
         bound,
         read_only: style & ES_READONLY != 0 || super::uia::focused_read_only(),
-        elevated: elevated(target.window),
+        elevated: elevated(target.window) || (target.control != target.window && elevated(target.control)),
     }
 }
 

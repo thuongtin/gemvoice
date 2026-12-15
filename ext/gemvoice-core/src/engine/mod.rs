@@ -626,7 +626,7 @@ impl Engine {
                     let message = match outcome {
                         PasteOutcome::Pasted => "Pasted the last transcript",
                         PasteOutcome::Copied => "Copied the last transcript; allow Accessibility to paste",
-                        PasteOutcome::Failed => "Could not use the clipboard",
+                        other => paste::message(other, true),
                     };
                     #[cfg(windows)]
                     let message = paste::last_message(outcome);
@@ -761,7 +761,10 @@ impl Engine {
             permissions::Pane::InputMonitoring => {
                 permissions::request_input_monitoring();
             }
-            permissions::Pane::Accessibility => {}
+            permissions::Pane::Accessibility => {
+                #[cfg(target_os = "macos")]
+                permissions::request_post_access();
+            }
             #[cfg(windows)]
             permissions::Pane::StartupApps => {}
         }

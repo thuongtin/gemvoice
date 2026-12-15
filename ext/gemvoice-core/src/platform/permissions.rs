@@ -96,7 +96,7 @@ fn input_monitoring() -> Access {
 pub fn check() -> Permissions {
     Permissions {
         microphone: microphone(),
-        accessibility: if accessibility_trusted() { Access::Granted } else { Access::Denied },
+        accessibility: if accessibility_trusted() && post_allowed() { Access::Granted } else { Access::Denied },
         input_monitoring: input_monitoring(),
     }
 }
@@ -122,4 +122,70 @@ pub fn request_microphone() {
 /// Opens a System Settings pane.
 pub fn open(pane: Pane) -> std::io::Result<()> {
     std::process::Command::new("/usr/bin/open").arg(pane.url()).spawn().map(|_| ())
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestPostEventAccess() -> bool;
+}
+
+// This crate does not enable objc2-foundation's NSProcessInfo feature.
+// Mirror NSOperatingSystemVersion's three NSInteger fields for msg_send.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Version {
+    major: isize,
+    minor: isize,
+    patch: isize,
+}
+
+// SAFETY: NSOperatingSystemVersion is an anonymous three-NSInteger struct.
+unsafe impl objc2::Encode for Version {
+    const ENCODING: objc2::Encoding = objc2::Encoding::Struct("?", &[isize::ENCODING; 3]);
+}
+
+fn split_accessibility(major: isize, minor: isize) -> bool {
+    (major, minor) >= (27, 3)
+}
+
+fn split() -> bool {
+    // SAFETY: processInfo is a singleton and operatingSystemVersion returns
+    // NSOperatingSystemVersion by value.
+    let version: Version = unsafe {
+        let info: &objc2::runtime::AnyObject = objc2::msg_send![objc2::class!(NSProcessInfo), processInfo];
+        objc2::msg_send![info, operatingSystemVersion]
+    };
+    split_accessibility(version.major, version.minor)
+}
+
+pub(super) fn automatic_allowed(trusted: bool) -> bool {
+    !split() || (trusted && post_allowed())
+}
+
+fn post_allowed() -> bool {
+    // SAFETY: preflight never prompts. Older systems use AX trust alone.
+    !split() || unsafe { CGPreflightPostEventAccess() }
+}
+
+pub(crate) fn request_post_access() {
+    if !post_allowed() {
+        // SAFETY: only reached by an explicit Accessibility button press.
+        unsafe { CGRequestPostEventAccess() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_is_only_a_gate_after_the_split() {
+        for version in [(15, 6), (26, 9), (27, 0), (27, 2)] {
+            assert!(!split_accessibility(version.0, version.1));
+        }
+        assert!(split_accessibility(27, 3));
+        assert!(split_accessibility(28, 0));
+        let _ = split();
+    }
 }
