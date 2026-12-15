@@ -235,10 +235,10 @@ fn clipboard_paste(
             true
         })
     });
-    if outcome == PasteOutcome::Pasted {
-        if let Some(offer) = &offer {
-            offer.post_completed();
-        }
+    if outcome == PasteOutcome::Pasted
+        && let Some(offer) = &offer
+    {
+        offer.post_completed();
     }
     if matches!(delivery, Delivery::Eager { temporary: false }) || !state.owns(mark) {
         state.keep(generation);

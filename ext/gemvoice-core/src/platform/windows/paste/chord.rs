@@ -84,6 +84,7 @@ mod tests {
             assert!(!terminal(exe));
         }
         assert_eq!(MARKERS.len(), 3);
+        assert!(!MARKERS.contains(&LEGACY_MARKER));
         assert!(MARKERS.iter().all(|s| !s.contains('\0') && !s.is_empty()));
     }
 
