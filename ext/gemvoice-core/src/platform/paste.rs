@@ -6,6 +6,9 @@ mod keys;
 mod layout;
 mod promise;
 
+#[cfg(test)]
+pub(crate) use keys::guarded_chunks;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};

@@ -82,7 +82,12 @@ fn chunks(text: &str, paced: bool, mut emit: impl FnMut(&[u16]) -> bool) -> bool
     len == 0 || emit(&buffer[..len])
 }
 
-fn guarded_chunks(text: &str, paced: bool, cancel: &AtomicBool, mut emit: impl FnMut(&[u16]) -> bool) -> bool {
+pub(crate) fn guarded_chunks(
+    text: &str,
+    paced: bool,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(&[u16]) -> bool,
+) -> bool {
     chunks(text, paced, |units| !cancel.load(Ordering::Acquire) && emit(units))
 }
 

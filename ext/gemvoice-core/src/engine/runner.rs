@@ -166,7 +166,11 @@ impl Runner {
                 Phase::Idle | Phase::Error => self.start(Instant::now()),
                 _ => {}
             },
-            Command::Cancel => self.cancel(),
+            Command::Cancel(_at) => {
+                #[cfg(target_os = "macos")]
+                self.shared.cancel_replay(_at);
+                self.cancel();
+            }
             Command::Transcribed { session, result } => self.transcribed(session, *result),
             Command::Pasted { session, outcome } => self.pasted(session, outcome),
             Command::SettingsChanged => {
@@ -223,6 +227,13 @@ impl Runner {
     }
 
     fn key(&mut self, input: KeyInput, at: Instant) {
+        let escape = matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. });
+        // Replay does not own the phase. Preserve normal shortcut capture,
+        // matcher and dictation handling even when it is running.
+        #[cfg(target_os = "macos")]
+        if escape {
+            self.shared.cancel_replay(at);
+        }
         if let Some(capture) = self.capture.as_mut() {
             match capture.feed(input) {
                 CaptureStep::Pending => return,
@@ -241,9 +252,7 @@ impl Runner {
             return;
         }
         let phase = self.machine.phase();
-        if matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. })
-            && (escape_cancels(phase) || phase == Phase::Pasting)
-        {
+        if escape && (escape_cancels(phase) || phase == Phase::Pasting) {
             debug_log::event("hotkey.escape", json!({ "phase": phase.as_str() }));
             self.cancel();
             return;
