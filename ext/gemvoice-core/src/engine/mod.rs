@@ -49,7 +49,7 @@ enum Command {
     Start,
     Stop,
     Toggle,
-    Cancel,
+    Cancel(Instant),
     Transcribed { session: u64, result: Box<Result<Outcome, GeminiError>> },
     Pasted { session: u64, outcome: PasteOutcome },
     SettingsChanged,
@@ -71,6 +71,8 @@ struct View {
     message: Option<String>,
     file: FileView,
     file_cancel: Option<Arc<AtomicBool>>,
+    #[cfg(target_os = "macos")]
+    replay: Option<(Instant, Arc<AtomicBool>)>,
     /// This dictation streams to the Live API.
     live: bool,
     live_text: LiveText,
@@ -97,6 +99,8 @@ impl Default for View {
             message: None,
             file: FileView::default(),
             file_cancel: None,
+            #[cfg(target_os = "macos")]
+            replay: None,
             live: false,
             live_text: LiveText::default(),
         }
@@ -173,6 +177,16 @@ fn refresh_client(
 }
 
 impl Shared {
+    #[cfg(target_os = "macos")]
+    fn cancel_replay(&self, at: Instant) {
+        // A queued Escape or Cancel may predate the current replay.
+        if let Some((started, token)) = &lock(&self.view).replay
+            && *started <= at
+        {
+            token.store(true, Ordering::Release);
+        }
+    }
+
     fn bump(&self) {
         self.version.fetch_add(1, Ordering::SeqCst);
     }
@@ -186,13 +200,55 @@ impl Shared {
     }
 
     fn update_view(&self, f: impl FnOnce(&mut View)) {
+        self.update_view_if(|view| {
+            f(view);
+            true
+        });
+    }
+
+    fn update_view_if(&self, f: impl FnOnce(&mut View) -> bool) {
         {
             let mut view = lock(&self.view);
-            f(&mut view);
+            if !f(&mut view) {
+                return;
+            }
             self.bump();
         }
         if let Some(wake) = self.wake.get() {
             wake();
+        }
+    }
+
+    fn snapshot(&self, version: u64, key_tap_active: bool) -> Snapshot {
+        let view = lock(&self.view).clone();
+        let data = lock(&self.data);
+        let meter = view.meter(&self.levels);
+        Snapshot {
+            version,
+            phase: view.phase.as_str(),
+            #[cfg(target_os = "macos")]
+            replaying: view.replay.is_some(),
+            #[cfg(windows)]
+            replaying: false,
+            elapsed_ms: meter.elapsed_ms,
+            rms_dbfs: meter.rms_dbfs,
+            peak_dbfs: meter.peak_dbfs,
+            live: view.live,
+            live_text: meter.live_text,
+            capturing_hotkey: view.capturing_hotkey,
+            monitoring: view.monitoring,
+            device: view.device,
+            error: view.error,
+            message: view.message,
+            hotkey_label: data.settings.hotkey.label(),
+            key_tap_active,
+            hud_position: data.settings.hud_position,
+            latest: data.history.entries.first().cloned(),
+            history_count: data.history.entries.len(),
+            total_cost_usd: data.history.total_cost(),
+            vocabulary_active: data.vocabulary.entries.iter().filter(|e| e.enabled).count(),
+            vocabulary_total: data.vocabulary.entries.len(),
+            file: view.file,
         }
     }
 
@@ -369,6 +425,8 @@ impl View {
 pub struct Snapshot {
     pub version: u64,
     pub phase: &'static str,
+    /// A cancellable Paste Last delivery, independent of the dictation phase.
+    pub replaying: bool,
     pub elapsed_ms: u64,
     pub rms_dbfs: f32,
     pub peak_dbfs: f32,
@@ -396,6 +454,48 @@ pub struct Snapshot {
 pub struct KeyStatus {
     pub source: Option<&'static str>,
     pub masked: Option<String>,
+}
+
+/// Replay runs independently of the dictation phase. The Arc identity is
+/// its generation: an old completion must never disarm a newer replay.
+#[cfg(target_os = "macos")]
+struct Replay {
+    shared: Arc<Shared>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "macos")]
+impl Replay {
+    fn register(shared: Arc<Shared>) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        shared.update_view(|view| {
+            if let Some((_, previous)) = view.replay.replace((Instant::now(), cancel.clone())) {
+                previous.store(true, Ordering::Release);
+            }
+        });
+        Self { shared, cancel }
+    }
+
+    fn finish(&self, message: Option<&str>) {
+        self.shared.update_view_if(|view| {
+            if !view.replay.as_ref().is_some_and(|(_, token)| Arc::ptr_eq(token, &self.cancel)) {
+                return false;
+            }
+            view.replay = None;
+            if let Some(message) = message {
+                view.message = Some(message.into());
+            }
+            true
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Replay {
+    fn drop(&mut self) {
+        // Covers a failed spawn or unwind before the delivery callback.
+        self.finish(None);
+    }
 }
 
 /// The running engine; dropping it stops the threads.
@@ -502,33 +602,7 @@ impl Engine {
     pub fn snapshot(&self) -> Snapshot {
         // Read the version first. A concurrent edit may cause one extra
         // refresh, never a stale view tagged with a newer version.
-        let version = self.version();
-        let view = lock(&self.shared.view).clone();
-        let data = lock(&self.shared.data);
-        let meter = view.meter(&self.shared.levels);
-        Snapshot {
-            version,
-            phase: view.phase.as_str(),
-            elapsed_ms: meter.elapsed_ms,
-            rms_dbfs: meter.rms_dbfs,
-            peak_dbfs: meter.peak_dbfs,
-            live: view.live,
-            live_text: meter.live_text,
-            capturing_hotkey: view.capturing_hotkey,
-            monitoring: view.monitoring,
-            device: view.device,
-            error: view.error,
-            message: view.message,
-            hotkey_label: data.settings.hotkey.label(),
-            key_tap_active: self.key_tap_active(),
-            hud_position: data.settings.hud_position,
-            latest: data.history.entries.first().cloned(),
-            history_count: data.history.entries.len(),
-            total_cost_usd: data.history.total_cost(),
-            vocabulary_active: data.vocabulary.entries.iter().filter(|e| e.enabled).count(),
-            vocabulary_total: data.vocabulary.entries.len(),
-            file: view.file,
-        }
+        self.shared.snapshot(self.version(), self.key_tap_active())
     }
 
     /// Starts recording (as the hotkey would).
@@ -546,9 +620,9 @@ impl Engine {
         self.send(Command::Toggle);
     }
 
-    /// Cancels recording or transcription, or dismisses an error.
+    /// Cancels dictation or active replay, or dismisses an error.
     pub fn cancel_dictation(&self) {
-        self.send(Command::Cancel);
+        self.send(Command::Cancel(Instant::now()));
     }
 
     /// Clears the status message.
@@ -614,24 +688,34 @@ impl Engine {
             .ok_or_else(|| "There is no transcript yet".to_owned())?;
         let settings = self.settings();
         let shared = self.shared.clone();
+        #[cfg(target_os = "macos")]
+        let replay = Replay::register(shared.clone());
         std::thread::Builder::new()
             .name("gemvoice-paste-last".into())
             .spawn(move || {
                 let chars = text.chars().count();
                 #[cfg(windows)]
                 paste::arm(crate::platform::focus::capture());
-                paste::deliver(&text, true, settings.restore_clipboard, |outcome| {
+                let done = |outcome| {
                     debug_log::event("paste.last", json!({ "outcome": outcome, "chars": chars }));
                     #[cfg(not(windows))]
                     let message = match outcome {
                         PasteOutcome::Pasted => "Pasted the last transcript",
                         PasteOutcome::Copied => "Copied the last transcript; allow Accessibility to paste",
-                        PasteOutcome::Failed => "Could not use the clipboard",
+                        other => paste::message(other, true),
                     };
                     #[cfg(windows)]
                     let message = paste::last_message(outcome);
+                    // Disarm at delivery, before a delayed clipboard restore.
+                    #[cfg(target_os = "macos")]
+                    replay.finish(Some(message));
+                    #[cfg(windows)]
                     shared.update_view(|v| v.message = Some(message.into()));
-                });
+                };
+                #[cfg(target_os = "macos")]
+                paste::deliver_cancellable(&text, true, settings.restore_clipboard, &replay.cancel, done);
+                #[cfg(windows)]
+                paste::deliver(&text, true, settings.restore_clipboard, done);
             })
             .map_err(|_| "Could not start paste worker".to_owned())?;
         Ok(())
@@ -761,7 +845,10 @@ impl Engine {
             permissions::Pane::InputMonitoring => {
                 permissions::request_input_monitoring();
             }
-            permissions::Pane::Accessibility => {}
+            permissions::Pane::Accessibility => {
+                #[cfg(target_os = "macos")]
+                permissions::request_post_access();
+            }
             #[cfg(windows)]
             permissions::Pane::StartupApps => {}
         }
@@ -806,6 +893,8 @@ impl Engine {
             return;
         };
         debug_log::event("app.stop", serde_json::Value::Null);
+        #[cfg(target_os = "macos")]
+        self.shared.cancel_replay(Instant::now());
         self.tap.request_stop();
         self.cancel_file();
         self.send(Command::Shutdown);

@@ -407,7 +407,7 @@ fn option_chord_keeps_a_menu_bar_recording_but_cancels_its_own_hold() {
     f.key(chord);
     assert_eq!(f.view().phase, Phase::Recording);
     f.key(flags(Modifiers::NONE));
-    f.runner.handle(Command::Cancel);
+    f.runner.handle(Command::Cancel(Instant::now()));
 
     // A recording started by the Option press itself is still cancelled by a chord.
     let mut f = Fixture::new();
@@ -452,7 +452,6 @@ fn option_click_disarms_a_menu_bar_recording_and_option_drag_cancels_a_hold() {
 }
 
 /// Puts the runner in Pasting for a new session, as a transcript would.
-#[cfg(windows)]
 fn pasting(f: &mut Fixture) -> u64 {
     f.runner.machine.apply(Event::Start).unwrap();
     f.runner.machine.apply(Event::Stop).unwrap();
@@ -471,7 +470,7 @@ fn a_refused_insertion_shows_a_notice_and_a_cancel_or_insert_goes_idle() {
     assert_eq!(view.phase, Phase::Error, "the HUD shows refusals");
     assert_eq!(view.error.as_deref(), Some(paste::message(PasteOutcome::Unsupported)));
     assert!(f.runner.error_at.is_some(), "held, then idle");
-    f.runner.handle(Command::Cancel);
+    f.runner.handle(Command::Cancel(Instant::now()));
     assert_eq!(f.view().phase, Phase::Idle, "Escape dismisses the notice");
 
     for (outcome, line) in [
@@ -539,4 +538,149 @@ fn history_only_persists_the_transcript_without_insertion() {
     let saved = Store::new(dir.path()).load_history();
     assert_eq!(saved.entries.len(), 1);
     assert_eq!(saved.entries[0].transcript, transcript);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn missing_post_access_is_a_notice_not_a_paste_confirmation() {
+    let mut f = Fixture::new();
+    let session = pasting(&mut f);
+    f.runner.pasted(session, PasteOutcome::PostDenied);
+    assert_eq!(f.view().phase, Phase::Error);
+    assert!(f.view().error.as_deref().unwrap().contains("Post Events"));
+    assert!(f.view().message.is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn escape_and_cancel_interrupt_only_the_active_paste() {
+    for escape in [false, true] {
+        let mut f = Fixture::new();
+        let session = pasting(&mut f);
+        let token = f.runner.cancel.clone();
+        if escape {
+            f.key(down(KEY_ESCAPE));
+        } else {
+            f.runner.handle(Command::Cancel(Instant::now()));
+        }
+        assert!(token.load(Ordering::Acquire));
+        assert_eq!(f.runner.machine.phase(), Phase::Pasting);
+        f.runner.pasted(session, PasteOutcome::Cancelled);
+        assert_eq!(f.view().phase, Phase::Idle);
+        assert!(f.view().message.unwrap().contains("History"));
+        f.runner.handle(Command::Start);
+        assert!(!f.runner.cancel.load(Ordering::Acquire));
+        assert!(token.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn escape_and_cancel_stop_paced_paste_last_but_not_the_next_replay() {
+    use crate::engine::Replay;
+
+    for escape in [true, false] {
+        let mut f = Fixture::new();
+        let replay = Replay::register(f.runner.shared.clone());
+        let mut sent = Vec::new();
+        let completed = paste::guarded_chunks("a😀\nb", true, &replay.cancel, |units| {
+            sent.extend_from_slice(units);
+            if escape {
+                f.key(down(KEY_ESCAPE));
+            } else {
+                f.runner.handle(Command::Cancel(Instant::now()));
+            }
+            true
+        });
+        assert!(!completed);
+        assert_eq!(sent, [u16::from(b'a')]);
+        assert_eq!(f.view().phase, Phase::Idle);
+        assert!(!f.runner.cancel.load(Ordering::Acquire));
+        replay.finish(Some("Cancelled"));
+        assert!(f.view().replay.is_none());
+
+        let next = Replay::register(f.runner.shared.clone());
+        drop(replay); // The previous worker may still have been restoring.
+        let mut count = 0;
+        assert!(paste::guarded_chunks("x😀\ny", true, &next.cancel, |_| {
+            count += 1;
+            true
+        }));
+        assert_eq!(count, 4);
+        f.key(down(KEY_ESCAPE));
+        assert!(next.cancel.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn idle_escape_and_stale_replay_events_cannot_cancel_a_later_delivery() {
+    use crate::engine::Replay;
+
+    let mut f = Fixture::new();
+    f.key(down(KEY_ESCAPE));
+    assert_eq!(f.view().phase, Phase::Idle);
+    assert!(f.view().replay.is_none() && f.wakes.try_recv().is_err());
+
+    let old = Replay::register(f.runner.shared.clone());
+    let current = Replay::register(f.runner.shared.clone());
+    assert!(old.cancel.load(Ordering::Acquire));
+    assert_eq!(f.wakes.try_iter().count(), 2);
+    old.finish(Some("Stale"));
+    drop(old);
+    assert!(f.view().message.is_none() && f.wakes.try_recv().is_err());
+    let before = f.view().replay.unwrap().0 - Duration::from_millis(1);
+    f.runner.handle(Command::Key(down(KEY_ESCAPE), before));
+    f.runner.handle(Command::Cancel(before));
+    f.key(KeyInput::Down { code: KEY_ESCAPE, modifiers: Modifiers::NONE, repeat: true });
+    assert!(!current.cancel.load(Ordering::Acquire));
+    drop(current); // A failed spawn never gets a delivery callback.
+    f.wakes.try_recv().unwrap();
+    assert!(f.view().replay.is_none());
+    assert!(f.wakes.try_recv().is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn replay_publishes_both_edges_while_idle_without_a_key_tap() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use crate::engine::Replay;
+
+    for outcome in [Some("Pasted"), Some("Cancelled"), Some("Failed"), None] {
+        let mut f = Fixture::new();
+        let shared = f.runner.shared.clone();
+        let snapshot = || shared.snapshot(shared.version.load(Ordering::SeqCst), false);
+        let before = snapshot();
+        assert!(!before.replaying);
+        let replay = Replay::register(shared.clone());
+        f.wakes.try_recv().unwrap();
+        let active = snapshot();
+        assert!(active.replaying && !active.key_tap_active);
+        assert_eq!(active.phase, "idle");
+        assert_eq!(active.version, before.version + 1);
+
+        if outcome == Some("Cancelled") {
+            f.runner.handle(Command::Cancel(Instant::now()));
+            assert!(replay.cancel.load(Ordering::Acquire));
+        }
+        if let Some(message) = outcome {
+            replay.finish(Some(message));
+            drop(replay);
+        } else {
+            assert!(
+                catch_unwind(AssertUnwindSafe(move || {
+                    let _guard = replay;
+                    panic!("delivery failed before callback");
+                }))
+                .is_err()
+            );
+        }
+        assert_eq!(f.wakes.try_iter().count(), 1);
+        let after = snapshot();
+        assert_eq!(after.version, active.version + 1);
+        assert_eq!(after.phase, "idle");
+        assert!(!after.replaying);
+        assert_eq!(after.message.as_deref(), outcome);
+    }
 }

@@ -9,6 +9,7 @@ import { DEFAULT_HOTKEY } from "./platformText";
 export const EMPTY_STATUS: Status = {
   version: -1,
   phase: "idle",
+  replaying: false,
   elapsedMs: 0,
   rmsDbfs: -100,
   peakDbfs: -100,
@@ -144,6 +145,9 @@ export function toggleLaunchAtLogin(): void {
 export function isBusy(phase: string): boolean {
   return phase === "recording" || phase === "transcribing" || phase === "pasting";
 }
+
+/** Replay can be stopped without an active dictation or key listener. */
+export const canCancel = computed(() => isBusy(status().phase) || status().replaying);
 
 /** A short title for a dictation phase. */
 export function phaseTitle(phase: string): string {

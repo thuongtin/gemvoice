@@ -1,4 +1,4 @@
-//! Windows clipboard access for explicit Copy and test fixture snapshots.
+//! Windows clipboard access for explicit Copy, transient pastes and snapshots.
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
@@ -177,14 +177,17 @@ pub enum SaveError {
 
 impl Session<'_> {
     /// The formats on the clipboard, in order.
-    fn formats(&self) -> Vec<u32> {
+    fn formats(&self) -> Result<Vec<u32>, (SaveError, Option<u32>)> {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
         let mut formats = Vec::new();
         let mut format = 0;
         loop {
             // SAFETY: the clipboard is open on this thread.
+            unsafe { SetLastError(0) };
             format = unsafe { EnumClipboardFormats(format) };
             if format == 0 {
-                return formats;
+                // Zero is both end of enumeration and failure.
+                return if unsafe { GetLastError() } == 0 { Ok(formats) } else { Err((SaveError::Unreadable, None)) };
             }
             formats.push(format);
         }
@@ -193,7 +196,11 @@ impl Session<'_> {
     /// Saves every format. Reading a delayed-rendered format asks its owner
     /// to render it now.
     pub fn save(&self) -> Result<Snapshot, (SaveError, Option<u32>)> {
-        let plan = clipboard_policy::plan(&self.formats(), |f| clipboard_policy::ole_marker(&format_name(f)))
+        self.save_bounded(MAX_SAVED_BYTES)
+    }
+
+    pub(super) fn save_bounded(&self, budget: usize) -> Result<Snapshot, (SaveError, Option<u32>)> {
+        let plan = clipboard_policy::plan(&self.formats()?, |f| clipboard_policy::ole_marker(&format_name(f)))
             .map_err(|f| (SaveError::Unsupported, Some(f)))?;
         let mut saved = Vec::with_capacity(plan.len());
         let mut total = 0usize;
@@ -203,8 +210,8 @@ impl Session<'_> {
                 Save::Synthesized | Save::OleMarker => continue,
                 // The size is checked before anything is copied, so an
                 // oversized clipboard never costs its size in memory.
-                Save::Global => read_global(format, MAX_SAVED_BYTES - total).map(Data::Global),
-                Save::EnhMetafile => read_metafile(MAX_SAVED_BYTES - total).map(Data::EnhMetafile),
+                Save::Global => read_global(format, budget - total).map(Data::Global),
+                Save::EnhMetafile => read_metafile(budget - total).map(Data::EnhMetafile),
             };
             let data = match read {
                 Read::Data(data) => data,
@@ -224,6 +231,10 @@ impl Session<'_> {
     /// Empties the clipboard and puts `snapshot` back. Every block is made
     /// before the clipboard is emptied. Whether every format went in.
     pub fn put_back(&self, snapshot: &Snapshot) -> bool {
+        self.publish(snapshot, false)
+    }
+
+    fn publish(&self, snapshot: &Snapshot, stop_on_error: bool) -> bool {
         let mut blocks: Vec<(u32, Option<HANDLE>, bool)> = snapshot
             .0
             .iter()
@@ -241,6 +252,10 @@ impl Session<'_> {
         let mut ok = true;
         for (format, handle, metafile) in blocks {
             let Some(handle) = handle else { continue };
+            if stop_on_error && !ok {
+                drop_handle(Some(handle), metafile);
+                continue;
+            }
             // SAFETY: on success the system owns the handle.
             let taken = unsafe { !SetClipboardData(format, handle).is_null() };
             if !taken {
@@ -249,6 +264,25 @@ impl Session<'_> {
             ok &= taken;
         }
         ok
+    }
+
+    /// Publish exclusion formats first. A refused marker must never leave
+    /// an unmarked transcript available to clipboard history or cloud sync.
+    pub(super) fn put_transient(&self, text: &str) -> bool {
+        use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+        let mut formats = Vec::new();
+        for name in super::chord::MARKERS {
+            let wide: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: the name is NUL-terminated and lives through registration.
+            let id = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+            if id == 0 {
+                return false;
+            }
+            formats.push((id, Data::Global(0u32.to_le_bytes().to_vec())));
+        }
+        let bytes = text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect();
+        formats.push((u32::from(CF_UNICODETEXT), Data::Global(bytes)));
+        self.publish(&Snapshot(formats, 0), true)
     }
 
     /// Empties the clipboard and puts `text` there, unmarked (the Copy button).

@@ -94,3 +94,19 @@ pub mod volume;
 /// them from the user's keys ("GVPS" in ASCII). On Windows the same value
 /// goes into `dwExtraInfo` of the `SendInput` events.
 pub(crate) const SYNTHETIC_EVENT_MARK: i64 = 0x4756_5053;
+
+#[cfg(any(windows, test))]
+#[path = "windows/paste/chord.rs"]
+mod chord;
+#[cfg(any(target_os = "macos", test))]
+#[path = "paste/chromium.rs"]
+mod chromium;
+mod clipboard_restore;
+#[cfg(any(target_os = "macos", test))]
+#[path = "paste/pacing.rs"]
+mod pacing;
+#[cfg(any(windows, test))]
+mod paste_target;
+#[cfg(any(target_os = "macos", test))]
+#[path = "paste/settle.rs"]
+mod settle;

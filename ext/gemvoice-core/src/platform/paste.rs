@@ -1,202 +1,372 @@
-//! Putting a transcript into the frontmost app: the text goes on the
-//! general pasteboard and a synthetic Cmd+V is posted. Posting keys needs
-//! Accessibility; without it the text is only copied (fail-closed: the
-//! result says so instead of claiming it pasted). The previous clipboard can
-//! be restored afterwards when nothing else changed it meanwhile and the
-//! focused element is known to take text: otherwise the Cmd+V may have gone
-//! nowhere, so the transcript stays on the clipboard to paste by hand.
+//! Automatic delivery runs off the main thread. Only publication and final
+//! replacement serialize; no clipboard lock is held while waiting for a read.
 
-use std::time::Duration;
+mod board;
+mod keys;
+mod layout;
+mod promise;
 
-use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, EventField};
-use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSWorkspace};
-use objc2_foundation::{NSArray, NSData, NSString};
+#[cfg(test)]
+pub(crate) use keys::guarded_chunks;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use objc2_app_kit::{NSPasteboard, NSWorkspace};
 use serde::Serialize;
 use serde_json::json;
 
-use super::SYNTHETIC_EVENT_MARK;
+use super::clipboard_restore::{ClipboardRestore, Decision};
 use super::focus::{self, Focus};
-use super::permissions::accessibility_trusted;
+use super::settle::PasteSettleGate;
+use super::{chromium, pacing, permissions};
 use crate::debug_log;
-use crate::hotkey::KEY_V;
 
-/// What happened to the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PasteOutcome {
-    /// Cmd+V was posted.
     Pasted,
-    /// Copied only (by choice or because Accessibility is missing).
     Copied,
-    /// The pasteboard refused the text.
     Failed,
+    PostDenied,
+    FilePromise,
+    Cancelled,
+    Interrupted,
+    Manual,
 }
 
-/// Delay before restoring the clipboard, so the target app reads ours first.
-const RESTORE_DELAY: Duration = Duration::from_millis(450);
-
-/// A saved copy of every pasteboard item and type.
-struct Snapshot(Vec<Vec<(Retained<NSString>, Retained<NSData>)>>);
-
-fn snapshot(pasteboard: &NSPasteboard) -> Snapshot {
-    let items = pasteboard.pasteboardItems().map(|items| items.to_vec()).unwrap_or_default();
-    Snapshot(
-        items
-            .iter()
-            .map(|item| {
-                item.types().to_vec().into_iter().filter_map(|t| item.dataForType(&t).map(|d| (t, d))).collect()
-            })
-            .collect(),
-    )
-}
-
-/// Prepare the saved items before taking ownership. Another application
-/// can copy even while a large restore is being assembled.
-fn restore(pasteboard: &NSPasteboard, saved: &Snapshot, expected: isize) -> bool {
-    if pasteboard.changeCount() != expected {
-        return false;
-    }
-    let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = saved
-        .0
-        .iter()
-        .map(|entries| {
-            let item = NSPasteboardItem::new();
-            for (kind, data) in entries {
-                item.setData_forType(data, kind);
-            }
-            ProtocolObject::from_retained(item)
-        })
-        .collect();
-    let items = NSArray::from_retained_slice(&items);
-    if pasteboard.changeCount() != expected {
-        return false;
-    }
-    pasteboard.clearContents();
-    saved.0.is_empty() || pasteboard.writeObjects(&items)
-}
-
-/// Puts `text` on the general pasteboard; returns the new change count.
-fn write_text(pasteboard: &NSPasteboard, text: &str) -> Option<isize> {
-    pasteboard.clearContents();
-    // SAFETY: NSPasteboardTypeString is an immutable framework constant.
-    let ok = pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
-    ok.then(|| pasteboard.changeCount())
-}
-
-/// Copies `text` to the clipboard.
-pub fn copy(text: &str) -> bool {
-    write_text(&NSPasteboard::generalPasteboard(), text).is_some()
-}
-
-/// Posts Cmd+V to the frontmost app, marked as GemVoice's own so the key
-/// tap does not read it as part of the user's shortcut.
-fn post_command_v() -> bool {
-    let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
-        return false;
-    };
-    let (Ok(down), Ok(up)) =
-        (CGEvent::new_keyboard_event(source.clone(), KEY_V, true), CGEvent::new_keyboard_event(source, KEY_V, false))
-    else {
-        return false;
-    };
-    for event in [&down, &up] {
-        event.set_flags(CGEventFlags::CGEventFlagCommand);
-        event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, SYNTHETIC_EVENT_MARK);
-    }
-    down.post(CGEventTapLocation::HID);
-    up.post(CGEventTapLocation::HID);
-    true
-}
-
-/// Pastes `text` into the frontmost app, or only copies it when `paste` is
-/// false or Accessibility is not granted. `done` receives the outcome as
-/// soon as the keystroke is posted, so the caller never waits on the
-/// clipboard restore. With `restore_clipboard`, the previous clipboard then
-/// comes back after a short delay unless something else replaced ours first
-/// or no text field has focus. Blocks for that delay; call off the main thread.
-pub fn deliver(text: &str, paste: bool, restore_clipboard: bool, done: impl FnOnce(PasteOutcome)) {
-    let trusted = accessibility_trusted();
-    let can_paste = paste && trusted;
-    let focus = can_paste.then(focus::focused);
-    // Only a known text field may get the old clipboard back: after a Cmd+V
-    // into nothing, the transcript must stay pasteable by hand.
-    let may_restore = restore_clipboard && focus == Some(Focus::Editable);
-    let pasteboard = NSPasteboard::generalPasteboard();
-    let (outcome, pending) = deliver_inner(&pasteboard, text, can_paste, may_restore);
-    debug_log::event(
-        "paste.deliver",
-        json!({
-            "outcome": outcome,
-            "paste_wanted": paste,
-            "accessibility": trusted,
-            "restore_clipboard": restore_clipboard,
-            "focus": focus,
-            "restoring": pending.is_some(),
-            "chars": text.chars().count(),
-            "frontmost": frontmost_bundle_id(),
-        }),
-    );
-    done(outcome);
-    if let Some((saved, count)) = pending {
-        std::thread::sleep(RESTORE_DELAY);
-        let restored = restore(&pasteboard, &saved, count);
-        debug_log::event("paste.restore", json!({ "restored": restored }));
-    }
-}
-
-/// Bundle id of the app that receives the paste (for "pasted into X but
-/// nothing appeared" reports).
-fn frontmost_bundle_id() -> Option<String> {
-    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
-    app.bundleIdentifier().map(|id| id.to_string())
-}
-
-/// Writes and pastes the text; the second value is the clipboard to put back
-/// (with the change count of our write) once the target app has read it.
-fn deliver_inner(
-    pasteboard: &NSPasteboard,
-    text: &str,
-    can_paste: bool,
-    restore_clipboard: bool,
-) -> (PasteOutcome, Option<(Snapshot, isize)>) {
-    let saved = if can_paste && restore_clipboard {
-        let count = pasteboard.changeCount();
-        let saved = snapshot(pasteboard);
-        if pasteboard.changeCount() != count {
-            return (PasteOutcome::Failed, None);
+pub(crate) fn message(outcome: PasteOutcome, paste_wanted: bool) -> &'static str {
+    match outcome {
+        PasteOutcome::Pasted => "Pasted",
+        PasteOutcome::Copied if paste_wanted => "Copied to the clipboard; allow Accessibility to paste automatically",
+        PasteOutcome::Copied => "Copied to the clipboard",
+        PasteOutcome::Failed => "Could not use the clipboard",
+        PasteOutcome::PostDenied => {
+            "Allow Accessibility and Post Events for GemVoice in System Settings. Text is in History"
         }
-        Some(saved)
+        PasteOutcome::FilePromise => "Clipboard has a pending file transfer. Your dictation is in History",
+        PasteOutcome::Cancelled => "Typing cancelled. Check the field for partial text. Full text is in History",
+        PasteOutcome::Interrupted => "Typing stopped. Check the field before copying from History",
+        PasteOutcome::Manual => "Paste shortcut not sent. Press Command+V to paste manually",
+    }
+}
+
+static GATE: Mutex<PasteSettleGate> = Mutex::new(PasteSettleGate::new());
+static RESTORE: Mutex<ClipboardRestore<board::Snapshot, isize>> = Mutex::new(ClipboardRestore::new());
+static CHROMIUM: chromium::Cache = chromium::Cache::new();
+
+pub fn copy(text: &str) -> bool {
+    // This can be called on the main thread, which must stay available
+    // to service a provider while a worker reads the board.
+    let Ok(_lock) = RESTORE.try_lock() else { return false };
+    let board = NSPasteboard::generalPasteboard();
+    board::write_text(&board, text, false, board.changeCount()).is_some()
+}
+
+struct Pending {
+    generation: u64,
+    offer: Option<promise::Offer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterPaste {
+    Restore,
+    Materialize,
+    Keep,
+}
+
+fn after_paste(lazy: bool, read: bool, posted: bool) -> AfterPaste {
+    if lazy && (!read || !posted) {
+        AfterPaste::Materialize
+    } else if posted {
+        AfterPaste::Restore
+    } else {
+        AfterPaste::Keep
+    }
+}
+
+impl Pending {
+    fn finish(self, board: &NSPasteboard, text: &str, posted: bool) {
+        let read = posted && self.offer.as_ref().is_some_and(promise::Offer::read);
+        let action = after_paste(self.offer.is_some(), read, posted);
+        if action == AfterPaste::Restore {
+            // Let AppKit finish the requesting callback before clearing the item.
+            std::thread::sleep(Duration::from_millis(if read { 100 } else { 450 }));
+        }
+        let mut state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = board.changeCount();
+        let result = match state.finish(self.generation, current) {
+            Decision::Superseded => "superseded",
+            Decision::ChangedExternally => "changed",
+            Decision::Restore(saved) => match action {
+                AfterPaste::Restore if board::restore(board, saved, current) => "restored",
+                AfterPaste::Materialize if board::write_text(board, text, true, current).is_some() => "kept",
+                AfterPaste::Keep => "kept",
+                _ => "failed",
+            },
+        };
+        debug_log::event("paste.restore", json!({"result":result,"read":read}));
+    }
+}
+
+fn clipboard_paste(
+    text: &str,
+    restore: bool,
+    target: i32,
+    gap: Duration,
+    focus: Focus,
+    cancel: &AtomicBool,
+) -> (PasteOutcome, Option<Pending>) {
+    let code = layout::key_code();
+    let mut state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
+    let board = NSPasteboard::generalPasteboard();
+    let before = board.changeCount();
+    let can_offer = restore && promise::available();
+    // The promise check applies even when AppKit cannot serve a lazy
+    // offer or AX cannot classify the current field.
+    let saved = if restore && !state.owns(before) {
+        match board::snapshot(&board) {
+            Ok(snapshot) => Some(snapshot),
+            Err(board::SnapshotError::IncompleteFilePromise) => return (PasteOutcome::FilePromise, None),
+            Err(board::SnapshotError::Unreadable) => return (PasteOutcome::Failed, None),
+        }
     } else {
         None
     };
-    let Some(count) = write_text(pasteboard, text) else {
-        return (PasteOutcome::Failed, None);
-    };
-    if !can_paste || !post_command_v() {
-        return (PasteOutcome::Copied, None);
+    if !keys::frontmost(target) {
+        return (PasteOutcome::Interrupted, None);
     }
-    (PasteOutcome::Pasted, saved.map(|saved| (saved, count)))
+    // A provider may have spent time rendering the old clipboard.
+    let lazy = can_offer && promise::available();
+    let temporary = lazy || (restore && focus == Focus::Editable);
+    // Without a rollback snapshot, this is the commit point. A later
+    // Escape cannot undo the destructive write and must not skip Command+V.
+    if cancel.load(Ordering::Acquire) {
+        return (PasteOutcome::Cancelled, None);
+    }
+    let result = if lazy {
+        promise::offer_lazily(&board, text, before).map(|(mark, offer)| (mark, Some(offer)))
+    } else {
+        board::write_text(&board, text, temporary, before).map(|mark| (mark, None))
+    };
+    let Some((mark, offer)) = result else { return (PasteOutcome::Failed, None) };
+    let generation = state.publish(before, mark, saved);
+    std::thread::sleep(gap);
+    let outcome =
+        post_published(&board, &mut state, generation, mark, cancel, |ready| keys::command_v(code, gap, target, ready));
+    if !temporary || !state.owns(mark) {
+        state.keep(generation);
+        return (outcome, None);
+    }
+    (outcome, Some(Pending { generation, offer }))
+}
+
+fn post_published(
+    board: &NSPasteboard,
+    state: &mut ClipboardRestore<board::Snapshot, isize>,
+    generation: u64,
+    mark: isize,
+    cancel: &AtomicBool,
+    post: impl FnOnce(&dyn Fn() -> bool) -> bool,
+) -> PasteOutcome {
+    // publish can carry over the previous dictation's original even if
+    // restore was just turned off. Keep it until the key-down decision.
+    let reversible = state.owns(mark);
+    let cancelled = || reversible && cancel.load(Ordering::Acquire);
+    if post(&|| board.changeCount() == mark && !cancelled()) {
+        return PasteOutcome::Pasted;
+    }
+    let current = board.changeCount();
+    if cancelled() {
+        return match state.finish(generation, current) {
+            Decision::Restore(saved) => {
+                if board::restore(board, saved, mark) {
+                    PasteOutcome::Cancelled
+                } else {
+                    PasteOutcome::Failed
+                }
+            }
+            Decision::ChangedExternally | Decision::Superseded => PasteOutcome::Interrupted,
+        };
+    }
+    if current == mark { PasteOutcome::Manual } else { PasteOutcome::Interrupted }
+}
+
+fn deliver_inner(text: &str, paste: bool, restore: bool, cancel: &AtomicBool) -> (PasteOutcome, Option<Pending>) {
+    if cancel.load(Ordering::Acquire) {
+        return (PasteOutcome::Cancelled, None);
+    }
+    let trusted = permissions::accessibility_trusted();
+    if paste && !permissions::automatic_allowed(trusted) {
+        return (PasteOutcome::PostDenied, None);
+    }
+    if (!paste || !trusted) && restore {
+        // Legacy AX denial normally falls back to Copy, but this automatic
+        // write must also leave an unfulfilled file promise untouched.
+        let state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
+        let board = NSPasteboard::generalPasteboard();
+        let before = board.changeCount();
+        if !state.owns(before) {
+            match board::snapshot(&board) {
+                Ok(_) => {}
+                Err(board::SnapshotError::IncompleteFilePromise) => return (PasteOutcome::FilePromise, None),
+                Err(board::SnapshotError::Unreadable) => return (PasteOutcome::Failed, None),
+            }
+        }
+        if cancel.load(Ordering::Acquire) {
+            return (PasteOutcome::Cancelled, None);
+        }
+        let ok = board::write_text(&board, text, false, before).is_some();
+        return (if ok { PasteOutcome::Copied } else { PasteOutcome::Failed }, None);
+    }
+    if !paste || !trusted {
+        return (if copy(text) { PasteOutcome::Copied } else { PasteOutcome::Failed }, None);
+    }
+    let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
+        return (PasteOutcome::Interrupted, None);
+    };
+    let target = keys::pid(&app);
+    let bundle = app.bundleIdentifier().map(|id| id.to_string()).unwrap_or_default();
+    let paced = pacing::paced_typing(&bundle);
+    let identity = if paced {
+        let Some(identity) = focus::TypingTarget::capture(target) else { return (PasteOutcome::Interrupted, None) };
+        Some(identity)
+    } else {
+        None
+    };
+    let typing = paced
+        || app
+            .bundleURL()
+            .and_then(|url| url.path())
+            .is_some_and(|path| CHROMIUM.needs_typing(target, Path::new(&path.to_string())));
+    let mut gate = GATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let wait = gate.remaining(Instant::now());
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
+    let focus = if restore && !typing { focus::focused() } else { Focus::Unknown };
+    let result = if typing {
+        let typed = keys::type_text(text, target, identity.as_ref(), cancel);
+        let outcome = if typed {
+            PasteOutcome::Pasted
+        } else if cancel.load(Ordering::Acquire) {
+            PasteOutcome::Cancelled
+        } else {
+            PasteOutcome::Interrupted
+        };
+        (outcome, None)
+    } else {
+        clipboard_paste(text, restore, target, pacing::gap(&bundle), focus, cancel)
+    };
+    if result.0 == PasteOutcome::Pasted {
+        gate.posted(Instant::now());
+    }
+    debug_log::event("paste.target", json!({"focus":focus,"typing":typing,"paced":paced}));
+    result
+}
+
+pub fn deliver(text: &str, paste: bool, restore_clipboard: bool, done: impl FnOnce(PasteOutcome)) {
+    deliver_cancellable(text, paste, restore_clipboard, &AtomicBool::new(false), done);
+}
+
+pub(crate) fn deliver_cancellable(
+    text: &str,
+    paste: bool,
+    restore_clipboard: bool,
+    cancel: &AtomicBool,
+    done: impl FnOnce(PasteOutcome),
+) {
+    objc2::rc::autoreleasepool(|_| {
+        let (outcome, pending) = deliver_inner(text, paste, restore_clipboard, cancel);
+        debug_log::event(
+            "paste.deliver",
+            json!({
+                "outcome":outcome,"paste_wanted":paste,"restore_clipboard":restore_clipboard,
+                "restoring":pending.is_some(),"chars":text.chars().count()
+            }),
+        );
+        done(outcome);
+        if let Some(pending) = pending {
+            pending.finish(&NSPasteboard::generalPasteboard(), text, outcome == PasteOutcome::Pasted);
+        }
+    });
+}
+
+// Carbon lazily initializes a process-wide flavor translation table even
+// for distinct private boards. Mirror production's serialization in tests.
+#[cfg(test)]
+fn private_board_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
-    fn restore_leaves_a_newer_copy_alone_on_a_private_pasteboard() {
+    fn escape_between_publish_and_key_down_requires_a_rollback_snapshot() {
+        use objc2_app_kit::NSPasteboardTypeString;
+        let _guard = private_board_guard();
+        for (restore, inherited) in [(false, false), (true, false), (false, true)] {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let mut state = ClipboardRestore::new();
+            let cancel = AtomicBool::new(false);
+            let mut before = board::write_text(&board, "original", false, board.changeCount()).unwrap();
+            if inherited {
+                let original = board::snapshot(&board).unwrap();
+                let previous = board::write_text(&board, "previous", true, before).unwrap();
+                state.publish(before, previous, Some(original));
+                before = previous;
+            }
+            let saved = restore.then(|| board::snapshot(&board).unwrap());
+            let mark = board::write_text(&board, "new", restore, before).unwrap();
+            let generation = state.publish(before, mark, saved);
+            let mut sent = false;
+            let outcome = post_published(&board, &mut state, generation, mark, &cancel, |ready| {
+                cancel.store(true, Ordering::Release);
+                sent = ready();
+                sent
+            });
+            let reversible = restore || inherited;
+            assert_eq!(sent, !reversible);
+            assert_eq!(outcome, if reversible { PasteOutcome::Cancelled } else { PasteOutcome::Pasted });
+            // SAFETY: immutable AppKit constant on a private test pasteboard.
+            let text = board.stringForType(unsafe { NSPasteboardTypeString }).unwrap();
+            assert_eq!(text.to_string(), if reversible { "original" } else { "new" });
+            assert!(!state.owns(mark));
+            board.clearContents();
+        }
+    }
+
+    #[test]
+    fn escape_never_rolls_back_an_intervening_copy() {
+        let _guard = private_board_guard();
         let board = NSPasteboard::pasteboardWithUniqueName();
-        write_text(&board, "initial").unwrap();
-        let saved = snapshot(&board);
-        let ours = write_text(&board, "fixture").unwrap();
-        let newer = write_text(&board, "replacement").unwrap();
-        assert!(!restore(&board, &saved, ours));
-        assert_eq!(board.changeCount(), newer);
-        assert!(restore(&board, &saved, newer));
-        // SAFETY: immutable AppKit constant, read only on this private board.
-        assert_eq!(board.stringForType(unsafe { NSPasteboardTypeString }).unwrap().to_string(), "initial");
+        let mut state = ClipboardRestore::new();
+        let cancel = AtomicBool::new(false);
+        let before = board::write_text(&board, "original", false, board.changeCount()).unwrap();
+        let saved = board::snapshot(&board).unwrap();
+        let mark = board::write_text(&board, "offer", true, before).unwrap();
+        let generation = state.publish(before, mark, Some(saved));
+        let external = board::write_text(&board, "external", false, mark).unwrap();
+        cancel.store(true, Ordering::Release);
+        let outcome = post_published(&board, &mut state, generation, mark, &cancel, |ready| ready());
+        assert_eq!(outcome, PasteOutcome::Interrupted);
+        assert_eq!(board.changeCount(), external);
         board.clearContents();
+    }
+
+    proptest! {
+        #[test]
+        fn a_promise_never_restores_without_a_read(lazy: bool, read: bool, posted: bool) {
+            let action = after_paste(lazy, read, posted);
+            prop_assert_eq!(action == AfterPaste::Restore, posted && (!lazy || read));
+            prop_assert_eq!(action == AfterPaste::Materialize, lazy && (!posted || !read));
+            prop_assert_eq!(action == AfterPaste::Keep, !lazy && !posted);
+        }
     }
 }

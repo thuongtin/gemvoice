@@ -166,7 +166,11 @@ impl Runner {
                 Phase::Idle | Phase::Error => self.start(Instant::now()),
                 _ => {}
             },
-            Command::Cancel => self.cancel(),
+            Command::Cancel(_at) => {
+                #[cfg(target_os = "macos")]
+                self.shared.cancel_replay(_at);
+                self.cancel();
+            }
             Command::Transcribed { session, result } => self.transcribed(session, *result),
             Command::Pasted { session, outcome } => self.pasted(session, outcome),
             Command::SettingsChanged => {
@@ -223,6 +227,13 @@ impl Runner {
     }
 
     fn key(&mut self, input: KeyInput, at: Instant) {
+        let escape = matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. });
+        // Replay does not own the phase. Preserve normal shortcut capture,
+        // matcher and dictation handling even when it is running.
+        #[cfg(target_os = "macos")]
+        if escape {
+            self.shared.cancel_replay(at);
+        }
         if let Some(capture) = self.capture.as_mut() {
             match capture.feed(input) {
                 CaptureStep::Pending => return,
@@ -241,15 +252,7 @@ impl Runner {
             return;
         }
         let phase = self.machine.phase();
-        // Windows: Escape while the text is on its way stops a write that
-        // has not happened yet.
-        #[cfg(windows)]
-        if matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. }) && phase == Phase::Pasting {
-            debug_log::event("hotkey.escape", json!({ "phase": phase.as_str() }));
-            self.cancel();
-            return;
-        }
-        if matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. }) && escape_cancels(phase) {
+        if escape && (escape_cancels(phase) || phase == Phase::Pasting) {
             debug_log::event("hotkey.escape", json!({ "phase": phase.as_str() }));
             self.cancel();
             return;
@@ -576,6 +579,8 @@ impl Runner {
         self.publish();
         let tx = self.tx.clone();
         let text = outcome.text;
+        #[cfg(target_os = "macos")]
+        let cancel = self.cancel.clone();
         let spawned = std::thread::Builder::new().name("gemvoice-paste".into()).spawn(move || {
             let sent = std::cell::Cell::new(false);
             let done = |outcome| {
@@ -584,7 +589,10 @@ impl Runner {
             };
             let paste_now = settings.paste_method == PasteMethod::Paste;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                paste::deliver(&text, paste_now, settings.restore_clipboard, done);
+                #[cfg(windows)]
+                paste::deliver_with_shortcut(&text, paste_now, Some(settings.hotkey), done);
+                #[cfg(not(windows))]
+                paste::deliver_cancellable(&text, paste_now, settings.restore_clipboard, &cancel, done);
             }));
             if result.is_err() && !sent.get() {
                 debug_log::event("paste.panicked", json!({ "session": session }));
@@ -600,8 +608,19 @@ impl Runner {
         let current = self.machine.phase() == Phase::Pasting && self.machine.session() == session;
         let paste_wanted = self.shared.settings().paste_method == PasteMethod::Paste;
         let done = json!({ "session": session, "outcome": outcome, "paste_wanted": paste_wanted });
-        // Windows never copies on its own; a refusal says why nothing was
-        // typed in the HUD and on Home for the error hold.
+        // Show delivery refusals on Home and in the HUD instead of
+        // confirming a paste that did not happen.
+        #[cfg(target_os = "macos")]
+        if current
+            && matches!(
+                outcome,
+                PasteOutcome::PostDenied | PasteOutcome::Interrupted | PasteOutcome::Manual | PasteOutcome::FilePromise
+            )
+        {
+            debug_log::event("dictation.done", done);
+            self.notice(paste::message(outcome, paste_wanted));
+            return;
+        }
         #[cfg(windows)]
         if outcome.refused() {
             if current {
@@ -615,14 +634,7 @@ impl Runner {
         }
         debug_log::event("dictation.done", done);
         #[cfg(not(windows))]
-        let message = match outcome {
-            PasteOutcome::Pasted => "Pasted",
-            PasteOutcome::Copied if paste_wanted => {
-                "Copied to the clipboard; allow Accessibility to paste automatically"
-            }
-            PasteOutcome::Copied => "Copied to the clipboard",
-            PasteOutcome::Failed => "Could not use the clipboard",
-        };
+        let message = paste::message(outcome, paste_wanted);
         #[cfg(windows)]
         let message = paste::message(outcome);
         self.back_to_idle(Some(message));
@@ -653,6 +665,10 @@ impl Runner {
                 self.error_at = None;
                 self.back_to_idle(None);
             }
+            // The worker owns completion: wait for its last key-up and
+            // report a partial insertion instead of starting a new session.
+            #[cfg(target_os = "macos")]
+            Phase::Pasting => self.cancel.store(true, Ordering::Release),
             // Windows: the delivery reports `Cancelled` when this came before
             // the write, and what happened when it came after.
             #[cfg(windows)]
@@ -666,7 +682,6 @@ impl Runner {
 
     /// Shows a refused insertion like an error: in the HUD and on Home for
     /// the error hold, then idle. The text is already in History.
-    #[cfg(windows)]
     fn notice(&mut self, message: &str) {
         if self.machine.apply(Event::Fault).is_err() {
             return;

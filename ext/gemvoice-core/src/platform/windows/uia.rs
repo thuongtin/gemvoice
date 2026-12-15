@@ -9,10 +9,16 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
+use windows::Win32::System::Variant::VT_BOOL;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, UIA_EditControlTypeId, UIA_ValueIsReadOnlyPropertyId,
+    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextEditPattern,
+    IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_EditControlTypeId, UIA_IsReadOnlyAttributeId,
+    UIA_IsTextPatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId, UIA_TextEditPatternId,
+    UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId,
 };
 use windows::core::Interface;
+
+use super::paste_target::{DOCUMENT, EDIT, GROUP, Input};
 
 /// How long a call into a slow or hung app may take before it is given up.
 const TIMEOUT_MS: u32 = 500;
@@ -55,25 +61,73 @@ pub fn identity(parts: &[i32]) -> u64 {
 /// The identity of the element that has the keyboard focus now, or `None`
 /// when UI Automation cannot tell.
 pub fn focused_element() -> Option<u64> {
-    let automation = automation()?;
-    // SAFETY: COM calls on live interfaces; the runtime id array is read
-    // within its bounds and destroyed once read.
+    // SAFETY: the automation client is live on this thread.
+    let element = unsafe { automation()?.GetFocusedElement().ok()? };
+    runtime_id(&element)
+}
+
+fn runtime_id(element: &IUIAutomationElement) -> Option<u64> {
+    // SAFETY: the array belongs to this call. Reject partial reads and
+    // destroy it even if a bound or an element was unavailable.
     unsafe {
-        let element = automation.GetFocusedElement().ok()?;
         let array = element.GetRuntimeId().ok()?;
         if array.is_null() {
             return None;
         }
-        let (low, high) = (SafeArrayGetLBound(array, 1).ok()?, SafeArrayGetUBound(array, 1).ok()?);
-        let mut parts = Vec::new();
-        for i in low..=high {
-            let mut value = 0i32;
-            if SafeArrayGetElement(array, &i, (&mut value as *mut i32).cast()).is_ok() {
+        let id = (|| {
+            let low = SafeArrayGetLBound(array, 1).ok()?;
+            let high = SafeArrayGetUBound(array, 1).ok()?;
+            let mut parts = Vec::new();
+            for i in low..=high {
+                let mut value = 0i32;
+                SafeArrayGetElement(array, &i, (&mut value as *mut i32).cast()).ok()?;
                 parts.push(value);
             }
-        }
+            (!parts.is_empty()).then(|| identity(&parts))
+        })();
         let _ = SafeArrayDestroy(array);
-        (!parts.is_empty()).then(|| identity(&parts))
+        id
+    }
+}
+
+/// Read capability evidence from exactly the armed element, never its
+/// value or text. A failed query is not an absent or writable pattern.
+pub(super) fn focused_input(expected: u64) -> Option<Input> {
+    // SAFETY: all UIA calls use live COM interfaces on this thread. Rust
+    // owns the returned interfaces and property VARIANTs.
+    unsafe {
+        let element = automation()?.GetFocusedElement().ok()?;
+        if runtime_id(&element)? != expected {
+            return None;
+        }
+        let kind = element.CurrentControlType().ok()?.0;
+        let enabled = element.CurrentIsEnabled().ok()?.as_bool();
+        let available = |property| bool::try_from(&element.GetCurrentPropertyValue(property).ok()?).ok();
+        let value_read_only = if available(UIA_IsValuePatternAvailablePropertyId)? {
+            let value = element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
+            Some(value.CurrentIsReadOnly().ok()?.as_bool())
+        } else {
+            None
+        };
+        let text_edit = element.GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId).is_ok();
+        // Firefox may expose only TextPattern on a focused editable Group.
+        // Probe its own range even when a Value or TextEdit pattern exists.
+        let text_read_only = if (matches!(kind, DOCUMENT | GROUP)
+            || ((kind == EDIT || text_edit) && value_read_only.is_none()))
+            && available(UIA_IsTextPatternAvailablePropertyId)?
+        {
+            let pattern = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+            let range = pattern.DocumentRange().ok()?;
+            let attr = range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok()?;
+            // Do not let VariantToBoolean coerce a mixed or missing attribute.
+            if attr.vt() != VT_BOOL {
+                return None;
+            }
+            Some(bool::try_from(&attr).ok()?)
+        } else {
+            None
+        };
+        Some(Input { kind, enabled, value_read_only, text_read_only, text_edit })
     }
 }
 
@@ -94,11 +148,8 @@ pub fn focused_is_root(control: isize) -> bool {
     }
 }
 
-/// Whether the focused element is an edit field that says its value is
-/// read-only (`<input readonly>`, say). Only edit controls count: Chromium
-/// reports a `contenteditable` element's value as read-only although it
-/// takes typing and pasting. Unknown counts as writable: the window-class
-/// checks and the identity check still apply.
+/// Early veto for Edit controls, including direct EM_REPLACESEL. A false
+/// result does not authorize a chord: fallback also requires focused_input.
 pub fn focused_read_only() -> bool {
     let Some(automation) = automation() else { return false };
     // SAFETY: COM calls on live interfaces; the VARIANT is dropped by Rust.
@@ -113,7 +164,7 @@ pub fn focused_read_only() -> bool {
     }
 }
 
-/// Whether a read-only value of an element of this control type means no typing.
+/// Control type covered by the early veto, not the fallback classifier.
 pub fn read_only_counts(control_type: i32) -> bool {
     control_type == UIA_EditControlTypeId.0
 }
@@ -129,8 +180,9 @@ mod tests {
     }
 
     #[test]
-    fn only_edit_controls_report_read_only() {
+    fn early_veto_is_specific_to_edit_controls() {
         use windows::Win32::UI::Accessibility::{UIA_DocumentControlTypeId, UIA_GroupControlTypeId};
+        assert_eq!(GROUP, UIA_GroupControlTypeId.0);
         assert!(read_only_counts(UIA_EditControlTypeId.0));
         assert!(!read_only_counts(UIA_GroupControlTypeId.0), "a contenteditable div");
         assert!(!read_only_counts(UIA_DocumentControlTypeId.0));

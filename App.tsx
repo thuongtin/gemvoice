@@ -14,8 +14,8 @@ import { Vocabulary } from "./src/Vocabulary";
 import { ICONS, NAV_ICONS } from "./src/icons";
 import {
   attempt,
+  canCancel,
   connect,
-  isBusy,
   keyRevision,
   launchAtLogin,
   notice,
@@ -93,7 +93,7 @@ function App() {
           disabled: current === "transcribing" || current === "pasting",
           onSelect: () => GemVoice.toggleDictation(),
         },
-        isBusy(current) ? { label: "Cancel", onSelect: () => GemVoice.cancelDictation() } : null,
+        canCancel() ? { label: "Cancel", onSelect: () => GemVoice.cancelDictation() } : null,
         // Windows types into the field that has the focus, which the tray menu has just taken.
         IS_WINDOWS ? null : { label: "Paste last transcript", onSelect: () => attempt(() => GemVoice.pasteLast()) },
         { type: "separator" },

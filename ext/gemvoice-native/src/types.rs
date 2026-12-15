@@ -163,6 +163,8 @@ pub struct Status {
     pub version: f64,
     /// `idle`, `recording`, `transcribing`, `pasting`, `cancelling` or `error`.
     pub phase: String,
+    /// Paste Last is running and can be cancelled even while idle.
+    pub replaying: bool,
     /// Recording time in milliseconds.
     pub elapsed_ms: f64,
     /// Input level (RMS) in dBFS while recording or monitoring.
@@ -212,6 +214,7 @@ impl Default for Status {
         Status {
             version: 0.0,
             phase: "idle".into(),
+            replaying: false,
             elapsed_ms: 0.0,
             rms_dbfs: FLOOR_DBFS,
             peak_dbfs: FLOOR_DBFS,
@@ -261,6 +264,7 @@ impl From<&Snapshot> for Status {
         Status {
             version: s.version as f64,
             phase: s.phase.into(),
+            replaying: s.replaying,
             elapsed_ms: s.elapsed_ms as f64,
             rms_dbfs: s.rms_dbfs,
             peak_dbfs: s.peak_dbfs,

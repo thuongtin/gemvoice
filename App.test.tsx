@@ -69,6 +69,7 @@ function fakes(calls: Calls) {
       "GemVoice.fileExtensions": ["wav", "m4a", "mp3", "flac", "ogg", "mp4", "mov"],
       "GemVoice.addTerm": record("addTerm", "t3"),
       "GemVoice.toggleDictation": record("toggleDictation"),
+      "GemVoice.cancelDictation": record("cancelDictation"),
       "GemVoice.copy": record("copy", true),
       "GemVoice.importHex": record("importHex", { added: 3, duplicates: 1, invalid: 0, overLimit: 0, spellingsAdded: 2 }),
       "GemVoice.setTermSoundsLike": record("setTermSoundsLike", ["gem voi"]),
@@ -102,6 +103,35 @@ async function launch(calls: Calls, native: Record<string, unknown> = {}, platfo
 }
 
 describe("GemVoice", () => {
+  test("idle replay offers Cancel in Home and the tray without Input Monitoring", async () => {
+    const calls: Calls = {};
+    const app = await open("./App.replay.fixture.tsx", {
+      platform: "macos",
+      width: 1100,
+      height: 800,
+      modules: fakes(calls),
+      host: {},
+    });
+    await app.waitFor("text:Transcribe a file");
+    expect(app.texts()).not.toContain("Cancel");
+    for (const surface of ["Home", "tray"]) {
+      await app.host.send("replay", true);
+      await app.waitFor("text:Cancel");
+      expect(app.texts()).toContain("Hotkey listener off");
+      expect(app.texts()).toContain("Start dictation");
+      expect(app.texts()).toContain("Ready");
+      if (surface === "Home") await app.press("role:button[Cancel]");
+      else await app.host.send("trayCancel");
+      const expected = surface === "Home" ? 1 : 2;
+      await app.waitUntil(() => calls.cancelDictation?.length === expected);
+      await app.host.send("replay", false);
+      await app.waitFor("text:Transcribe a file");
+      expect(app.texts()).not.toContain("Cancel");
+      await app.host.send("trayCancel");
+      expect(calls.cancelDictation).toHaveLength(expected);
+    }
+  });
+
   test("home shows the dictation controls, missing permissions and recent transcripts", async () => {
     const calls: Calls = {};
     const app = await launch(calls);
