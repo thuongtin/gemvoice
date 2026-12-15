@@ -5,6 +5,8 @@ import {
   barHeight,
   barOpacity,
   flipPointer,
+  GLASS,
+  glassReach,
   HUD_GAP,
   HUD_SIZE,
   hudOrigin,
@@ -208,5 +210,22 @@ describe("live line", () => {
       expect(/^\s/.test(shown)).toBe(false);
       expect((line.recent.match(/\S+/g) ?? []).length).toBeLessThanOrEqual(3);
     }
+  });
+});
+
+describe("glass", () => {
+  test("shadows are tight and stay inside the window's margin", () => {
+    const margin = (HUD_SIZE.height - PILL_HEIGHT) / 2;
+    expect(GLASS.contact.blur < GLASS.ambient.blur).toBe(true);
+    expect(GLASS.ambient.blur <= 12).toBe(true);
+    // Reach below the pill, plus the blur's own spread, never gets to the panel's edge.
+    expect(glassReach() + GLASS.ambient.blur < margin).toBe(true);
+  });
+
+  test("a bright top highlight fades out, and a dark seal outlines the body", () => {
+    expect(GLASS.highlight.alpha > 0 && GLASS.highlight.alpha <= 0.3).toBe(true);
+    expect(GLASS.highlight.fade > 0 && GLASS.highlight.fade < 1).toBe(true);
+    expect(GLASS.seal.alpha > GLASS.highlight.alpha).toBe(true);
+    expect(GLASS.body.alpha > 0.9).toBe(true);
   });
 });

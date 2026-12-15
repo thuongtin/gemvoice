@@ -20,7 +20,7 @@ import {
   silentWave,
   WAVE_BARS,
 } from "./hudLayout";
-import { HudPresence, pasteConfirmed } from "./hudMotion";
+import { HudPresence, pasteConfirmed, VoiceEnvelope } from "./hudMotion";
 import { prefs, status } from "./state";
 
 /** How often the pill catches up with the pointer, in milliseconds (about 30 frames a second). */
@@ -152,12 +152,24 @@ export function Hud() {
     return () => clearInterval(timer);
   });
   let listening = false;
+  // The level the pill and the microphone panel draw: fast attack, smooth release, a kick on a rise.
+  // It only runs on the engine's meter ticks, which exist only while recording or testing the microphone.
+  const voice = new VoiceEnvelope();
+  let lastTick = 0;
   effect(() => {
     const s = status();
     const now = s.phase === "recording" || s.monitoring;
-    if (now !== listening) wave.set(silentWave(PANEL_BARS));
+    if (now !== listening) {
+      wave.set(silentWave(PANEL_BARS));
+      voice.reset();
+      lastTick = 0;
+    }
     listening = now;
-    if (now) wave.set(pushLevel(untracked(wave), s.level, PANEL_BARS));
+    if (!now) return;
+    const at = Date.now();
+    const level = voice.step(s.level, lastTick === 0 ? 0 : at - lastTick, untracked(reduceMotion));
+    lastTick = at;
+    wave.set(pushLevel(untracked(wave), level, PANEL_BARS));
   });
 
   const view = computed(() => leaving() ?? (shown() ? currentView() : restingView()));

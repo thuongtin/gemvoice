@@ -18,7 +18,7 @@ import {
   View,
 } from "nsh";
 import { clock } from "./format";
-import { barHeight, barOpacity, HUD_SIZE, processingHeight, WAVE_BARS } from "./hudLayout";
+import { barHeight, barOpacity, GLASS, HUD_SIZE, processingHeight, WAVE_BARS } from "./hudLayout";
 import {
   type DonePose,
   DONE_MS,
@@ -39,6 +39,7 @@ import {
   type Measure,
   PILL_HEIGHT,
   PILL_PAD,
+  PopScale,
   shownRtl,
   TEXT_SIZE,
   WidthSpring,
@@ -121,6 +122,8 @@ export function HudPill(props: HudPillProps) {
   const line = new LiveMotion(measure, untracked(still));
   const shell = new WidthSpring(PILL_HEIGHT);
   const arc = new LoadingArc();
+  const pop = new PopScale();
+  let wasOn = false;
   const frame = signal(0);
   let now = 0;
   let exitFrom: number | undefined;
@@ -146,6 +149,7 @@ export function HudPill(props: HudPillProps) {
     const dt = dtMs * (props.timeScale ?? 1);
     now += dt;
     const moving = line.step(dt);
+    const popping = pop.step(dt);
     let folding = false;
     if (followsLine()) shell.jump(line.width());
     else folding = shell.step(restingWidth(), dt);
@@ -157,7 +161,7 @@ export function HudPill(props: HudPillProps) {
       !still() &&
       props.stage === "on" &&
       (props.phase === "transcribing" || (props.phase === "recording" && props.live) || arc.landingAt(now));
-    return props.stage !== "rest" && (moving || folding || leaving || breathing);
+    return props.stage !== "rest" && (moving || folding || leaving || breathing || popping);
   });
   cleanup(() => loop.stop());
 
@@ -169,7 +173,10 @@ export function HudPill(props: HudPillProps) {
     void props.phase;
     void props.live;
     untracked(() => {
+      if (stage === "on" && !wasOn) pop.enter(still());
+      wasOn = stage === "on";
       if (stage === "rest") {
+        pop.jump();
         loop.stop();
         line.reset();
         arc.reset();
@@ -268,9 +275,9 @@ export function HudPill(props: HudPillProps) {
 
   const drawShell = (cx: CanvasRenderingContext2D) => {
     const done = confirming();
-    const shrink = 1 - DONE_SHRINK * (done?.exit ?? 0);
+    const shrink = (1 - DONE_SHRINK * (done?.exit ?? 0)) * pop.value;
     cx.save();
-    if (shrink < 1) {
+    if (shrink !== 1) {
       cx.translate(CX, CY);
       cx.scale(shrink, shrink);
       cx.translate(-CX, -CY);
@@ -320,16 +327,37 @@ export function HudPill(props: HudPillProps) {
     cx.fillStyle = bloom;
     cx.fillRect(bx - br, by - br, 2 * br, 2 * br);
 
-    // The body, deep graphite, a little see-through, on a soft drop shadow.
-    cx.save();
-    cx.shadowColor = "rgba(0, 0, 0, 0.45)";
-    cx.shadowBlur = 14;
-    cx.shadowOffsetY = 4;
-    cx.fillStyle = mixRgba([12, 14, 18], 0.94, [10, 12, 16], 0.94, cap);
+    // The body: one smoked graphite layer on two tight shadows, a contact line and a short ambient one.
+    const bodyFill = mixRgba([12, 14, 18], GLASS.body.alpha, [10, 12, 16], GLASS.body.alpha, cap);
+    for (const shadow of [GLASS.ambient, GLASS.contact]) {
+      cx.save();
+      cx.shadowColor = `rgba(0, 0, 0, ${shadow.alpha})`;
+      cx.shadowBlur = shadow.blur;
+      cx.shadowOffsetY = shadow.offsetY;
+      cx.fillStyle = bodyFill;
+      cx.beginPath();
+      cx.roundRect(x0, top, w, PILL_HEIGHT, RADIUS);
+      cx.fill();
+      cx.restore();
+    }
+
+    // The dark seal just outside the body, so the edge stays sharp on a white page.
+    cx.strokeStyle = `rgba(0, 0, 0, ${GLASS.seal.alpha})`;
+    cx.lineWidth = GLASS.seal.width;
     cx.beginPath();
-    cx.roundRect(x0, top, w, PILL_HEIGHT, RADIUS);
-    cx.fill();
-    cx.restore();
+    cx.roundRect(x0 - 0.5, top - 0.5, w + 1, PILL_HEIGHT + 1, RADIUS + 0.5);
+    cx.stroke();
+
+    // The inner top highlight: a thin light inside the top edge that fades down the sides.
+    const inset = GLASS.highlight.inset;
+    const sheen = cx.createLinearGradient(0, top, 0, top + PILL_HEIGHT * GLASS.highlight.fade);
+    sheen.addColorStop(0, `rgba(255, 255, 255, ${GLASS.highlight.alpha})`);
+    sheen.addColorStop(1, "rgba(255, 255, 255, 0)");
+    cx.strokeStyle = sheen;
+    cx.lineWidth = 1;
+    cx.beginPath();
+    cx.roundRect(x0 + inset, top + inset, w - 2 * inset, PILL_HEIGHT - 2 * inset, RADIUS - inset);
+    cx.stroke();
 
     // Light spilling in from the right cap over its last third, gone by the middle.
     if (cap > 0) {

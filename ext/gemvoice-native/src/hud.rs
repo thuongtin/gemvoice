@@ -10,7 +10,7 @@ use gemvoice_core::{settings::HudPosition, state_machine::Phase};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2_app_kit::{NSApplication, NSEvent, NSPanel, NSScreen, NSWindowAnimationBehavior};
+use objc2_app_kit::{NSApplication, NSEvent, NSPanel, NSScreen, NSWindowAnimationBehavior, NSWindowCollectionBehavior};
 use objc2_foundation::{NSActivityOptions, NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
 
 static PENDING: AtomicBool = AtomicBool::new(false);
@@ -147,10 +147,33 @@ fn present(mtm: MainThreadMarker) {
             .or_else(|| screens.firstObject());
         if let Some(screen) = screen {
             panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
+            // Re-home on every show: the panel joins whichever Space is active, a full screen one
+            // included, without ever activating the app that owns it.
+            let current = panel.collectionBehavior();
+            let wanted = hud_behavior(current);
+            if wanted != current {
+                panel.setCollectionBehavior(wanted);
+            }
             panel.setFrameOrigin(origin(position, screen.visibleFrame(), pointer, panel.frame().size));
             panel.orderFrontRegardless();
         }
     }
+}
+
+/// The collection behavior the HUD panel needs. `CanJoinAllSpaces` and
+/// `MoveToActiveSpace` exclude each other (AppKit asserts on both), as do
+/// `FullScreenPrimary`, `FullScreenAuxiliary` and `FullScreenNone`, so the
+/// conflicting bits are cleared before the right ones are set. Other bits
+/// nsh set stay.
+fn hud_behavior(current: NSWindowCollectionBehavior) -> NSWindowCollectionBehavior {
+    let excluded = NSWindowCollectionBehavior::MoveToActiveSpace
+        | NSWindowCollectionBehavior::FullScreenPrimary
+        | NSWindowCollectionBehavior::FullScreenNone;
+    (current - excluded)
+        | NSWindowCollectionBehavior::CanJoinAllSpaces
+        | NSWindowCollectionBehavior::FullScreenAuxiliary
+        | NSWindowCollectionBehavior::IgnoresCycle
+        | NSWindowCollectionBehavior::Stationary
 }
 
 /// `HUD_GAP`, `POINTER_BELOW` and `POINTER_ABOVE` of hudLayout.ts.
@@ -191,6 +214,30 @@ mod tests {
         assert_eq!(at(HudPosition::Pointer, -400., 350.), NSPoint::new(-700., 262.));
         assert_eq!(at(HudPosition::Pointer, -990., -95.), NSPoint::new(-1000., -95.));
         assert_eq!(at(HudPosition::Pointer, -10., 600.), NSPoint::new(-600., 512.));
+    }
+
+    #[test]
+    fn the_hud_behavior_joins_every_space_and_never_clashes() {
+        let wanted = NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::IgnoresCycle
+            | NSWindowCollectionBehavior::Stationary;
+        for current in [
+            NSWindowCollectionBehavior::empty(),
+            NSWindowCollectionBehavior::MoveToActiveSpace | NSWindowCollectionBehavior::FullScreenNone,
+            NSWindowCollectionBehavior::FullScreenPrimary | NSWindowCollectionBehavior::MoveToActiveSpace,
+            wanted,
+        ] {
+            let got = hud_behavior(current);
+            assert!(got.contains(wanted));
+            assert!(!got.contains(NSWindowCollectionBehavior::MoveToActiveSpace));
+            assert!(!got.contains(NSWindowCollectionBehavior::FullScreenPrimary));
+            assert!(!got.contains(NSWindowCollectionBehavior::FullScreenNone));
+            assert_eq!(hud_behavior(got), got);
+        }
+        // An unrelated bit stays.
+        let kept = hud_behavior(NSWindowCollectionBehavior::Managed);
+        assert!(kept.contains(NSWindowCollectionBehavior::Managed));
     }
 
     #[test]

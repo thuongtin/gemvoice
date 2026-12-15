@@ -186,3 +186,22 @@ export function liveLine(text: string, committedChars: number, maxChars = LIVE_C
     clipped: chars.slice(0, start).some((c) => !space(c)),
   };
 }
+
+/** The pill's glass (Smoked Obsidian): one uniform smoked body, a thin light along the inside of the top
+ * edge, a thin dark seal just outside, and two tight shadows (a contact line and a short ambient one),
+ * so the pill reads sharp on a white page and on a dark one. Blurs stay far inside the window's
+ * 24 point margin, so no shadow is ever cut square. */
+export const GLASS = {
+  body: { alpha: 0.94 },
+  /** The inner top highlight: strongest at the top edge, gone by `fade` of the height. */
+  highlight: { alpha: 0.2, fade: 0.55, inset: 1.5 },
+  /** The dark ring drawn just outside the body. */
+  seal: { alpha: 0.6, width: 1 },
+  contact: { alpha: 0.5, blur: 2, offsetY: 1 },
+  ambient: { alpha: 0.28, blur: 10, offsetY: 3 },
+};
+
+/** The farthest a glass shadow reaches below the pill, in points. */
+export function glassReach(): number {
+  return Math.max(GLASS.contact.blur + GLASS.contact.offsetY, GLASS.ambient.blur + GLASS.ambient.offsetY);
+}
