@@ -2,21 +2,29 @@
 //!
 //! ```text
 //! gemvoice transcribe <file> [--vocab | --diarize] [--json] [--hex-vocab]
+//! gemvoice live <file.wav> [--json]
 //! gemvoice test-connection
 //! gemvoice import-hex
 //! ```
-//! The API key comes from the Keychain, then `GEMINI_API_KEY`.
+//! The API key comes from the Keychain, then `GEMINI_API_KEY`; `--env-key`
+//! reads only `GEMINI_API_KEY` (no Keychain prompt, for scripts).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
 use gemvoice_core::gemini::cost::format_usd;
+use gemvoice_core::gemini::live::LIVE_PRICING;
 use gemvoice_core::gemini::{Client, ClientConfig, Mode, TranscribeOptions};
+use gemvoice_core::live_pcm::LiveSink;
+use gemvoice_core::live_stream::{Input, LiveStream, Stop};
 use gemvoice_core::storage::{Store, now_ms};
 use gemvoice_core::vocab::{self, NewTerm, VocabSource};
-use gemvoice_core::{hex_import, keychain, transcribe};
+use gemvoice_core::{hex_import, keychain, transcribe, wav};
 
 #[derive(Parser)]
 #[command(name = "gemvoice", version, about = "GemVoice transcription with gemini-transcribe-1")]
@@ -24,6 +32,9 @@ struct Cli {
     /// Data directory (defaults to the app's Application Support folder).
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
+    /// Read the API key from GEMINI_API_KEY only, never the Keychain.
+    #[arg(long, global = true)]
+    env_key: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -32,6 +43,9 @@ struct Cli {
 enum Command {
     /// Transcribe an audio or video file.
     Transcribe(TranscribeArgs),
+    /// Stream a 16-bit WAV file to gemini-transcribe-live-1 in real time, the
+    /// way dictation does, and report interim updates and final latency.
+    Live(LiveArgs),
     /// Check that the API key works.
     TestConnection,
     /// Import Hex vocabulary into GemVoice (Hex settings are only read).
@@ -68,14 +82,26 @@ struct TranscribeArgs {
     format: String,
 }
 
+#[derive(Args)]
+struct LiveArgs {
+    /// 16-bit PCM WAV, any rate and channel count.
+    file: PathBuf,
+    /// Print JSON with timings instead of the transcript and a summary.
+    #[arg(long)]
+    json: bool,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let store = Store::new(cli.data_dir.clone().unwrap_or_else(Store::default_dir));
     let result = match cli.command {
-        Command::Transcribe(args) => run_transcribe(&store, args),
-        Command::TestConnection => client().and_then(|c| c.test_connection().map_err(|e| e.to_string())).map(|name| {
-            println!("Connected: {name}");
-        }),
+        Command::Transcribe(args) => run_transcribe(&store, args, cli.env_key),
+        Command::Live(args) => run_live(&store, args, cli.env_key),
+        Command::TestConnection => {
+            client(cli.env_key).and_then(|c| c.test_connection().map_err(|e| e.to_string())).map(|name| {
+                println!("Connected: {name}");
+            })
+        }
         Command::ImportHex => import_hex(&store),
     };
     match result {
@@ -87,8 +113,9 @@ fn main() -> ExitCode {
     }
 }
 
-fn client() -> Result<Client, String> {
-    let key = keychain::resolve().ok_or("no API key: save one in GemVoice Settings or set GEMINI_API_KEY")?;
+fn client(env_only: bool) -> Result<Client, String> {
+    let key = if env_only { keychain::from_env() } else { keychain::resolve() };
+    let key = key.ok_or("no API key: save one in GemVoice Settings or set GEMINI_API_KEY")?;
     Client::new(key.secret, ClientConfig::default()).map_err(|e| e.to_string())
 }
 
@@ -97,7 +124,7 @@ fn hex_terms() -> Result<Vec<NewTerm>, String> {
     Ok(hex_import::read(&path).map_err(|e| e.to_string())?.terms)
 }
 
-fn run_transcribe(store: &Store, args: TranscribeArgs) -> Result<(), String> {
+fn run_transcribe(store: &Store, args: TranscribeArgs, env_key: bool) -> Result<(), String> {
     let mode = if args.diarize { Mode::Diarization } else { Mode::Vocabulary };
     // Hex terms join an in-memory copy only, so their sounds-like spellings
     // correct this transcript without touching the saved vocabulary.
@@ -115,7 +142,7 @@ fn run_transcribe(store: &Store, args: TranscribeArgs) -> Result<(), String> {
     terms.extend(args.terms);
     let vocabulary = if mode == Mode::Vocabulary { vocab::sanitize(terms).terms } else { Vec::new() };
     let options = TranscribeOptions { mode, vocabulary, language_codes: args.languages, smart: args.smart };
-    let client = client()?;
+    let client = client(env_key)?;
     let cancel = AtomicBool::new(false);
     let quiet = args.json;
     let progress = move |step: &str| {
@@ -147,6 +174,85 @@ fn run_transcribe(store: &Store, args: TranscribeArgs) -> Result<(), String> {
             format_usd(outcome.cost_usd),
             options.vocabulary.len(),
             replaced,
+        );
+    }
+    Ok(())
+}
+
+fn run_live(store: &Store, args: LiveArgs, env_key: bool) -> Result<(), String> {
+    let bytes = std::fs::read(&args.file).map_err(|e| e.to_string())?;
+    let (info, samples) = wav::decode_wav(&bytes).map_err(|e| e.to_string())?;
+    let settings = store.load_settings();
+    let profile = store.load_vocabulary();
+    let client = client(env_key)?;
+    let (tx, rx) = mpsc::channel();
+    let pcm = tx.clone();
+    let mut tap = LiveSink::new(move |chunk| {
+        let _ = pcm.send(Input::Pcm(chunk));
+    })
+    .bind(info.sample_rate, info.channels);
+    // Feed the file at the pace of a microphone, in 25 ms pieces as the recorder does.
+    let step = (info.sample_rate as usize / 40) * usize::from(info.channels);
+    let audio_ms = samples.len() as u64 * 1000 / (u64::from(info.sample_rate) * u64::from(info.channels));
+    // Set once the session is over, so a failure does not wait out the file.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    let feeder = std::thread::spawn(move || {
+        let start = Instant::now();
+        for (i, piece) in samples.chunks(step.max(1)).enumerate() {
+            if stopped.load(Ordering::Acquire) {
+                return;
+            }
+            let floats: Vec<f32> = piece.iter().map(|&s| f32::from(s) / 32768.0).collect();
+            tap.push(&floats);
+            std::thread::sleep(
+                (start + Duration::from_millis(25 * (i as u64 + 1))).saturating_duration_since(Instant::now()),
+            );
+        }
+        drop(tap);
+        let _ = tx.send(Input::End(()));
+    });
+    let mut stream = LiveStream::new(rx, settings.silence_gate());
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let mut first_text_ms = None;
+    let quiet = args.json;
+    let result = stream.run(&client, &profile.active_terms(), settings.smart_formatting, &cancel, |transcript| {
+        first_text_ms.get_or_insert(started.elapsed().as_millis() as u64);
+        if !quiet {
+            eprintln!("  {}", transcript.display());
+        }
+    });
+    stop.store(true, Ordering::Release);
+    let _ = feeder.join();
+    let done = result.map_err(|stop| match stop {
+        Stop::Cancelled => "cancelled".to_owned(),
+        Stop::Fallback(reason) => format!("live session failed ({reason}); the app would fall back to batch"),
+    })?;
+    let corrected = profile.corrections().apply(&done.transcript.committed());
+    let (text, replaced) = (corrected.text, corrected.replaced);
+    let cost = LIVE_PRICING.estimate_usd(audio_ms as f64 / 1000.0, text.chars().count().div_ceil(4) as u64);
+    if args.json {
+        let value = serde_json::json!({
+            "text": text,
+            "audio_ms": audio_ms,
+            "frames": stream.frames,
+            "interims": stream.interims,
+            "first_text_ms": first_text_ms,
+            "final_latency_ms": done.latency_ms,
+            "estimated_cost_usd": cost,
+            "sounds_like_replaced": replaced,
+        });
+        println!("{}", serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?);
+    } else {
+        println!("{text}");
+        eprintln!(
+            "live | {audio_ms} ms audio | {} frames | {} interim updates | first text at {} ms | final {} ms after the end | ~{}",
+            stream.frames,
+            stream.interims,
+            first_text_ms.map_or("-".to_owned(), |ms| ms.to_string()),
+            done.latency_ms,
+            format_usd(cost),
         );
     }
     Ok(())

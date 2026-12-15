@@ -110,6 +110,7 @@ function EntryRow(props: { entry: Entry }) {
           {entry().sourceName ? <Badge label={entry().sourceName ?? ""} /> : null}
           {entry().languageCode ? <Badge label={entry().languageCode ?? ""} /> : null}
           <Badge label={entry().mode === "diarization" ? "Speakers" : "Vocabulary"} />
+          {entry().kind === "file" ? null : <Badge label={entry().transport === "live" ? "Live" : "Batch"} />}
           {entry().truncated ? <Badge label="Truncated" tone="amber" /> : null}
           <Text class="ml-1 text-xs text-ink-3">{usd(entry().costUsd)}</Text>
         </View>

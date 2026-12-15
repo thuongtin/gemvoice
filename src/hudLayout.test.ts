@@ -5,8 +5,12 @@ import {
   barHeight,
   barOpacity,
   flipPointer,
+  HUD_GAP,
+  HUD_SIZE,
   hudOrigin,
   hudVisible,
+  LIVE_CHARS,
+  liveLine,
   PANEL_BAR_MAX,
   PANEL_BAR_MIN,
   panelBarHeight,
@@ -17,6 +21,7 @@ import {
   silentWave,
   WAVE_BARS,
 } from "./hudLayout";
+import { PILL_HEIGHT } from "./hudMotion";
 
 const rect = (x: number, y: number, width: number, height: number) => ({ origin: { x, y }, size: { width, height } });
 
@@ -61,15 +66,15 @@ describe("hud layout", () => {
 
   test("the window follows the pointer and stays inside the visible area", () => {
     const size = { width: 360, height: 72 };
-    expect(pointerOrigin(LAPTOP, { x: 700, y: 400 }, size, 12)).toEqual({ x: 520, y: 412 });
+    expect(pointerOrigin(LAPTOP, { x: 700, y: 400 }, size, 12)).toEqual({ x: 520, y: 400 });
     // Near the bottom it flips above the pointer.
-    expect(pointerOrigin(LAPTOP, { x: 700, y: 880 }, size, 12)).toEqual({ x: 520, y: 804 });
+    expect(pointerOrigin(LAPTOP, { x: 700, y: 880 }, size, 12)).toEqual({ x: 520, y: 808 });
     // Near the left and right edges it slides along, never off the display.
-    expect(pointerOrigin(LAPTOP, { x: 5, y: 400 }, size, 12)).toEqual({ x: 0, y: 412 });
-    expect(pointerOrigin(LAPTOP, { x: 1510, y: 400 }, size, 12)).toEqual({ x: 1152, y: 412 });
+    expect(pointerOrigin(LAPTOP, { x: 5, y: 400 }, size, 12)).toEqual({ x: 0, y: 400 });
+    expect(pointerOrigin(LAPTOP, { x: 1510, y: 400 }, size, 12)).toEqual({ x: 1152, y: 400 });
     // Under the menu bar it stays below it.
     expect(pointerOrigin(LAPTOP, { x: 700, y: 5 }, size, 12)).toEqual({ x: 520, y: 33 });
-    expect(pointerOrigin(EXTERNAL, { x: 2000, y: -118 }, size, 12)).toEqual({ x: 1820, y: -106 });
+    expect(pointerOrigin(EXTERNAL, { x: 2000, y: -118 }, size, 12)).toEqual({ x: 1820, y: -118 });
     // No pointer: the bottom edge.
     expect(pointerOrigin(LAPTOP, null, size, 12)).toEqual(hudOrigin(LAPTOP, size, 12));
   });
@@ -112,6 +117,96 @@ describe("hud layout", () => {
     for (let i = 0; i < WAVE_BARS; i++) {
       expect(processingHeight(i)).toBeGreaterThanOrEqual(BAR_MIN);
       expect(processingHeight(i)).toBeLessThanOrEqual(BAR_MAX);
+    }
+  });
+});
+
+/** A 1000 point tall primary display and, on its left, the display `hud.rs`'s test uses: Cocoa's
+ * visible frame (-1000, -100, 1000x800) is (-1000, 300, 1000x800) from the top left. */
+const COCOA_PRIMARY = { bounds: rect(0, 0, 1440, 1000), visibleBounds: rect(0, 25, 1440, 975), primary: true };
+const COCOA_LEFT = { bounds: rect(-1000, 280, 1000, 840), visibleBounds: rect(-1000, 300, 1000, 800), primary: false };
+
+describe("hud layout matches hud.rs", () => {
+  test("the first native frame lands where the overlay puts it", () => {
+    const screens = [COCOA_PRIMARY, COCOA_LEFT];
+    // A window's top-left origin as Cocoa's bottom-left one.
+    const cocoa = (p: { x: number; y: number }) => ({ x: p.x, y: 1000 - p.y - HUD_SIZE.height });
+    const pointerAt = (x: number, y: number) => {
+      const at = flipPointer({ x, y }, screens);
+      return cocoa(pointerOrigin(screenAt(screens, at), at, HUD_SIZE, HUD_GAP));
+    };
+    expect(HUD_SIZE).toEqual({ width: 600, height: 88 });
+    expect(cocoa(hudOrigin(COCOA_LEFT, HUD_SIZE, HUD_GAP))).toEqual({ x: -800, y: -100 });
+    expect(cocoa(hudOrigin(COCOA_LEFT, HUD_SIZE, HUD_GAP, "top"))).toEqual({ x: -800, y: 612 });
+    expect(pointerAt(-400, 350)).toEqual({ x: -700, y: 262 });
+    expect(pointerAt(-990, -95)).toEqual({ x: -1000, y: -95 });
+    expect(pointerAt(-10, 600)).toEqual({ x: -600, y: 512 });
+  });
+
+  test("the pill keeps 24 points from the Dock and the menu bar", () => {
+    const pillInset = (HUD_SIZE.height - PILL_HEIGHT) / 2;
+    expect(HUD_GAP + pillInset).toBe(24);
+  });
+});
+
+describe("live line", () => {
+  test("splits a short transcript into its inks", () => {
+    const text = "Xin chào team, hôm nay deploy lên production";
+    const committed = Array.from("Xin chào team, hôm nay ").length;
+    expect(liveLine(text, committed)).toEqual({
+      older: "Xin chào ",
+      recent: "team, hôm nay ",
+      interim: "deploy lên production",
+      clipped: false,
+    });
+    expect(liveLine(text, 0)).toEqual({ older: "", recent: "", interim: text, clipped: false });
+    expect(liveLine(text, 999)).toEqual({
+      older: "Xin chào team, hôm nay ",
+      recent: "deploy lên production",
+      interim: "",
+      clipped: false,
+    });
+    expect(liveLine("", 3)).toEqual({ older: "", recent: "", interim: "", clipped: false });
+  });
+
+  test("older words leave on the left at a word start", () => {
+    const text = "one two three four five six seven eight nine ten eleven twelve thirteen";
+    const line = liveLine(text, 0, 20);
+    expect(line).toEqual({ older: "", recent: "", interim: "eleven twelve thirteen".slice(7), clipped: true });
+    const long = "a".repeat(30);
+    expect(liveLine(long, 0, 10).interim).toBe("a".repeat(10));
+  });
+
+  test("counts code points as the engine does", () => {
+    // An emoji is two UTF-16 units but one character for the engine.
+    const text = "ok 😀 xong rồi";
+    expect(liveLine(text, 5)).toEqual({ older: "", recent: "ok 😀 ", interim: "xong rồi", clipped: false });
+  });
+
+  test("for any transcript the line is its tail, bounded, in order and split at the commit", () => {
+    let seed = 42;
+    const next = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    const pool = ["Xin", "chào", "deploy", "API", "lên", "production,", "😀", "a", "rất-dài-không-cách", "  ", "\n"];
+    for (let run = 0; run < 500; run++) {
+      const words = Array.from({ length: next(30) }, () => pool[next(pool.length)]);
+      const text = words.join(next(2) ? " " : "");
+      const chars = Array.from(text);
+      const committed = next(chars.length + 3) - 1;
+      const max = 1 + next(LIVE_CHARS + 10);
+      const line = liveLine(text, committed, max);
+      const shown = line.older + line.recent + line.interim;
+      const shownChars = Array.from(shown);
+      expect(text.endsWith(shown)).toBe(true);
+      expect(shownChars.length).toBeLessThanOrEqual(max);
+      expect(line.clipped).toBe(shownChars.length < chars.length && chars.slice(0, chars.length - shownChars.length).some((c) => /\S/.test(c)));
+      const uncommitted = chars.slice(Math.min(chars.length, Math.max(0, committed))).join("");
+      expect(uncommitted.endsWith(line.interim)).toBe(true);
+      if (shownChars.length > Array.from(uncommitted).length) expect(line.interim).toBe(uncommitted);
+      expect(/^\s/.test(shown)).toBe(false);
+      expect((line.recent.match(/\S+/g) ?? []).length).toBeLessThanOrEqual(3);
     }
   });
 });

@@ -12,7 +12,7 @@ use crate::gemini::client::mime_for_extension;
 use crate::gemini::cost::{AUDIO_TOKENS_PER_SECOND, PRICING};
 use crate::gemini::response::format_timestamp;
 use crate::gemini::{Client, GeminiError, MODEL, Mode, Progress, Segment, TranscribeOptions, Transcript, Word};
-use crate::history::{EntryKind, HistoryEntry};
+use crate::history::{EntryKind, HistoryEntry, Transport};
 use crate::sounds_like::Corrections;
 
 /// Extensions the file picker offers.
@@ -37,6 +37,7 @@ pub struct Outcome {
     /// Gemini stopped at its output limit (`MAX_TOKENS`): speech is missing
     /// from the end of the transcript.
     pub truncated: bool,
+    pub transport: Transport,
 }
 
 impl Outcome {
@@ -58,6 +59,7 @@ impl Outcome {
             cost_usd: PRICING.cost_usd(&usage),
             segments: transcript.segments,
             truncated,
+            transport: Transport::Batch,
         }
     }
 
@@ -105,6 +107,7 @@ impl Outcome {
             language_code: self.language_code.clone(),
             source_name,
             truncated: self.truncated,
+            transport: self.transport,
         }
     }
 }

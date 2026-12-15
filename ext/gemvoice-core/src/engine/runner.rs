@@ -11,34 +11,26 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::{Command, Shared};
+use super::transcriber::{self, LiveHandle};
+use super::{Command, LiveText, Shared};
 use crate::debug_log;
 use crate::dictation::{Action, action_for, escape_cancels};
-use crate::gemini::{GeminiError, Mode, TranscribeOptions};
+use crate::gemini::GeminiError;
 use crate::history::EntryKind;
 use crate::hotkey::{Capture, CaptureStep, HotkeyEvent, KEY_ESCAPE, KeyInput, Matcher};
 use crate::platform::audio::{MAX_RECORDING_SECS, Open, Opened, Recorder, Recording};
 use crate::platform::ducking::{Ducker, Journal};
 use crate::platform::paste::{self, PasteOutcome};
-use crate::settings::{HotkeyMode, PasteMethod};
+use crate::settings::{DictationMode, HotkeyMode, PasteMethod};
 use crate::state_machine::{Event, Machine, Phase};
 use crate::storage::now_ms;
 use crate::transcribe::Outcome;
-use crate::wav::{Rejection, SilenceGate, dictation_wav, duration_ms, peak_dbfs, rms_dbfs};
+use crate::wav::{Rejection, duration_ms, peak_dbfs, rms_dbfs};
 
 /// How long an error stays on screen before returning to idle.
 const ERROR_HOLD: Duration = Duration::from_secs(5);
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Runs the transcription body; a panic becomes an error so the phase can
-/// never stay stuck in Transcribing waiting for a result that will not come.
-fn guard_transcription(work: impl FnOnce() -> Result<Outcome, GeminiError>) -> Result<Outcome, GeminiError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
-        debug_log::event("dictation.worker_panicked", serde_json::Value::Null);
-        Err(GeminiError::Decode("internal error".into()))
-    })
-}
 
 /// How often a live recording is checked for a dead microphone.
 const RECORDING_POLL: Duration = Duration::from_millis(100);
@@ -72,6 +64,8 @@ pub(super) struct Runner {
     monitor: bool,
     /// The microphone pref the open stream uses; a change reopens the mic test.
     microphone: Option<String>,
+    /// The live dictation worker of the current recording.
+    live: Option<LiveHandle>,
 }
 
 /// What a recording blocked by the Windows microphone privacy switches says.
@@ -105,6 +99,7 @@ impl Runner {
             capture: None,
             monitor: false,
             microphone,
+            live: None,
         }
     }
 
@@ -345,6 +340,7 @@ impl Runner {
             self.recorder.open(Open {
                 device: self.shared.settings().microphone,
                 collect: false,
+                live: None,
                 monitor_lost: Some(Box::new(move || {
                     let _ = lost_tx.send(Command::MonitorFailed(lost_token, "The microphone stopped working".into()));
                 })),
@@ -383,6 +379,17 @@ impl Runner {
         self.started = None;
         self.opening = Some(at);
         self.cancel = Arc::new(AtomicBool::new(false));
+        let settings = self.shared.settings();
+        let session = self.machine.session();
+        // The live socket connects on its own thread, never on this path.
+        let (live, sink) = match settings.dictation_mode {
+            DictationMode::Live => {
+                LiveHandle::spawn(session, self.shared.clone(), self.tx.clone(), self.cancel.clone()).unzip()
+            }
+            DictationMode::Batch => (None, None),
+        };
+        let live_hud = live.is_some();
+        self.live = live;
         // Windows inserts only into the target that had the focus now.
         #[cfg(windows)]
         paste::arm(crate::platform::focus::capture());
@@ -393,16 +400,18 @@ impl Runner {
             v.error = None;
             v.message = None;
             v.device = None;
+            v.live = live_hud;
+            v.live_text = LiveText::default();
         });
         let published = at.elapsed();
-        let session = self.machine.session();
         let tx = self.tx.clone();
         let preflight_tx = tx.clone();
         let cancelled = self.cancel.clone();
         let shared = self.shared.clone();
         self.recorder.open(Open {
-            device: self.shared.settings().microphone,
+            device: settings.microphone,
             collect: true,
+            live: sink,
             monitor_lost: None,
             requested: at,
             cancelled: self.cancel.clone(),
@@ -470,6 +479,8 @@ impl Runner {
         }
         self.duck.end();
         let recording = self.recorder.stop();
+        // Dropped unfinished (no audio, silence) the worker ends on its own.
+        let live = self.live.take();
         let held_ms = self.started.map(|t| t.elapsed().as_millis() as u64);
         let Some(recording) = recording else {
             debug_log::event("dictation.no_audio", json!({ "session": self.machine.session(), "held_ms": held_ms }));
@@ -484,7 +495,7 @@ impl Runner {
             return;
         }
         let settings = self.shared.settings();
-        let gate = SilenceGate { threshold_dbfs: settings.silence_threshold_dbfs, ..SilenceGate::default() };
+        let gate = settings.silence_gate();
         let verdict = gate.check(&recording.mono, recording.sample_rate);
         debug_log::event(
             "dictation.stop",
@@ -517,7 +528,10 @@ impl Runner {
             return;
         }
         self.publish();
-        self.spawn_transcription(recording);
+        match live {
+            Some(live) => live.finish(recording),
+            None => self.spawn_transcription(recording),
+        }
     }
 
     fn spawn_transcription(&mut self, recording: Recording) {
@@ -526,43 +540,8 @@ impl Runner {
         let tx = self.tx.clone();
         let shared = self.shared.clone();
         let spawned = std::thread::Builder::new().name("gemvoice-transcribe".into()).spawn(move || {
-            let result = guard_transcription(move || {
-                let settings = shared.settings();
-                let vocabulary = shared.active_terms();
-                let corrections = shared.corrections();
-                let duration = duration_ms(recording.mono.len(), recording.sample_rate);
-                let wav = dictation_wav(&recording.mono, recording.sample_rate);
-                drop(recording);
-                let options = TranscribeOptions {
-                    mode: Mode::Vocabulary,
-                    vocabulary,
-                    language_codes: settings.language_codes.clone(),
-                    smart: settings.smart_formatting,
-                };
-                debug_log::event(
-                    "dictation.request",
-                    json!({
-                        "session": session,
-                        "wav_bytes": wav.len(),
-                        "audio_ms": duration,
-                        "vocabulary_terms": options.vocabulary.len(),
-                        "languages": options.language_codes,
-                        "smart": options.smart,
-                    }),
-                );
-                shared.with_client(|client| {
-                    let started = Instant::now();
-                    let transcript = client.transcribe_inline("audio/wav", &wav, &options, &cancel)?;
-                    let latency = started.elapsed().as_millis() as u64;
-                    let mut outcome = Outcome::new(transcript, Mode::Vocabulary, Some(duration), latency);
-                    let replaced = outcome.correct(&corrections);
-                    if replaced > 0 {
-                        debug_log::event("dictation.sounds_like", json!({ "session": session, "replaced": replaced }));
-                    }
-                    Ok(outcome)
-                })
-            });
-            log_result(session, &result);
+            let result = transcriber::guard(|| transcriber::batch(&shared, session, recording, &cancel));
+            transcriber::log_result(session, &result);
             let _ = tx.send(Command::Transcribed { session, result: Box::new(result) });
         });
         if spawned.is_err() {
@@ -657,6 +636,7 @@ impl Runner {
         match self.machine.phase() {
             Phase::Recording | Phase::Transcribing => {
                 self.cancel.store(true, Ordering::SeqCst);
+                self.live = None;
                 #[cfg(windows)]
                 paste::disarm();
                 if self.machine.phase() == Phase::Recording {
@@ -707,6 +687,7 @@ impl Runner {
             json!({ "session": self.machine.session(), "phase": self.machine.phase().as_str(), "code": code }),
         );
         self.cancel.store(true, Ordering::Release);
+        self.live = None;
         #[cfg(windows)]
         paste::disarm();
         if self.machine.phase() == Phase::Recording {
@@ -720,26 +701,6 @@ impl Runner {
         self.started = None;
         self.publish_with(|v| v.error = Some(message));
     }
-}
-
-/// Logs a dictation's result: sizes, timings and tokens, never the text.
-fn log_result(session: u64, result: &Result<Outcome, GeminiError>) {
-    let fields = match result {
-        Ok(o) => json!({
-            "session": session,
-            "ok": true,
-            "latency_ms": o.latency_ms,
-            "chars": o.text.chars().count(),
-            "words": debug_log::word_count(&o.text),
-            "language": o.language_code,
-            "audio_tokens": o.audio_tokens,
-            "output_tokens": o.output_tokens,
-            "cost_usd": o.cost_usd,
-            "truncated": o.truncated,
-        }),
-        Err(e) => json!({ "session": session, "ok": false, "error": e.code() }),
-    };
-    debug_log::event("dictation.result", fields);
 }
 
 #[cfg(test)]

@@ -120,6 +120,20 @@ function AudioCard() {
   const p = () => prefs();
   return (
     <Card title="Recording">
+      <Text class="text-sm font-medium text-ink">Dictation mode</Text>
+      <Segmented
+        fill
+        options={[
+          { value: "live", label: "Live (real-time HUD)" },
+          { value: "batch", label: "Batch (compact waveform)" },
+        ]}
+        value={p()?.dictationMode ?? "batch"}
+        onChange={(mode) => updatePrefs({ dictationMode: mode })}
+      />
+      <Text class="text-xs leading-normal text-ink-3">
+        Live streams while you speak and shows the words on the pill, at about twice the price per minute; it
+        falls back to Batch when the stream fails. Transcribe File always uses Batch.
+      </Text>
       <Toggle
         label="Lower other audio while recording"
         hint="Music and videos stay quiet so they do not leak into the microphone."

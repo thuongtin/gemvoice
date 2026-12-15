@@ -185,15 +185,21 @@ fn start_pump(state: Signal<Status>) {
     PUMP.with(|p| *p.borrow_mut() = Some(edges));
 }
 
-/// Whether the status moves on its own, so the meter timer must run.
-fn meter_needed(phase: &str, monitoring: bool, opened: bool) -> bool {
-    if phase == "recording" { opened } else { monitoring }
+/// Whether the status moves on its own, so the meter timer must run: the
+/// recording clock and level, the microphone test, or live words still
+/// arriving after the release.
+fn meter_needed(s: &Status) -> bool {
+    match s.phase.as_str() {
+        "recording" => s.device.is_some(),
+        "transcribing" => s.live,
+        _ => s.monitoring,
+    }
 }
 
 /// Starts or stops the meter timer to match the status. Called from the
 /// change listener, never from inside the tick itself.
 fn sync_meter(state: Signal<Status>) {
-    let needed = state.with(|s| meter_needed(&s.phase, s.monitoring, s.device.is_some()));
+    let needed = state.with(meter_needed);
     METER.with(|m| {
         sync_interval(
             &mut m.borrow_mut(),
@@ -216,8 +222,7 @@ fn sync_interval<T>(slot: &mut Option<T>, needed: bool, start: impl FnOnce() -> 
 
 fn refresh(state: Signal<Status>, tick: bool) {
     let engine = engine();
-    let (version, active, moving) =
-        state.with(|s| (s.version as u64, s.key_tap_active, meter_needed(&s.phase, s.monitoring, s.device.is_some())));
+    let (version, active, moving) = state.with(|s| (s.version as u64, s.key_tap_active, meter_needed(s)));
     if version == engine.version() && active == engine.key_tap_active() {
         if !tick || !moving {
             return;
@@ -236,6 +241,10 @@ fn apply_meter(status: &mut Status, meter: gemvoice_core::engine::Meter) {
     status.rms_dbfs = meter.rms_dbfs;
     status.peak_dbfs = meter.peak_dbfs;
     status.level = types::meter_level(meter.rms_dbfs);
+    if status.live_text != meter.live_text.text {
+        status.live_text = meter.live_text.text;
+    }
+    status.live_committed = u32::try_from(meter.live_text.committed_chars).unwrap_or(u32::MAX);
 }
 
 /// GemVoice's dictation engine: recording, transcription, history,
@@ -572,6 +581,8 @@ fn native(registry: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
+    use gemvoice_core::engine::{LiveText, Meter};
+
     use super::{Status, apply_meter, meter_needed};
 
     #[cfg(windows)]
@@ -613,20 +624,33 @@ mod tests {
     #[test]
     fn meter_updates_keep_the_published_view_intact() {
         let mut status = Status { version: 42., phase: "recording".into(), ..Status::default() };
-        apply_meter(&mut status, gemvoice_core::engine::Meter { elapsed_ms: 123, rms_dbfs: -30., peak_dbfs: -10. });
+        let live_text = LiveText { text: "Xin chào".into(), committed_chars: 3 };
+        apply_meter(&mut status, Meter { elapsed_ms: 123, rms_dbfs: -30., peak_dbfs: -10., live_text });
         assert_eq!((status.elapsed_ms, status.rms_dbfs, status.peak_dbfs, status.level), (123., -30., -10., 0.5));
+        assert_eq!((status.live_text.as_str(), status.live_committed), ("Xin chào", 3));
         assert_eq!(status.version, 42.);
         assert_eq!(status.phase, "recording");
     }
 
     #[test]
     fn the_meter_runs_only_while_something_moves() {
-        assert!(!meter_needed("recording", false, false));
-        assert!(!meter_needed("recording", true, false));
-        assert!(meter_needed("recording", false, true));
-        assert!(meter_needed("idle", true, false));
+        let at = |phase: &str, monitoring, opened: bool, live| Status {
+            phase: phase.into(),
+            monitoring,
+            device: opened.then(|| "Mic".into()),
+            live,
+            ..Status::default()
+        };
+        assert!(!meter_needed(&at("recording", false, false, true)));
+        assert!(!meter_needed(&at("recording", true, false, false)));
+        assert!(meter_needed(&at("recording", false, true, false)));
+        assert!(meter_needed(&at("idle", true, false, false)));
+        assert!(meter_needed(&at("transcribing", false, true, true)), "live words still arrive");
         for phase in ["idle", "transcribing", "pasting", "cancelling", "error"] {
-            assert!(!meter_needed(phase, false, true), "{phase}");
+            assert!(!meter_needed(&at(phase, false, true, false)), "{phase}");
+        }
+        for phase in ["idle", "pasting", "cancelling", "error"] {
+            assert!(!meter_needed(&at(phase, false, true, true)), "{phase}");
         }
     }
 }

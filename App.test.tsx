@@ -15,10 +15,12 @@ const ENTRY = {
   languageCode: "en",
   sourceName: null,
   truncated: false,
+  transport: "live",
 };
 
 const PREFS = {
   hotkeyMode: "hold",
+  dictationMode: "live",
   microphone: null,
   pasteMethod: "paste",
   restoreClipboard: true,
@@ -121,6 +123,7 @@ describe("GemVoice", () => {
     await app.press("id:nav-history");
     await app.waitFor("text:Deploy the Kubernetes cluster tomorrow");
     expect(app.texts()).toContain("Dictation");
+    expect(app.texts()).toContain("Live");
     expect(calls.copy ?? []).toEqual([]);
     await app.press("role:button[Copy]");
     await app.waitUntil(() => (calls.copy ?? []).length === 1);
@@ -155,6 +158,29 @@ describe("GemVoice", () => {
     expect(app.texts()).toContain("Sounds like: gem boi, dem voice");
   });
 
+  test("vocabulary keeps the new-term field focused after Return and after Add", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-vocabulary");
+    await app.waitFor("text:Kubernetes");
+    await app.type("id:vocab-new", "Gemini");
+    await app.submit("id:vocab-new");
+    await app.waitUntil(() => (calls.addTerm ?? []).length === 1);
+    expect(app.value("id:vocab-new")).toBe("");
+    // No click: the keys go on into the field, and Return adds the next term.
+    for (const key of ["l", "i", "v", "e"]) await app.keyboard.press(key);
+    expect(app.value("id:vocab-new")).toBe("live");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => (calls.addTerm ?? []).length === 2);
+    expect(calls.addTerm).toEqual([["Gemini"], ["live"]]);
+    // Add, a click away from the field, hands the focus back to it too.
+    await app.type("id:vocab-new", "Orca");
+    await app.press("role:button[Add]");
+    await app.waitUntil(() => (calls.addTerm ?? []).length === 3);
+    for (const key of ["n", "s", "h"]) await app.keyboard.press(key);
+    expect(app.value("id:vocab-new")).toBe("nsh");
+  });
+
   test("vocabulary edits sounds-like spellings", async () => {
     const calls: Calls = {};
     const app = await launch(calls);
@@ -178,6 +204,17 @@ describe("GemVoice", () => {
     await app.press("role:button[Copy only]");
     await app.waitUntil(() => (calls.savePrefs ?? []).length === 1);
     expect(calls.savePrefs[0]).toEqual([{ ...PREFS, pasteMethod: "copy_only" }]);
+  });
+
+  test("settings switches dictation between Live and Batch", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-settings");
+    await app.waitFor("text:Dictation mode");
+    expect(app.texts()).toContain("Live (real-time HUD)");
+    await app.press("role:button[Batch (compact waveform)]");
+    await app.waitUntil(() => (calls.savePrefs ?? []).length === 1);
+    expect(calls.savePrefs[0]).toEqual([{ ...PREFS, dictationMode: "batch" }]);
   });
 
   test("settings moves the recording pill like Hex", async () => {
