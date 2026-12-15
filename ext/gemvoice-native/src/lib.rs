@@ -20,6 +20,32 @@ use nsh_core::prelude::*;
 
 pub use types::{Entry, FileJob, FileOutput, ImportReport, KeyInfo, Mic, Perms, Prefs, ScreenPoint, Status, Term};
 
+/// Numeric payload for the 50 ms pump. Larger status fields move only on edges.
+#[derive(Debug, Clone, Copy, Default, JsObject)]
+pub struct MeterSample {
+    pub version: f64,
+    pub elapsed_ms: f64,
+    pub rms_dbfs: f32,
+    pub peak_dbfs: f32,
+    pub level: f32,
+}
+
+/// HUD text and the capture edge, published only when the value changes.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct HudFeedback {
+    pub ready: bool,
+    pub generation: f64,
+    pub text: String,
+    pub committed: u32,
+}
+
+#[derive(Debug, Clone, JsObject)]
+pub struct HistoryHealth {
+    pub accepted_revision: f64,
+    pub durable_revision: f64,
+    pub failed: bool,
+}
+
 /// Continuous levels and the recording clock, only while one is moving.
 const PUMP_PERIOD: Duration = Duration::from_millis(50);
 
@@ -59,23 +85,11 @@ static SHOW_REQUESTS: LazyLock<(async_channel::Sender<()>, async_channel::Receiv
 static QUIT_REQUESTS: LazyLock<(async_channel::Sender<()>, async_channel::Receiver<()>)> =
     LazyLock::new(|| async_channel::bounded(1));
 
-/// How long a quit request waits for the window's own quit before the
-/// engine is stopped here and the process ends (the installer waits 10 s).
-#[cfg(windows)]
-const QUIT_FALLBACK: Duration = Duration::from_secs(5);
-
-/// A quit request from the installer: the window quits as the tray's Quit
-/// does; should it not within [`QUIT_FALLBACK`] (a busy or hung UI), the
-/// engine is stopped here (microphone closed, ducked volume back) and the
-/// process ends, so the installer never needs to kill it.
+/// An installer request follows the same flush gate as the tray. If the
+/// process remains open, the installer times out instead of forcing exit.
 #[cfg(windows)]
 fn quit_requested() {
     let _ = QUIT_REQUESTS.0.try_send(());
-    gemvoice_core::platform::instance::quit_later(QUIT_FALLBACK, || {
-        if let Some(engine) = ENGINE.get() {
-            engine.shutdown(TERMINATE_LIMIT);
-        }
-    });
 }
 
 /// One GemVoice per user and session (Windows): a later launch of the app
@@ -113,6 +127,7 @@ thread_local! {
     /// The meter timer; it exists only while recording or monitoring, so an
     /// idle app has no timer at all.
     static METER: RefCell<Option<Spawned<()>>> = const { RefCell::new(None) };
+    static WORDS_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
 /// The engine shared by every window, started on first use with the data
@@ -229,22 +244,55 @@ fn refresh(state: Signal<Status>, tick: bool) {
         }
         if let Some(meter) = engine.meter(version) {
             // Equal samples still advance the rolling waveform.
-            state.update(|s| apply_meter(s, meter));
+            refresh_feedback(engine, meter.capture_ready);
+            global::<MeterSample>().set(meter_sample(version, meter));
             return;
         }
     }
-    state.set(Status::from(&engine.snapshot()));
+    publish_status(state);
 }
 
-fn apply_meter(status: &mut Status, meter: gemvoice_core::engine::Meter) {
-    status.elapsed_ms = meter.elapsed_ms as f64;
-    status.rms_dbfs = meter.rms_dbfs;
-    status.peak_dbfs = meter.peak_dbfs;
-    status.level = types::meter_level(meter.rms_dbfs);
-    if status.live_text != meter.live_text.text {
-        status.live_text = meter.live_text.text;
+fn meter_sample(version: u64, meter: gemvoice_core::engine::Meter) -> MeterSample {
+    MeterSample {
+        version: version as f64,
+        elapsed_ms: meter.elapsed_ms as f64,
+        rms_dbfs: meter.rms_dbfs,
+        peak_dbfs: meter.peak_dbfs,
+        // Headroom against short transients. The HUD envelope handles release.
+        level: types::meter_level(meter.rms_dbfs.max(meter.window_peak_dbfs - 12.0)),
     }
-    status.live_committed = u32::try_from(meter.live_text.committed_chars).unwrap_or(u32::MAX);
+}
+
+fn publish_status(state: Signal<Status>) {
+    let snapshot = engine().snapshot();
+    let mut status = Status::from(&snapshot);
+    status.live_text.clear();
+    status.live_committed = 0;
+    let accepting_samples = if status.phase == "recording" { status.device.is_some() } else { status.monitoring };
+    let ready = accepting_samples && global::<HudFeedback>().with(|f| f.ready);
+    refresh_feedback(engine(), ready);
+    state.set(status);
+}
+
+fn refresh_feedback(engine: &Engine, ready: bool) {
+    let feedback = global::<HudFeedback>();
+    let generation = engine.hud_presentation().2 as f64;
+    let words = WORDS_REVISION.with(|last| {
+        engine.live_words_since(last.get()).map(|(revision, words)| {
+            last.set(revision);
+            words
+        })
+    });
+    if words.is_some() || feedback.with(|f| f.ready != ready || f.generation != generation) {
+        feedback.update(|f| {
+            f.ready = ready;
+            f.generation = generation;
+            if let Some(words) = words {
+                f.text = words.text;
+                f.committed = u32::try_from(words.committed_chars).unwrap_or(u32::MAX);
+            }
+        });
+    }
 }
 
 /// GemVoice's dictation engine: recording, transcription, history,
@@ -258,9 +306,24 @@ impl GemVoice {
     pub async fn status() -> Signal<Status> {
         let state = global::<Status>();
         start_pump(state);
-        state.set(Status::from(&engine().snapshot()));
+        publish_status(state);
         sync_meter(state);
         state
+    }
+
+    /// Numeric meter and clock updates; join by version on the UI side.
+    pub async fn meter_sample() -> Signal<MeterSample> {
+        global::<MeterSample>()
+    }
+
+    /// Independent stream for words and the capture-ready edge.
+    pub async fn hud_feedback() -> Signal<HudFeedback> {
+        global::<HudFeedback>()
+    }
+
+    /// Flushes and seals History before an ordinary quit. This can wait on disk.
+    pub async fn prepare_history_quit() -> Result<(), String> {
+        off_main(|| engine().prepare_history_quit()).await?
     }
 
     /// Stops the engine before the app quits: ducked volume comes back and
@@ -334,19 +397,36 @@ impl GemVoice {
         engine().history(&query).iter().map(Entry::from).collect()
     }
 
+    /// Bounded search results, including at most one row of lookahead.
+    pub fn history_page(query: String, kind: String, limit: u32) -> Vec<Entry> {
+        engine().history_page(&query, &kind, limit.min(5001) as usize).iter().map(Entry::from).collect()
+    }
+
+    /// A sticky, separate save indicator: a paste result cannot overwrite it.
+    pub fn history_health() -> HistoryHealth {
+        let (accepted, durable, failed) = engine().history_status();
+        HistoryHealth { accepted_revision: accepted as f64, durable_revision: durable as f64, failed }
+    }
+
     /// Three earlier Home entries without transferring the entire history.
     pub fn earlier_entries() -> Vec<Entry> {
         engine().earlier_entries().iter().map(Entry::from).collect()
     }
 
-    /// Deletes one history entry.
-    pub fn delete_entry(id: String) -> Result<bool, String> {
-        engine().delete_history(&id)
+    /// Accepts an entry deletion. The opaque ticket preserves the full revision.
+    pub fn delete_entry(id: String) -> Result<String, String> {
+        engine().delete_history(&id).map(|revision| revision.to_string())
     }
 
-    /// Deletes the whole history.
-    pub fn clear_history() -> Result<(), String> {
-        engine().clear_history()
+    /// Accepts a History clear without waiting on disk.
+    pub fn clear_history() -> Result<String, String> {
+        engine().clear_history().map(|revision| revision.to_string())
+    }
+
+    /// Commits an accepted deletion without applying it again.
+    pub async fn commit_history_revision(ticket: String) -> Result<(), String> {
+        let revision = ticket.parse::<u64>().map_err(|_| "Invalid History revision".to_string())?;
+        off_main(move || engine().commit_history_revision(revision)).await?
     }
 
     /// Puts `text` on the clipboard; whether it worked.
@@ -485,6 +565,22 @@ impl GemVoice {
         blocked
     }
 
+    /// macOS owns overlay presentation so JS never orders the same panel twice.
+    pub fn place_hud(_pointer_tick: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        return objc2::MainThreadMarker::new().is_some_and(|mtm| hud::place(mtm, _pointer_tick));
+        #[cfg(windows)]
+        false
+    }
+
+    /// Releases the App Nap activity at the moment the overlay orders out.
+    pub fn hide_hud() -> bool {
+        #[cfg(target_os = "macos")]
+        return hud::hide();
+        #[cfg(windows)]
+        false
+    }
+
     /// Marks the HUD window as one the taskbar must not treat as a
     /// full-screen app (Windows' `NonRudeHWND`; nothing on macOS).
     pub fn hud_ready() {
@@ -573,9 +669,9 @@ fn native(registry: &mut Registry) {
 
 #[cfg(test)]
 mod tests {
-    use gemvoice_core::engine::{LiveText, Meter};
+    use gemvoice_core::engine::Meter;
 
-    use super::{Status, apply_meter, meter_needed};
+    use super::{Status, meter_needed, meter_sample};
 
     #[cfg(windows)]
     #[test]
@@ -614,14 +710,13 @@ mod tests {
     }
 
     #[test]
-    fn meter_updates_keep_the_published_view_intact() {
-        let mut status = Status { version: 42., phase: "recording".into(), ..Status::default() };
-        let live_text = LiveText { text: "Xin chào".into(), committed_chars: 3 };
-        apply_meter(&mut status, Meter { elapsed_ms: 123, rms_dbfs: -30., peak_dbfs: -10., live_text });
-        assert_eq!((status.elapsed_ms, status.rms_dbfs, status.peak_dbfs, status.level), (123., -30., -10., 0.5));
-        assert_eq!((status.live_text.as_str(), status.live_committed), ("Xin chào", 3));
-        assert_eq!(status.version, 42.);
-        assert_eq!(status.phase, "recording");
+    fn meter_payload_carries_revision_and_preserves_short_peaks() {
+        let sample = meter_sample(
+            42,
+            Meter { elapsed_ms: 123, rms_dbfs: -50., peak_dbfs: -50., window_peak_dbfs: -18., capture_ready: true },
+        );
+        assert_eq!((sample.elapsed_ms, sample.rms_dbfs, sample.peak_dbfs, sample.level), (123., -50., -50., 0.5));
+        assert_eq!(sample.version, 42.);
     }
 
     #[test]

@@ -81,6 +81,14 @@ describe("hud layout", () => {
     expect(pointerOrigin(LAPTOP, null, size, 12)).toEqual(hudOrigin(LAPTOP, size, 12));
   });
 
+  test("fractional work areas never round the HUD outside a safe edge", () => {
+    const display = { ...EXTERNAL, visibleBounds: rect(-799.6, -120.4, 800.1, 720.2) };
+    const size = { width: 600, height: 88 };
+    expect(pointerOrigin(display, { x: -900, y: -250 }, size, 0)).toEqual({ x: -799, y: -120 });
+    expect(hudOrigin(display, size, 0, "bottom").y).toBe(511);
+    expect(hudOrigin({ ...display, visibleBounds: rect(10, 20, 300, 50) }, size, 0)).toEqual({ x: 10, y: 20 });
+  });
+
   test("the waveform rolls left and keeps its length", () => {
     let wave = silentWave();
     expect(wave.length).toBe(WAVE_BARS);

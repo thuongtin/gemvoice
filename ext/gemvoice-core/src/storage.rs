@@ -18,23 +18,58 @@ use crate::vocab::Vocabulary;
 /// Writes `bytes` to `path` so readers see the old or the new file, never a
 /// partial one.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write(path, bytes, |tmp, path, dir| {
+        fs::rename(tmp, path)?;
+        if let Ok(dir_handle) = File::open(dir) {
+            let _ = dir_handle.sync_all();
+        }
+        Ok(())
+    })
+}
+
+fn atomic_write(
+    path: &Path,
+    bytes: &[u8],
+    replace: impl FnOnce(&Path, &Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("data");
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    {
+    let commit = || {
         let mut file = File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-    }
-    if let Err(error) = fs::rename(&tmp, path) {
+        drop(file);
+        replace(&tmp, path, dir)
+    };
+    if let Err(error) = commit() {
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
-    if let Ok(dir_handle) = File::open(dir) {
-        let _ = dir_handle.sync_all();
-    }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_history(tmp: &Path, path: &Path, dir: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, path)?;
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(windows)]
+fn replace_history(tmp: &Path, path: &Path, dir: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    let base = fs::canonicalize(dir)?;
+    let encode = |file: &Path| {
+        base.join(file.file_name().expect("History file name")).as_os_str().encode_wide().chain([0]).collect::<Vec<_>>()
+    };
+    let from = encode(tmp);
+    let to = encode(path);
+    // SAFETY: both paths are NUL-terminated and live for the synchronous call.
+    let moved = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
+    if moved == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
 /// Reads JSON from `path`; a missing file is the default, a corrupt one is
@@ -107,12 +142,11 @@ impl Store {
     }
 
     pub fn save_history(&self, history: &History) -> std::io::Result<()> {
-        // This full rewrite precedes delivery. Keep both syncs and the atomic
-        // replacement, but do not indent hundreds of entries on each save.
+        // Keep both syncs and the atomic replacement without indenting every entry.
         let started = std::time::Instant::now();
         let bytes = serde_json::to_vec(history).map_err(std::io::Error::other)?;
         let encoded = std::time::Instant::now();
-        let result = write_atomic(&self.path("history.json"), &bytes);
+        let result = atomic_write(&self.path("history.json"), &bytes, replace_history);
         crate::debug_log::event(
             "history.save",
             serde_json::json!({

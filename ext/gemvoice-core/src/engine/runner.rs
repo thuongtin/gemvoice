@@ -420,6 +420,7 @@ impl Runner {
             v.device = None;
             v.live = live_hud;
             v.live_text = LiveText::default();
+            v.words_revision += 1;
         });
         let published = at.elapsed();
         let tx = self.tx.clone();
@@ -590,8 +591,19 @@ impl Runner {
         }
         let settings = self.shared.settings();
         let entry = outcome.history_entry(EntryKind::Dictation, now_ms(), None);
-        self.shared.record(entry);
-        self.publish();
+        let history_error = self.shared.append_history(entry).err();
+        #[cfg(windows)]
+        if settings.paste_method == PasteMethod::CopyOnly
+            && let Some(error) = history_error
+        {
+            self.fault("history_not_accepted", error);
+            return;
+        }
+        self.publish_with(|view| {
+            if let Some(error) = history_error {
+                view.message = Some(error);
+            }
+        });
         let tx = self.tx.clone();
         let text = outcome.text;
         #[cfg(target_os = "macos")]

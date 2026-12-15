@@ -57,9 +57,13 @@ function fakes(calls: Calls) {
     "gemvoice-native": {
       // Never resolves: the UI keeps its empty status, so tests do not depend on the engine.
       "GemVoice.status": () => new Promise(() => undefined),
+      "GemVoice.meterSample": () => new Promise(() => undefined),
       "GemVoice.prefs": PREFS,
       "GemVoice.savePrefs": record("savePrefs", PREFS),
       "GemVoice.history": [ENTRY],
+      "GemVoice.historyPage": [ENTRY],
+      "GemVoice.historyHealth": { acceptedRevision: 0, durableRevision: 0, failed: false },
+      "GemVoice.hudFeedback": () => new Promise(() => undefined),
       "GemVoice.earlierEntries": [{ ...ENTRY, id: "h0", transcript: "Earlier fixture" }],
       "GemVoice.vocabulary": [
         { id: "t1", term: "Kubernetes", enabled: true, source: "manual", createdMs: 1, soundsLike: [] },
@@ -82,6 +86,8 @@ function fakes(calls: Calls) {
       "GemVoice.keyInfo": async () => ({ source: "environment", masked: "AIza...wxyz" }),
       "GemVoice.launchAtLogin": async () => false,
       "GemVoice.launchAtLoginBlocked": async () => false,
+      "GemVoice.hideHud": false,
+      "GemVoice.placeHud": false,
       "GemVoice.hudReady": record("hudReady"),
       "GemVoice.launchedAtLogin": false,
       "GemVoice.setDockIconVisible": record("setDockIconVisible"),
@@ -134,6 +140,70 @@ describe("GemVoice", () => {
     }
   });
 
+  async function quitFixture(platform: "macos" | "windows" = "macos") {
+    return open("./App.replay.fixture.tsx", {
+      platform, width: 1100, height: 800, modules: fakes({}), host: {},
+    });
+  }
+
+  test("normal quit waits for History before Application.quit", async () => {
+    const app = await quitFixture();
+    await app.waitFor("text:Transcribe a file");
+    await app.host.send("recording", 6);
+    await app.waitFor("text:Recording 0:00");
+    await app.host.send("trayQuit");
+    await app.waitFor("text:Fixture flush started 1");
+    expect(app.texts()).not.toContain("Fixture Application.quit called");
+    await app.host.send("finishFlush", true);
+    await app.waitFor("text:Fixture Application.quit called");
+  });
+
+  test("failed History flush leaves the app open and lets the user retry or quit anyway", async () => {
+    const app = await quitFixture();
+    await app.waitFor("text:Transcribe a file");
+    await app.host.send("recording", 6);
+    await app.waitFor("text:Recording 0:00");
+    await app.host.send("trayQuit");
+    await app.waitFor("text:Fixture flush started 1");
+    await app.host.send("finishFlush", false);
+    await app.waitFor("role:button[Retry and quit]");
+    expect(app.texts()).not.toContain("Fixture Application.quit called");
+    await app.press("role:button[Retry and quit]");
+    await app.waitFor("text:Fixture flush started 2");
+    expect(app.texts()).not.toContain("Fixture Application.quit called");
+    await app.host.send("finishFlush", false);
+    await app.press("role:button[Quit anyway]");
+    await app.waitFor("text:Fixture Application.quit called");
+  });
+
+  test("Windows History-only says saved only after disk commit and surfaces failure", async () => {
+    const app = await quitFixture("windows");
+    await app.waitFor("text:Transcribe a file");
+    await app.host.send("historyCommit", { accepted: 1, durable: 0, failed: false });
+    await app.waitFor("text:Saving to History...");
+    expect(app.texts()).not.toContain("Saved to History");
+    await app.host.send("historyCommit", { accepted: 1, durable: 0, failed: true });
+    await app.waitFor("text:Could not save to History. The transcript is still in memory.");
+    expect(app.texts()).not.toContain("Saved to History");
+    await app.host.send("historyCommit", { accepted: 1, durable: 1, failed: false });
+    await app.waitFor("text:Saved to History");
+  });
+
+  test("meter clock updates do not cross into a newer recording revision", async () => {
+    const app = await open("./App.replay.fixture.tsx", {
+      platform: "macos", width: 1100, height: 800, modules: fakes({}), host: {},
+    });
+    await app.host.send("recording", 50);
+    await app.host.send("sample", { version: 50, elapsedMs: 4_000 });
+    await app.waitFor("text:Recording 0:04");
+    await app.host.send("recording", 51);
+    await app.waitFor("text:Recording 0:00");
+    await app.host.send("sample", { version: 50, elapsedMs: 9_000 });
+    expect(app.texts()).not.toContain("Recording 0:09");
+    await app.host.send("sample", { version: 51, elapsedMs: 5_000 });
+    await app.waitFor("text:Recording 0:05");
+  });
+
   test("home shows the dictation controls, missing permissions and recent transcripts", async () => {
     const calls: Calls = {};
     const app = await launch(calls);
@@ -160,6 +230,71 @@ describe("GemVoice", () => {
     await app.press("role:button[Copy]");
     await app.waitUntil(() => (calls.copy ?? []).length === 1);
     expect(calls.copy[0]).toEqual(["Deploy the Kubernetes cluster tomorrow"]);
+  });
+
+  test("history initially renders one page and expands on demand", async () => {
+    const rows = Array.from({ length: 63 }, (_, index) => ({
+      ...ENTRY, id: `fixture-${index}`, transcript: `History pagination row ${index + 1}`,
+    }));
+    const app = await launch({}, { "GemVoice.historyPage": rows });
+    await app.press("id:nav-history");
+    await app.waitFor("text:History pagination row 50");
+    expect(app.texts()).not.toContain("History pagination row 51");
+    await app.press("role:button[Load more]");
+    await app.waitFor("text:History pagination row 63");
+  });
+
+  test("accepted History clear removes Keep and retries only the original revision", async () => {
+    const app = await quitFixture();
+    await app.host.send("seedDeletion", false);
+    await app.press("id:nav-history");
+    await app.waitFor("text:Deploy the Kubernetes cluster tomorrow");
+    await app.press("role:button[Clear all]");
+    await app.waitFor("role:button[Keep]");
+    await app.press("role:button[Delete all]");
+    await app.waitFor("text:Saving History deletion...");
+    expect(app.texts()).not.toContain("Keep");
+    expect(app.texts()).not.toContain("History cleared");
+    await app.host.send("finishDeletion", false);
+    await app.waitFor("role:button[Retry save]");
+    expect(app.texts()).not.toContain("Keep");
+    expect(app.texts()).not.toContain("History cleared");
+
+    await app.press("id:nav-home");
+    await app.press("id:nav-history");
+    await app.press("role:button[Retry save]");
+    await app.waitFor("text:Saving History deletion...");
+    await app.host.send("finishDeletion", true);
+    await app.waitFor("text:History cleared");
+    expect(app.texts()).not.toContain("Retry save");
+    expect(app.texts()).not.toContain("Deploy the Kubernetes cluster tomorrow");
+  });
+
+  test("History clear refused before acceptance still offers Keep", async () => {
+    const app = await quitFixture();
+    await app.host.send("seedDeletion", true);
+    await app.press("id:nav-history");
+    await app.press("role:button[Clear all]");
+    await app.press("role:button[Delete all]");
+    await app.waitFor("text:Fixture refused deletion before acceptance");
+    await app.waitFor("role:button[Keep]");
+    expect(app.texts()).not.toContain("Retry save");
+    await app.press("role:button[Keep]");
+    await app.waitFor("text:Deploy the Kubernetes cluster tomorrow");
+  });
+
+  test("accepted History entry deletion also retries only the original revision", async () => {
+    const app = await quitFixture();
+    await app.host.send("seedDeletion", false);
+    await app.press("id:nav-history");
+    await app.press("role:button[Delete]");
+    await app.waitFor("text:Saving History deletion...");
+    await app.host.send("finishDeletion", false);
+    await app.press("role:button[Retry save]");
+    await app.waitFor("text:Saving History deletion...");
+    await app.host.send("finishDeletion", true);
+    await app.waitFor("text:Transcript deleted");
+    expect(app.texts()).not.toContain("Deploy the Kubernetes cluster tomorrow");
   });
 
   test("Windows History lists transcripts and copies only on request", async () => {

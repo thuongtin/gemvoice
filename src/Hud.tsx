@@ -3,7 +3,7 @@
 
 import { cleanup, computed, effect, reduceMotion, signal, untracked, View } from "nsh";
 import { displays, Window, type WindowRef } from "nsh/desktop";
-import { GemVoice } from "gemvoice-native";
+import { GemVoice, type HudFeedback } from "gemvoice-native";
 import { HudPill, type HudPillProps } from "./HudPill";
 import {
   flipPointer,
@@ -48,22 +48,23 @@ function restingView(): PillView {
 }
 
 /** The pill for the engine's current status. */
-function currentView(): PillView {
+function currentView(feedback: HudFeedback): PillView {
   const s = status();
   return {
     phase: s.phase,
-    ready: s.device != null,
+    ready: feedback.ready,
     wave: wave().slice(-WAVE_BARS),
     elapsedMs: s.elapsedMs,
     error: s.error ?? null,
     live: s.live,
-    liveText: s.live ? s.liveText : "",
-    liveCommitted: s.liveCommitted,
+    liveText: s.live ? feedback.text : "",
+    liveCommitted: feedback.committed,
   };
 }
 
 /** The position setting, without the meter ticks. */
 const mode = computed(() => status().hudPosition);
+const immediateHide = computed(() => status().phase === "cancelling" || mode() === "hidden");
 
 /** The pointer in top-left screen coordinates, or `null` when the platform does not tell. */
 function pointer(screens: Screen[]): { x: number; y: number } | null {
@@ -87,25 +88,34 @@ export const wave = signal<number[]>(silentWave(PANEL_BARS));
 
 export function Hud() {
   const win = signal<WindowRef | null>(null);
+  const readFeedback = signal<{ read: () => HudFeedback } | null>(null);
+  const feedback = () => readFeedback()?.read() ?? { ready: false, generation: 0, text: "", committed: 0 };
+  const generation = computed(() => feedback().generation);
+  GemVoice.hudFeedback().then((read) => readFeedback.set({ read })).catch(() => {});
+
   // Windows: the shell must not take the topmost pill for a full-screen app.
   let markedNonRude = false;
   // The last view shown, kept on the pill while it plays its way out after the dictation (the paste
   // confirmation, or the fold); the panel is ordered out once it has, and the pill rests.
   let lastView: PillView | null = null;
   let wasShown = false;
+  let orderedIn = false;
+  let last: Point | null = null;
   const leaving = signal<PillView | null>(null);
   const done = signal(false);
   const presence = new HudPresence(
     { set: (callback, ms) => setTimeout(callback, ms), clear: (id) => clearTimeout(id as ReturnType<typeof setTimeout>) },
     () => {
-      win()?.hide();
+      if (!GemVoice.hideHud()) win()?.hide();
+      orderedIn = false;
+      last = null;
       leaving.set(null);
       done.set(false);
     },
   );
   cleanup(() => presence.cancel());
   effect(() => {
-    if (shown()) lastView = currentView();
+    if (shown()) lastView = currentView(feedback());
   });
   // Keep a single click-through NSPanel. hide() orders it out without
   // destroying its surface; show() does not focus or activate an overlay.
@@ -113,6 +123,11 @@ export function Hud() {
     const ref = win();
     if (!ref) return;
     if (!shown()) {
+      if (immediateHide()) {
+        wasShown = false;
+        presence.rest();
+        return;
+      }
       const from = wasShown ? lastView : null;
       wasShown = false;
       if (!from) {
@@ -130,25 +145,30 @@ export function Hud() {
     done.set(false);
     leaving.set(null);
     wasShown = true;
-    const screens = displays();
     const position = mode();
-    const initial = originFor(position, screens, pointer(screens));
-    ref.setBounds({ origin: initial, animated: false });
-    ref.show();
-    if (!markedNonRude) {
-      markedNonRude = true;
-      GemVoice.hudReady();
-    }
-    if (position !== "pointer") return;
-    let last = initial;
-    const timer = setInterval(() => {
+    generation();
+    const place = (pointerTick: boolean) => {
+      if (GemVoice.placeHud(pointerTick)) return;
+      const screens = displays();
       const at = pointer(screens);
-      if (!at) return;
+      if (pointerTick && !at) return;
       const origin = originFor(position, screens, at);
-      if (origin.x === last.x && origin.y === last.y) return;
-      last = origin;
-      ref.setBounds({ origin, animated: false });
-    }, FOLLOW_MS);
+      if (origin.x !== last?.x || origin.y !== last?.y) {
+        ref.setBounds({ origin, animated: false });
+        last = origin;
+      }
+      if (!orderedIn) {
+        ref.show();
+        orderedIn = true;
+        if (!markedNonRude) {
+          markedNonRude = true;
+          GemVoice.hudReady();
+        }
+      }
+    };
+    place(false);
+    if (position !== "pointer") return;
+    const timer = setInterval(() => place(true), FOLLOW_MS);
     return () => clearInterval(timer);
   });
   let listening = false;
@@ -158,7 +178,7 @@ export function Hud() {
   let lastTick = 0;
   effect(() => {
     const s = status();
-    const now = s.phase === "recording" || s.monitoring;
+    const now = (s.phase === "recording" || s.monitoring) && feedback().ready;
     if (now !== listening) {
       wave.set(silentWave(PANEL_BARS));
       voice.reset();
@@ -172,7 +192,7 @@ export function Hud() {
     wave.set(pushLevel(untracked(wave), level, PANEL_BARS));
   });
 
-  const view = computed(() => leaving() ?? (shown() ? currentView() : restingView()));
+  const view = computed(() => leaving() ?? (shown() ? currentView(feedback()) : restingView()));
 
   return (
     <Window

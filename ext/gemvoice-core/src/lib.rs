@@ -8,6 +8,8 @@ pub mod engine;
 pub mod gemini;
 pub mod hex_import;
 pub mod history;
+#[cfg(any(target_os = "macos", windows))]
+mod history_worker;
 pub mod hotkey;
 pub mod keychain;
 pub mod live_pcm;

@@ -147,6 +147,8 @@ pub struct Recording {
 pub struct Levels {
     rms_bits: AtomicU32,
     peak_bits: AtomicU32,
+    window_peak: AtomicU32,
+    first_sample_seen: AtomicBool,
     dropped: AtomicU64,
     /// Overruns and other glitches the stream recovered from on its own.
     glitches: AtomicU64,
@@ -192,6 +194,8 @@ impl Levels {
     fn reset(&self) {
         self.rms_bits.store(FLOOR_DBFS.to_bits(), Ordering::Relaxed);
         self.peak_bits.store(FLOOR_DBFS.to_bits(), Ordering::Relaxed);
+        self.window_peak.store(0, Ordering::Relaxed);
+        self.first_sample_seen.store(false, Ordering::Release);
         self.dropped.store(0, Ordering::Relaxed);
         self.glitches.store(0, Ordering::Relaxed);
         self.failed.store(false, Ordering::Relaxed);
@@ -225,6 +229,27 @@ impl Levels {
     /// Peak of the latest buffer in dBFS.
     pub fn peak_dbfs(&self) -> f32 {
         f32::from_bits(self.peak_bits.load(Ordering::Relaxed))
+    }
+
+    /// A real nonempty input callback has run on this stream.
+    pub fn first_sample_seen(&self) -> bool {
+        self.first_sample_seen.load(Ordering::Acquire) && !self.failed()
+    }
+
+    fn sample(&self, samples: &[f32], first: bool) {
+        let peak = peak_dbfs(samples);
+        self.rms_bits.store(rms_dbfs(samples).to_bits(), Ordering::Relaxed);
+        self.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+        // Nonnegative float bit order matches numeric order. The UI consumes
+        // the maximum since its last tick; a quiet callback cannot erase it.
+        self.window_peak.fetch_max((peak - FLOOR_DBFS).to_bits(), Ordering::Relaxed);
+        if first {
+            self.first_sample_seen.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn take_window_peak(&self) -> f32 {
+        FLOOR_DBFS + f32::from_bits(self.window_peak.swap(0, Ordering::Relaxed))
     }
 
     /// Whether the device reported an error (for example it was unplugged).
@@ -707,8 +732,7 @@ impl Feeder {
         // Reuse a drained buffer; only the first few callbacks allocate.
         let mut chunk = self.spare.try_recv().unwrap_or_default();
         fill_chunk(&mut chunk, data);
-        self.levels.rms_bits.store(rms_dbfs(&chunk).to_bits(), Ordering::Relaxed);
-        self.levels.peak_bits.store(peak_dbfs(&chunk).to_bits(), Ordering::Relaxed);
+        self.levels.sample(&chunk, first.is_some());
         if self.tx.try_send(Chunk { samples: chunk, first }).is_err() {
             self.levels.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -753,6 +777,26 @@ mod injected;
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn ready_requires_a_nonempty_callback_and_short_peaks_survive_quiet_chunks() {
+        let levels = Arc::new(Levels::new());
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let (_return, spare) = mpsc::sync_channel(4);
+        let mut feeder = Feeder::new(tx, spare, &levels);
+        feeder.feed::<f32>(&[]);
+        assert!(!levels.first_sample_seen());
+        feeder.feed(&[0.25f32]);
+        feeder.feed(&[0.0f32; 100]);
+        assert!(levels.first_sample_seen());
+        assert_eq!(levels.peak_dbfs(), FLOOR_DBFS);
+        assert!((levels.take_window_peak() - peak_dbfs(&[0.25])).abs() < 0.001);
+        assert_eq!(levels.take_window_peak(), FLOOR_DBFS);
+        levels.stream_error(cpal::ErrorKind::DeviceNotAvailable);
+        assert!(!levels.first_sample_seen());
+        levels.reset();
+        assert!(!levels.first_sample_seen());
+    }
 
     #[test]
     fn stalled_capture_fails_once_and_a_new_open_starts_clean() {
