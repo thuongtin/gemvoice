@@ -77,9 +77,6 @@ mod registry;
 #[path = "windows/terminate.rs"]
 pub mod terminate;
 #[cfg(windows)]
-#[path = "windows/uia.rs"]
-mod uia;
-#[cfg(windows)]
 #[path = "windows/uninstall.rs"]
 pub mod uninstall;
 #[cfg(windows)]
