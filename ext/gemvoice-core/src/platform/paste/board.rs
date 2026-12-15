@@ -216,6 +216,7 @@ mod tests {
         ];
         let result = capture(mixed, |_, _| panic!("a promised board must not render any flavor"));
         assert!(matches!(result, Err(SnapshotError::IncompleteFilePromise)));
+        let _guard = super::super::private_board_guard();
         let board = NSPasteboard::pasteboardWithUniqueName();
         board.clearContents();
         assert!(matches!(snapshot(&board), Ok(Snapshot::Empty)));
@@ -223,6 +224,7 @@ mod tests {
 
     #[test]
     fn restore_leaves_a_newer_copy_alone_on_a_private_pasteboard() {
+        let _guard = super::super::private_board_guard();
         let board = NSPasteboard::pasteboardWithUniqueName();
         let initial = write_text(&board, "initial", false, board.changeCount()).unwrap();
         let saved = snapshot(&board).unwrap();

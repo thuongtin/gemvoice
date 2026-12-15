@@ -98,6 +98,7 @@ mod tests {
 
     #[test]
     fn private_board_provider_signals_only_after_supplying_text() {
+        let _guard = super::super::private_board_guard();
         let board = NSPasteboard::pasteboardWithUniqueName();
         let (_, offer) = offer_lazily(&board, "sample", board.changeCount()).unwrap();
         assert!(offer.read.try_recv().is_err());

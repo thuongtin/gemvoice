@@ -50,9 +50,9 @@ fn pair(
     true
 }
 
-pub(super) fn command_v(code: u16, gap: Duration, target: i32) -> bool {
+pub(super) fn command_v(code: u16, gap: Duration, target: i32, ready: impl FnOnce() -> bool) -> bool {
     let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else { return false };
-    pair(&source, code, CGEventFlags::CGEventFlagCommand, &[], gap, || frontmost(target))
+    pair(&source, code, CGEventFlags::CGEventFlagCommand, &[], gap, || frontmost(target) && ready())
 }
 
 /// Empty slices represent Shift+Return. Never split a surrogate pair.

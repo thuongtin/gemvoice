@@ -132,15 +132,17 @@ fn clipboard_paste(
     } else {
         None
     };
-    if cancel.load(Ordering::Acquire) {
-        return (PasteOutcome::Cancelled, None);
-    }
     if !keys::frontmost(target) {
         return (PasteOutcome::Interrupted, None);
     }
     // A provider may have spent time rendering the old clipboard.
     let lazy = can_offer && promise::available();
     let temporary = lazy || (restore && focus == Focus::Editable);
+    // Without a rollback snapshot, this is the commit point. A later
+    // Escape cannot undo the destructive write and must not skip Command+V.
+    if cancel.load(Ordering::Acquire) {
+        return (PasteOutcome::Cancelled, None);
+    }
     let result = if lazy {
         promise::offer_lazily(&board, text, before).map(|(mark, offer)| (mark, Some(offer)))
     } else {
@@ -149,25 +151,44 @@ fn clipboard_paste(
     let Some((mark, offer)) = result else { return (PasteOutcome::Failed, None) };
     let generation = state.publish(before, mark, saved);
     std::thread::sleep(gap);
-    if cancel.load(Ordering::Acquire) {
-        if let Decision::Restore(saved) = state.finish(generation, board.changeCount()) {
-            board::restore(&board, saved, mark);
-        }
-        return (PasteOutcome::Cancelled, None);
-    }
-    if !temporary {
+    let outcome =
+        post_published(&board, &mut state, generation, mark, cancel, |ready| keys::command_v(code, gap, target, ready));
+    if !temporary || !state.owns(mark) {
         state.keep(generation);
+        return (outcome, None);
     }
-    let pending = temporary.then_some(Pending { generation, offer });
-    let posted = board.changeCount() == mark && keys::command_v(code, gap, target);
-    let outcome = if posted {
-        PasteOutcome::Pasted
-    } else if board.changeCount() == mark {
-        PasteOutcome::Manual
-    } else {
-        PasteOutcome::Interrupted
-    };
-    (outcome, pending)
+    (outcome, Some(Pending { generation, offer }))
+}
+
+fn post_published(
+    board: &NSPasteboard,
+    state: &mut ClipboardRestore<board::Snapshot, isize>,
+    generation: u64,
+    mark: isize,
+    cancel: &AtomicBool,
+    post: impl FnOnce(&dyn Fn() -> bool) -> bool,
+) -> PasteOutcome {
+    // publish can carry over the previous dictation's original even if
+    // restore was just turned off. Keep it until the key-down decision.
+    let reversible = state.owns(mark);
+    let cancelled = || reversible && cancel.load(Ordering::Acquire);
+    if post(&|| board.changeCount() == mark && !cancelled()) {
+        return PasteOutcome::Pasted;
+    }
+    let current = board.changeCount();
+    if cancelled() {
+        return match state.finish(generation, current) {
+            Decision::Restore(saved) => {
+                if board::restore(board, saved, mark) {
+                    PasteOutcome::Cancelled
+                } else {
+                    PasteOutcome::Failed
+                }
+            }
+            Decision::ChangedExternally | Decision::Superseded => PasteOutcome::Interrupted,
+        };
+    }
+    if current == mark { PasteOutcome::Manual } else { PasteOutcome::Interrupted }
 }
 
 fn deliver_inner(text: &str, paste: bool, restore: bool, cancel: &AtomicBool) -> (PasteOutcome, Option<Pending>) {
@@ -270,10 +291,71 @@ pub(crate) fn deliver_cancellable(
     });
 }
 
+// Carbon lazily initializes a process-wide flavor translation table even
+// for distinct private boards. Mirror production's serialization in tests.
+#[cfg(test)]
+fn private_board_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn escape_between_publish_and_key_down_requires_a_rollback_snapshot() {
+        use objc2_app_kit::NSPasteboardTypeString;
+        let _guard = private_board_guard();
+        for (restore, inherited) in [(false, false), (true, false), (false, true)] {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let mut state = ClipboardRestore::new();
+            let cancel = AtomicBool::new(false);
+            let mut before = board::write_text(&board, "original", false, board.changeCount()).unwrap();
+            if inherited {
+                let original = board::snapshot(&board).unwrap();
+                let previous = board::write_text(&board, "previous", true, before).unwrap();
+                state.publish(before, previous, Some(original));
+                before = previous;
+            }
+            let saved = restore.then(|| board::snapshot(&board).unwrap());
+            let mark = board::write_text(&board, "new", restore, before).unwrap();
+            let generation = state.publish(before, mark, saved);
+            let mut sent = false;
+            let outcome = post_published(&board, &mut state, generation, mark, &cancel, |ready| {
+                cancel.store(true, Ordering::Release);
+                sent = ready();
+                sent
+            });
+            let reversible = restore || inherited;
+            assert_eq!(sent, !reversible);
+            assert_eq!(outcome, if reversible { PasteOutcome::Cancelled } else { PasteOutcome::Pasted });
+            // SAFETY: immutable AppKit constant on a private test pasteboard.
+            let text = board.stringForType(unsafe { NSPasteboardTypeString }).unwrap();
+            assert_eq!(text.to_string(), if reversible { "original" } else { "new" });
+            assert!(!state.owns(mark));
+            board.clearContents();
+        }
+    }
+
+    #[test]
+    fn escape_never_rolls_back_an_intervening_copy() {
+        let _guard = private_board_guard();
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        let mut state = ClipboardRestore::new();
+        let cancel = AtomicBool::new(false);
+        let before = board::write_text(&board, "original", false, board.changeCount()).unwrap();
+        let saved = board::snapshot(&board).unwrap();
+        let mark = board::write_text(&board, "offer", true, before).unwrap();
+        let generation = state.publish(before, mark, Some(saved));
+        let external = board::write_text(&board, "external", false, mark).unwrap();
+        cancel.store(true, Ordering::Release);
+        let outcome = post_published(&board, &mut state, generation, mark, &cancel, |ready| ready());
+        assert_eq!(outcome, PasteOutcome::Interrupted);
+        assert_eq!(board.changeCount(), external);
+        board.clearContents();
+    }
 
     proptest! {
         #[test]
