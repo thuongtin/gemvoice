@@ -97,9 +97,9 @@ pub(super) fn wait_for_release(cancel: &AtomicBool) -> bool {
     release_gate(|| (modifiers_released(), cancel.load(Ordering::Acquire)), || start.elapsed(), std::thread::sleep)
 }
 
-pub(super) fn command_v(code: u16, gap: Duration, target: i32, ready: impl FnOnce() -> bool) -> bool {
+pub(super) fn command_v(code: u16, gap: Duration, ready: impl FnOnce() -> bool) -> bool {
     let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else { return false };
-    pair(&source, code, CGEventFlags::CGEventFlagCommand, &[], gap, || frontmost(target) && ready())
+    pair(&source, code, CGEventFlags::CGEventFlagCommand, &[], gap, ready)
 }
 
 /// Empty slices represent Shift+Return. Never split a surrogate pair.

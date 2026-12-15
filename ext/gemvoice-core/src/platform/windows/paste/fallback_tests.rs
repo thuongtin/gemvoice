@@ -314,3 +314,43 @@ proptest! {
         prop_assert_eq!(outcome, if newer_copy && !reached_v { PasteOutcome::ClipboardChanged } else { PasteOutcome::ChordRefused });
     }
 }
+
+#[test]
+fn overlapping_writer_cannot_block_previous_owner_pump_or_timeout_cleanup() {
+    use std::sync::mpsc::channel;
+    let mut original = ClipboardRestore::new();
+    let generation = original.publish(5, 6, Some("original"));
+    let state = Mutex::new(original);
+    let deadline = Duration::from_secs(3);
+    for timeout in [false, true] {
+        std::thread::scope(|scope| {
+            let (locked, locked_rx) = channel();
+            let (owner_released, owner_released_rx) = channel();
+            let state = &state;
+            let writer = scope.spawn(move || {
+                let mut state = state.lock().unwrap();
+                locked.send(()).unwrap();
+                // EmptyClipboard holds the state lock and waits for the old
+                // owner to pump or disappear before it can publish.
+                if owner_released_rx.recv_timeout(deadline).is_ok() {
+                    if timeout {
+                        state.publish(7, 8, Some("new original"));
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            locked_rx.recv_timeout(deadline).unwrap();
+            assert!(!known_superseded(state, generation), "a contended probe must leave the owner responsive");
+            if timeout {
+                assert_eq!(abandon_restore(state, generation, || owner_released.send(()).unwrap()), "superseded");
+            } else {
+                owner_released.send(()).unwrap();
+            }
+            assert!(writer.join().unwrap(), "the owner must stay responsive while RESTORE is held");
+        });
+    }
+    assert!(known_superseded(&state, generation));
+    assert!(state.lock().unwrap().owns(8));
+}

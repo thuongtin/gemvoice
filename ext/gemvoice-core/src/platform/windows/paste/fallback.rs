@@ -1,6 +1,6 @@
 //! Windows clipboard fallback. The clipboard must be closed before the
 //! shortcut, and the slot stays cancellable through the remote lead-in.
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -20,6 +20,30 @@ use crate::platform::{SYNTHETIC_EVENT_MARK, keys};
 
 static RESTORE: Mutex<ClipboardRestore<Snapshot, u32>> = Mutex::new(ClipboardRestore::new());
 
+fn known_superseded<S, M: Eq + Copy>(state: &Mutex<ClipboardRestore<S, M>>, generation: u64) -> bool {
+    match state.try_lock() {
+        Ok(state) => !state.pending_generation(generation),
+        Err(TryLockError::Poisoned(error)) => !error.into_inner().pending_generation(generation),
+        // A newer writer can hold RESTORE inside EmptyClipboard, waiting
+        // on our owner window. The retry must reach the next message pump.
+        Err(TryLockError::WouldBlock) => false,
+    }
+}
+
+fn abandon_restore<S, M: Eq + Copy>(
+    state: &Mutex<ClipboardRestore<S, M>>,
+    generation: u64,
+    release_owner: impl FnOnce(),
+) -> &'static str {
+    // Never block on RESTORE while a newer writer can still reach this
+    // owner window. Closing the window ends that dependency.
+    release_owner();
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let result = if state.pending_generation(generation) { "busy" } else { "superseded" };
+    state.keep(generation);
+    result
+}
+
 pub(super) struct Pending {
     owner: Owner,
     generation: u64,
@@ -31,11 +55,12 @@ impl Pending {
         self.owner.wait(self.delay);
         // Cancellation before SendInput still owes a rollback. Never
         // consult the global slot here: it may belong to a new dictation.
-        let superseded = || !RESTORE.lock().unwrap_or_else(PoisonError::into_inner).pending_generation(self.generation);
+        let superseded = || known_superseded(&RESTORE, self.generation);
         let Some(session) = self.owner.open_for(OpenPhase::Restore, superseded) else {
-            let mut state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
-            let result = if state.pending_generation(self.generation) { "busy" } else { "superseded" };
-            state.keep(self.generation);
+            let result = abandon_restore(&RESTORE, self.generation, || {
+                self.owner.pump();
+                drop(self.owner);
+            });
             debug_log::event("paste.restore", json!({"result":result}));
             return;
         };
@@ -48,6 +73,7 @@ impl Pending {
             Decision::ChangedExternally => "changed",
             Decision::Superseded => "superseded",
         };
+        drop(state);
         drop(session);
         debug_log::event("paste.restore", json!({"result":result}));
     }
@@ -265,6 +291,7 @@ fn prepare(
     }
     require_ready(slot)?;
     let (mark, generation) = publish().ok_or(PasteOutcome::Failed)?;
+    drop(state);
     drop(session);
     Ok(Prepared::Reversible(ReversiblePaste { mark, pending: Pending { owner, generation, delay: Duration::ZERO } }))
 }

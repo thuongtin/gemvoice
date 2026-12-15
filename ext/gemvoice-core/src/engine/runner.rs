@@ -629,7 +629,11 @@ impl Runner {
         if current
             && matches!(
                 outcome,
-                PasteOutcome::PostDenied | PasteOutcome::Interrupted | PasteOutcome::Manual | PasteOutcome::FilePromise
+                PasteOutcome::PostDenied
+                    | PasteOutcome::Interrupted
+                    | PasteOutcome::Manual
+                    | PasteOutcome::FilePromise
+                    | PasteOutcome::ModifiersHeld
             )
         {
             debug_log::event("dictation.done", done);

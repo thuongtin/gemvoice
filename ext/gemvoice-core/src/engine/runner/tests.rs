@@ -560,6 +560,19 @@ fn missing_post_access_is_a_notice_not_a_paste_confirmation() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn held_modifiers_show_recovery_notice_on_the_hud() {
+    let mut f = Fixture::new();
+    let session = pasting(&mut f);
+    f.runner.pasted(session, PasteOutcome::ModifiersHeld);
+    let view = f.view();
+    assert_eq!(view.phase, Phase::Error);
+    assert_eq!(view.error.as_deref(), Some("Release modifier keys to paste. Text is in History"));
+    assert!(view.message.is_none());
+    assert!(f.runner.error_at.is_some());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn escape_and_cancel_interrupt_only_the_active_paste() {
     for escape in [false, true] {
         let mut f = Fixture::new();
