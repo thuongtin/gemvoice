@@ -21,3 +21,9 @@ export const WINDOWS_PRESETS: readonly { id: string; label: string }[] = [
   { id: "alt", label: "Alt" },
   { id: "f18", label: "F18" },
 ];
+
+/** Direct insertion and a temporary clipboard paste are distinct Windows paths. */
+export const WINDOWS_OUTPUT = {
+  direct: "Direct mode in classic fields like Notepad: Automatic insertion never uses the clipboard.",
+  paste: "Paste mode in Chrome, VS Code and other modern apps: GemVoice pastes from a temporary clipboard and restores the previous contents when possible. If the focus changes or Windows blocks the paste, check History. GemVoice skips the desktop and taskbar.",
+};

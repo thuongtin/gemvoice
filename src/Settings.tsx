@@ -18,7 +18,7 @@ import {
   updatePrefs,
 } from "./state";
 import { Badge, Btn, Card, Field, Heading, Segmented, Toggle } from "./ui";
-import { IS_WINDOWS, KEY_STORE, KEY_STORE_SHORT } from "./platformText";
+import { IS_WINDOWS, KEY_STORE, KEY_STORE_SHORT, WINDOWS_OUTPUT } from "./platformText";
 import { checkNow, installedVersion } from "./updates";
 import { HotkeyCard, MicrophoneCard } from "./widgets";
 
@@ -239,13 +239,14 @@ function PasteCard() {
         onChange={(method) => updatePrefs({ pasteMethod: method })}
       />
       {IS_WINDOWS ? (
-        <Text class="text-xs leading-normal text-ink-3">
-          GemVoice inserts directly into supported fields such as Notepad. If the field is unsupported or the focus
-          moved, find the transcript in History and use Copy. Automatic insertion never uses the clipboard.
-        </Text>
+        <View class="gap-1">
+          <Text class="text-xs leading-normal text-ink-3">{WINDOWS_OUTPUT.direct}</Text>
+          <Text class="text-xs leading-normal text-ink-3">{WINDOWS_OUTPUT.paste}</Text>
+        </View>
       ) : (
         <Toggle
           label="Restore the clipboard after pasting"
+          hint="Automatic paste needs Accessibility. If macOS asks for Post Events access, allow it for GemVoice too."
           checked={p()?.restoreClipboard ?? true}
           onChange={(on) => updatePrefs({ restoreClipboard: on })}
         />
