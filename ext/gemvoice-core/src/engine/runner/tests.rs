@@ -519,7 +519,7 @@ fn history_only_persists_the_transcript_without_insertion() {
         session,
         Ok(Outcome {
             text: transcript.into(),
-            mode: Mode::Vocabulary,
+            mode: crate::gemini::Mode::Vocabulary,
             model: "fixture".into(),
             language_code: Some("vi".into()),
             duration_ms: 100,
