@@ -97,6 +97,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovering_default_mode_restores_every_flavor_after_provider_read() {
+        use super::super::{Focus, Pending, Preparation, RESTORE, private_board_guard};
+
+        let _guard = private_board_guard();
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        let original = vec![
+            ("public.utf8-plain-text".into(), b"original".to_vec()),
+            ("org.gemvoice.test.binary".into(), vec![0, 255, 1]),
+        ];
+        assert!(board::restore(&board, board::Snapshot::Items(vec![original.clone()]), board.changeCount()));
+        let mut preparation = Preparation::default();
+        preparation.delivery(true, || false, || Focus::Unknown);
+        assert_eq!(preparation.focus, Some(Focus::Unknown));
+        let before = board.changeCount();
+        let saved = board::snapshot(&board).unwrap();
+        let delivery = preparation.delivery(true, || true, || panic!("redundant AX probe"));
+        let (mark, offer) = delivery.publish(&board, "sample", before).unwrap();
+        let offer = offer.expect("default mode must allow a lazy offer despite unknown focus");
+        let generation = RESTORE.lock().unwrap().publish(before, mark, Some(saved));
+        assert!(offer.read.try_recv().is_err());
+        // SAFETY: immutable AppKit constant. Drive the real provider on the test worker.
+        let kind = unsafe { NSPasteboardTypeString };
+        offer._provider.pasteboard_item_provideDataForType(Some(&board), &offer.item, kind);
+        assert_eq!(offer.item.stringForType(kind).unwrap().to_string(), "sample");
+        Pending { generation, offer: Some(offer) }.finish(&board, "sample", true);
+        let board::Snapshot::Items(restored) = board::snapshot(&board).unwrap() else { panic!("empty restore") };
+        // AppKit can synthesize additional flavors for text.
+        assert_eq!(restored.len(), 1);
+        assert!(original.iter().all(|entry| restored[0].contains(entry)));
+        board.clearContents();
+    }
+
+    #[test]
     fn private_board_provider_signals_only_after_supplying_text() {
         let _guard = super::super::private_board_guard();
         let board = NSPasteboard::pasteboardWithUniqueName();

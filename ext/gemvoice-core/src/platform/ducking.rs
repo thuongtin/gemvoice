@@ -188,7 +188,15 @@ fn run_lease(
         if active() && set(target) {
             let _ = lease.recv();
             // A failed restore keeps the note so the next start retries it.
-            if !set(saved) {
+            let started = std::time::Instant::now();
+            let restored = set(saved);
+            crate::debug_log::event(
+                "duck.restore",
+                serde_json::json!({
+                    "ok": restored, "us": started.elapsed().as_micros(),
+                }),
+            );
+            if !restored {
                 return;
             }
         }

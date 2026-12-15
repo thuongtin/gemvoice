@@ -169,11 +169,15 @@ impl<T> LiveStream<T> {
         on_text: &mut impl FnMut(&LiveTranscript),
     ) -> Result<u64, Stop> {
         let mut ended = false;
+        let mut end_seen = None;
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(Stop::Cancelled);
             }
             self.pull()?;
+            if self.end.is_some() && end_seen.is_none() {
+                end_seen = Some(Instant::now());
+            }
             if self.queue.overflowed() {
                 return Err(Stop::Fallback("queue_overflow"));
             }
@@ -186,7 +190,16 @@ impl<T> LiveStream<T> {
                         self.send_audio(socket, &rest)?;
                     }
                     socket.send(end_frame())?;
-                    self.progress.end(Instant::now());
+                    let sent = Instant::now();
+                    self.progress.end(sent);
+                    debug_log::event(
+                        "live.end",
+                        json!({
+                            "flush_us": end_seen.map(|at| sent.duration_since(at).as_micros()),
+                            "hold_ms": self.progress.hold().as_millis(),
+                            "settle_ms": crate::gemini::live::SETTLE.as_millis(),
+                        }),
+                    );
                     ended = true;
                 }
             }

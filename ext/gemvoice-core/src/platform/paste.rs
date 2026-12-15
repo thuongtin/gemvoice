@@ -111,19 +111,62 @@ impl Pending {
     }
 }
 
+#[derive(Default)]
+struct Preparation {
+    layout_us: u128,
+    snapshot_us: u128,
+    focus_us: u128,
+    focus: Option<Focus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Delivery {
+    Lazy,
+    Eager { temporary: bool },
+}
+
+impl Delivery {
+    fn publish(self, board: &NSPasteboard, text: &str, before: isize) -> Option<(isize, Option<promise::Offer>)> {
+        match self {
+            Self::Lazy => promise::offer_lazily(board, text, before).map(|(mark, offer)| (mark, Some(offer))),
+            Self::Eager { temporary } => board::write_text(board, text, temporary, before).map(|mark| (mark, None)),
+        }
+    }
+}
+
+impl Preparation {
+    // Cache only the AX answer. A lazy offer restores on a read and
+    // takes precedence over that answer whenever the run loop permits.
+    fn delivery(&mut self, restore: bool, available: impl FnOnce() -> bool, probe: impl FnOnce() -> Focus) -> Delivery {
+        if restore && available() {
+            return Delivery::Lazy;
+        }
+        if restore && self.focus.is_none() {
+            let start = Instant::now();
+            self.focus = Some(probe());
+            self.focus_us = start.elapsed().as_micros();
+        }
+        Delivery::Eager { temporary: restore && self.focus == Some(Focus::Editable) }
+    }
+}
+
 fn clipboard_paste(
     text: &str,
     restore: bool,
     target: i32,
     gap: Duration,
-    focus: Focus,
+    preparation: &mut Preparation,
     cancel: &AtomicBool,
 ) -> (PasteOutcome, Option<Pending>) {
+    let start = Instant::now();
     let code = layout::key_code();
+    preparation.layout_us = start.elapsed().as_micros();
+    // Probe likely eager targets before locking. This is only a hint.
+    preparation.delivery(restore, promise::available, focus::focused);
+    let snapshot = Instant::now();
     let mut state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
     let board = NSPasteboard::generalPasteboard();
     let before = board.changeCount();
-    let can_offer = restore && promise::available();
     // The promise check applies even when AppKit cannot serve a lazy
     // offer or AX cannot classify the current field.
     let saved = if restore && !state.owns(before) {
@@ -135,28 +178,25 @@ fn clipboard_paste(
     } else {
         None
     };
+    preparation.snapshot_us = snapshot.elapsed().as_micros();
+    // A menu may have closed or opened while rendering the old board.
+    let delivery = preparation.delivery(restore, promise::available, focus::focused);
     if !keys::frontmost(target) {
         return (PasteOutcome::Interrupted, None);
     }
-    // A provider may have spent time rendering the old clipboard.
-    let lazy = can_offer && promise::available();
-    let temporary = lazy || (restore && focus == Focus::Editable);
     // Without a rollback snapshot, this is the commit point. A later
     // Escape cannot undo the destructive write and must not skip Command+V.
     if cancel.load(Ordering::Acquire) {
         return (PasteOutcome::Cancelled, None);
     }
-    let result = if lazy {
-        promise::offer_lazily(&board, text, before).map(|(mark, offer)| (mark, Some(offer)))
-    } else {
-        board::write_text(&board, text, temporary, before).map(|mark| (mark, None))
+    let Some((mark, offer)) = delivery.publish(&board, text, before) else {
+        return (PasteOutcome::Failed, None);
     };
-    let Some((mark, offer)) = result else { return (PasteOutcome::Failed, None) };
     let generation = state.publish(before, mark, saved);
     std::thread::sleep(gap);
     let outcome =
         post_published(&board, &mut state, generation, mark, cancel, |ready| keys::command_v(code, gap, target, ready));
-    if !temporary || !state.owns(mark) {
+    if matches!(delivery, Delivery::Eager { temporary: false }) || !state.owns(mark) {
         state.keep(generation);
         return (outcome, None);
     }
@@ -246,7 +286,7 @@ fn deliver_inner(text: &str, paste: bool, restore: bool, cancel: &AtomicBool) ->
     if !wait.is_zero() {
         std::thread::sleep(wait);
     }
-    let focus = if restore && !typing { focus::focused() } else { Focus::Unknown };
+    let mut preparation = Preparation::default();
     let result = if typing {
         let typed = keys::type_text(text, target, identity.as_ref(), cancel);
         let outcome = if typed {
@@ -258,12 +298,22 @@ fn deliver_inner(text: &str, paste: bool, restore: bool, cancel: &AtomicBool) ->
         };
         (outcome, None)
     } else {
-        clipboard_paste(text, restore, target, pacing::gap(&bundle), focus, cancel)
+        clipboard_paste(text, restore, target, pacing::gap(&bundle), &mut preparation, cancel)
     };
     if result.0 == PasteOutcome::Pasted {
         gate.posted(Instant::now());
     }
-    debug_log::event("paste.target", json!({"focus":focus,"typing":typing,"paced":paced}));
+    drop(gate);
+    debug_log::event(
+        "paste.target",
+        json!({
+            "focus": preparation.focus.unwrap_or(Focus::Unknown), "typing": typing, "paced": paced,
+            "preparation": {
+                "layout_us": preparation.layout_us, "snapshot_us": preparation.snapshot_us, "focus_us": preparation.focus_us,
+            },
+            "settle_us": wait.as_micros(),
+        }),
+    );
     result
 }
 
@@ -279,12 +329,15 @@ pub(crate) fn deliver_cancellable(
     done: impl FnOnce(PasteOutcome),
 ) {
     objc2::rc::autoreleasepool(|_| {
+        let start = Instant::now();
         let (outcome, pending) = deliver_inner(text, paste, restore_clipboard, cancel);
         debug_log::event(
             "paste.deliver",
             json!({
                 "outcome":outcome,"paste_wanted":paste,"restore_clipboard":restore_clipboard,
-                "restoring":pending.is_some(),"chars":text.chars().count()
+                "deliver_us": start.elapsed().as_micros(),
+                "restoring":pending.is_some(),
+                "chars":text.chars().count()
             }),
         );
         done(outcome);
@@ -306,6 +359,29 @@ fn private_board_guard() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn latest_mode_wins_and_ax_runs_at_most_once(
+            restore: bool, initial: bool, after_snapshot: bool, editable: bool,
+        ) {
+            let mut prep = Preparation::default();
+            let mut calls = 0;
+            let answer = if editable { Focus::Editable } else { Focus::Unknown };
+            let mut probe = || { calls += 1; answer };
+            prep.delivery(restore, || initial, &mut probe);
+            let delivery = prep.delivery(restore, || after_snapshot, probe);
+            let expected = if restore && after_snapshot {
+                Delivery::Lazy
+            } else {
+                Delivery::Eager { temporary: restore && editable }
+            };
+            prop_assert_eq!(delivery, expected);
+            let needs_focus = restore && (!initial || !after_snapshot);
+            prop_assert_eq!(calls, usize::from(needs_focus));
+            prop_assert_eq!(prep.focus, needs_focus.then_some(answer));
+        }
+    }
 
     #[test]
     fn escape_between_publish_and_key_down_requires_a_rollback_snapshot() {

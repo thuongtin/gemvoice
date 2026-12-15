@@ -32,7 +32,6 @@ import {
   INK_OLD,
   INK_RAMP,
   INK_RECENT,
-  inkRuns,
   LiveMotion,
   LoadingArc,
   type LogoPose,
@@ -40,8 +39,9 @@ import {
   PILL_HEIGHT,
   PILL_PAD,
   PopScale,
-  shownRtl,
   TEXT_SIZE,
+  waitingInk,
+  waitingLight,
   WidthSpring,
 } from "./hudMotion";
 import { ICONS } from "./icons";
@@ -160,7 +160,7 @@ export function HudPill(props: HudPillProps) {
     const breathing =
       !still() &&
       props.stage === "on" &&
-      (props.phase === "transcribing" || (props.phase === "recording" && props.live) || arc.landingAt(now));
+      (props.phase === "recording" || props.phase === "transcribing" || props.phase === "pasting" || arc.landingAt(now));
     return props.stage !== "rest" && (moving || folding || leaving || breathing || popping);
   });
   cleanup(() => loop.stop());
@@ -267,7 +267,7 @@ export function HudPill(props: HudPillProps) {
   const wordsEdge = (w: number): { left: number; right: number } => {
     const x0 = CX - w / 2;
     if (line.empty()) return { left: x0, right: x0 + w };
-    if (shownRtl(props.liveText, props.liveCommitted)) {
+    if (line.rtl) {
       return { left: x0 + PILL_PAD - line.hidden + line.textWidth + 3, right: x0 + w };
     }
     return { left: x0, right: CX + w / 2 - PILL_PAD + line.hidden - line.textWidth - 3 };
@@ -424,6 +424,18 @@ export function HudPill(props: HudPillProps) {
       else cx.arc(capX, CY, r, 0, 2 * Math.PI);
       cx.stroke();
     }
+    // A steady line can otherwise look hung during a long final or a
+    // paced paste. Keep the highlight on the rim, away from the words.
+    const light = waitingLight(props.phase, now, still() || props.stage !== "on");
+    if (light !== null && cap === 1) {
+      const angle = Math.PI * (light - 0.5);
+      const half = Math.min(0.28, Math.PI * Math.min(light, 1 - light));
+      cx.strokeStyle = rgba([232, 255, 252], Math.sin(Math.PI * light));
+      cx.lineWidth = 2.5;
+      cx.beginPath();
+      cx.arc(capX, CY, r, angle - half, angle + half);
+      cx.stroke();
+    }
     // The cap runs on a little along the top and bottom edges, fading to the left, glow and line alike
     // so the glow has no hard edge where the arc ends.
     if (cap > 0 && w > PILL_HEIGHT) {
@@ -457,8 +469,7 @@ export function HudPill(props: HudPillProps) {
     cx.roundRect(x0 + 1, CY - RADIUS + 1, w - 2, PILL_HEIGHT - 2, RADIUS - 1);
     cx.clip();
     cx.textBaseline = "middle";
-    const runs = inkRuns(props.liveText, props.liveCommitted);
-    const rtl = shownRtl(props.liveText, props.liveCommitted);
+    const { runs, rtl } = line;
     // Settled words brighten from the oldest end to the newest, white by the lit cap; the running
     // guess is white.
     const ramp = rtl ? cx.createLinearGradient(x0 + w, 0, x0, 0) : cx.createLinearGradient(x0, 0, x0 + w, 0);
@@ -496,7 +507,7 @@ export function HudPill(props: HudPillProps) {
     const dark = line.darkening();
     if (dark <= 0) return undefined;
     const w = width();
-    const rtl = shownRtl(props.liveText, props.liveCommitted);
+    const rtl = line.rtl;
     const stops = INK_RAMP.map(([at, alpha]) => {
       const x = rtl ? CX + w / 2 - at * w : CX - w / 2 + at * w;
       return { x: Math.round(x * 10) / 10, alpha: Math.round(mix(1, alpha, dark) * 1000) / 1000 };
@@ -515,11 +526,22 @@ export function HudPill(props: HudPillProps) {
     return followsLine();
   };
 
+  // One display-link clock for the shell and all the waiting bars.
+  const drawWaiting = (cx: CanvasRenderingContext2D) => {
+    frame();
+    const frozen = still() || props.stage !== "on";
+    for (let i = 0; i < WAVE_BARS; i++) {
+      const h = processingHeight(i);
+      cx.fillStyle = rgba(TEAL, waitingInk(i, now, frozen));
+      cx.beginPath();
+      cx.roundRect(i * 4, (18 - h) / 2, 2, h, 1);
+      cx.fill();
+    }
+  };
+
   const label = () => {
     frame();
-    return inkRuns(props.liveText, props.liveCommitted)
-      .map((run) => run.text)
-      .join("");
+    return line.label;
   };
 
   return (
@@ -548,7 +570,7 @@ export function HudPill(props: HudPillProps) {
           </>
         ) : props.phase === "transcribing" ? (
           <>
-            <Shimmer />
+            <Canvas testID="hud-wait" style={{ width: WAVE_WIDTH, height: 18 }} draw={drawWaiting} />
             <Text class="text-xs font-medium text-ink">Transcribing</Text>
           </>
         ) : (
@@ -662,26 +684,6 @@ function Waveform(props: { levels: number[]; ready: boolean }) {
           style={{
             height: barHeight(level, index),
             opacity: barOpacity(index),
-          }}
-        />
-      ))}
-    </View>
-  );
-}
-
-/** The bars at rest, with a glow running through them while waiting. */
-function Shimmer() {
-  return (
-    <View class="h-[18px] flex-row items-center gap-0.5">
-      {Array.from({ length: WAVE_BARS }, (_, index) => (
-        <View
-          class="w-0.5 rounded-full bg-gem/70"
-          style={{
-            height: processingHeight(index),
-            animationName: "pulse",
-            animationDuration: 1100,
-            animationDelay: index * 45,
-            animationIterationCount: "infinite",
           }}
         />
       ))}
