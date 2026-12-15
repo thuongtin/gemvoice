@@ -39,6 +39,23 @@ impl<S, M: Eq + Copy> ClipboardRestore<S, M> {
         }
     }
 
+    #[cfg(windows)]
+    pub fn pending_generation(&self, generation: u64) -> bool {
+        self.generation == generation && self.pending.is_some()
+    }
+
+    #[cfg(windows)]
+    pub fn finish_owned(&mut self, generation: u64, current: M, owner_matches: bool) -> Decision<S> {
+        if owner_matches {
+            return self.finish(generation, current);
+        }
+        if self.generation != generation || self.pending.take().is_none() {
+            Decision::Superseded
+        } else {
+            Decision::ChangedExternally
+        }
+    }
+
     pub fn finish(&mut self, generation: u64, current: M) -> Decision<S> {
         if self.generation != generation {
             return Decision::Superseded;

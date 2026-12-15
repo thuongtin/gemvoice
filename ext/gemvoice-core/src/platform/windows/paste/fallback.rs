@@ -13,7 +13,7 @@ use super::{Armed, PasteOutcome, Restrictions, Slot, replace_selection, system_t
 use crate::debug_log;
 use crate::hotkey::Hotkey;
 use crate::platform::chord::{self, Key, Stroke};
-use crate::platform::clipboard::{self, Owner, Snapshot};
+use crate::platform::clipboard::{self, OpenPhase, Owner, Snapshot};
 use crate::platform::clipboard_restore::{ClipboardRestore, Decision, SnapshotOutcome, resolve_snapshot};
 use crate::platform::focus::{self, Decision as FocusDecision, Target};
 use crate::platform::{SYNTHETIC_EVENT_MARK, keys};
@@ -21,6 +21,7 @@ use crate::platform::{SYNTHETIC_EVENT_MARK, keys};
 static RESTORE: Mutex<ClipboardRestore<Snapshot, u32>> = Mutex::new(ClipboardRestore::new());
 
 pub(super) struct Pending {
+    owner: Owner,
     generation: u64,
     delay: Duration,
 }
@@ -30,15 +31,20 @@ impl Pending {
         if !self.delay.is_zero() {
             std::thread::sleep(self.delay);
         }
-        let mut state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
-        let owner = Owner::new();
-        let Some(session) = owner.open() else {
+        // Cancellation before SendInput still owes a rollback. Never
+        // consult the global slot here: it may belong to a new dictation.
+        let superseded = || !RESTORE.lock().unwrap_or_else(PoisonError::into_inner).pending_generation(self.generation);
+        let Some(session) = self.owner.open_for(OpenPhase::Restore, superseded) else {
+            let mut state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
+            let result = if state.pending_generation(self.generation) { "busy" } else { "superseded" };
             state.keep(self.generation);
-            debug_log::event("paste.restore_busy", json!({}));
+            debug_log::event("paste.restore", json!({"result":result}));
             return;
         };
-        // The exclusive session spans both sequence comparison and replacement.
-        let result = match state.finish(self.generation, clipboard::sequence()) {
+        // A new copy or generation disarms restore. Check all three under
+        // the same open clipboard lock that protects the replacement.
+        let mut state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = match state.finish_owned(self.generation, clipboard::sequence(), session.owns_clipboard()) {
             Decision::Restore(saved) if session.put_back(&saved) => "restored",
             Decision::Restore(_) => "failed",
             Decision::ChangedExternally => "changed",
@@ -126,6 +132,7 @@ fn checked_foreground() -> Result<Target, PasteOutcome> {
         FocusDecision::Insert(now) | FocusDecision::Clipboard(now) => Ok(now),
         FocusDecision::NoTarget => Err(PasteOutcome::NoTarget),
         FocusDecision::Elevated => Err(PasteOutcome::Elevated),
+        FocusDecision::IntegrityUnknown => Err(PasteOutcome::IntegrityUnknown),
         FocusDecision::ReadOnly => Err(PasteOutcome::ReadOnly),
     }
 }
@@ -189,9 +196,16 @@ fn prepare(
     shortcut: Option<Hotkey>,
     restrictions: Restrictions,
 ) -> Result<Prepared, PasteOutcome> {
-    let mut state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
     let owner = Owner::new();
-    let session = owner.open().ok_or(PasteOutcome::Failed)?;
+    let cancelled = || !matches!(slot.peek(), Armed::Ready(_));
+    // Snapshot and publish share one exclusive session so the snapshot
+    // cannot go stale between phases.
+    let Some(session) = owner.open_for(OpenPhase::SnapshotPublish, cancelled) else {
+        require_ready(slot)?;
+        debug_log::event("paste.clipboard_busy", json!({"phase":"snapshot_publish"}));
+        return Err(PasteOutcome::Failed);
+    };
+    let mut state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
     let before = clipboard::sequence();
     if before == 0 {
         return Err(PasteOutcome::Failed);
@@ -199,11 +213,11 @@ fn prepare(
     let owns = state.owns(before);
     let (saved, outcome) = resolve_snapshot(owns, || {
         let result = match restrictions {
-            Restrictions::Normal => session.save(),
+            Restrictions::Normal => session.save_cancellable(false, cancelled),
             #[cfg(feature = "test-hooks")]
             Restrictions::Shell => return Err(clipboard::SaveError::Unsupported),
             #[cfg(feature = "test-hooks")]
-            Restrictions::TinySnapshot => session.save_bounded(1),
+            Restrictions::TinySnapshot => session.save_cancellable(true, cancelled),
         };
         result
             .map(|snapshot| {
@@ -220,13 +234,16 @@ fn prepare(
             }),
         );
     }
+    require_ready(slot)?;
     let reversible = owns || saved.is_some();
     let publish = || {
-        if !session.put_transient(text) {
+        if !session.put_transient(text, || !reversible || !cancelled()) {
             let failed_mark = clipboard::sequence();
             if failed_mark != before {
                 let generation = state.publish(before, failed_mark, saved);
-                if let Decision::Restore(original) = state.finish(generation, failed_mark) {
+                if let Decision::Restore(original) =
+                    state.finish_owned(generation, failed_mark, session.owns_clipboard())
+                {
                     session.put_back(&original);
                 }
             }
@@ -250,7 +267,8 @@ fn prepare(
     }
     require_ready(slot)?;
     let (mark, generation) = publish().ok_or(PasteOutcome::Failed)?;
-    Ok(Prepared::Reversible(ReversiblePaste { mark, pending: Pending { generation, delay: Duration::ZERO } }))
+    drop(session);
+    Ok(Prepared::Reversible(ReversiblePaste { mark, pending: Pending { owner, generation, delay: Duration::ZERO } }))
 }
 
 fn is_remote(app: &str) -> bool {
@@ -260,7 +278,7 @@ fn is_remote(app: &str) -> bool {
 fn sent_outcome(sent: Sent, mark: u32, sequence: impl FnOnce() -> u32) -> PasteOutcome {
     if matches!(sent, Sent::Complete) {
         PasteOutcome::Pasted
-    } else if sequence() == mark {
+    } else if matches!(sent, Sent::PartialPaste) || sequence() == mark {
         PasteOutcome::ChordRefused
     } else {
         PasteOutcome::ClipboardChanged
@@ -384,6 +402,7 @@ pub(super) fn paste(
         FocusDecision::Clipboard(_) => {}
         FocusDecision::NoTarget => return refuse(PasteOutcome::NoTarget),
         FocusDecision::Elevated => return refuse(PasteOutcome::Elevated),
+        FocusDecision::IntegrityUnknown => return refuse(PasteOutcome::IntegrityUnknown),
         FocusDecision::ReadOnly => return refuse(PasteOutcome::ReadOnly),
     }
     match prepare(slot, text, shortcut, restrictions) {

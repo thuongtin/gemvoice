@@ -37,8 +37,9 @@ pub enum PasteOutcome {
     NoTarget,
     /// The focused control does not take typing.
     ReadOnly,
-    /// The target runs as administrator.
+    /// The target has a confirmed higher integrity level.
     Elevated,
+    IntegrityUnknown,
     /// The user cancelled before the text was written.
     Cancelled,
 }
@@ -55,7 +56,7 @@ impl PasteOutcome {
 pub fn message(outcome: PasteOutcome) -> &'static str {
     match outcome {
         PasteOutcome::Pasted => "Inserted into the app",
-        PasteOutcome::ChordRefused => "Paste keys were blocked. Check the field before copying from History",
+        PasteOutcome::ChordRefused => "Paste keys were not fully sent. Check the field before copying from History",
         PasteOutcome::Shell => "Not typed on the desktop or taskbar. The text is in History",
         PasteOutcome::ModifiersHeld => "Not typed: release modifier keys. The text is in History",
         PasteOutcome::ClipboardChanged => "Not typed: the clipboard changed. The text is in History",
@@ -65,7 +66,12 @@ pub fn message(outcome: PasteOutcome) -> &'static str {
         PasteOutcome::Failed => "Not typed: the field did not take the text. The text is in History",
         PasteOutcome::NoTarget => "Not typed: no text field had the focus. The text is in History",
         PasteOutcome::ReadOnly => "Not typed: that field is read-only. The text is in History",
-        PasteOutcome::Elevated => "Not typed: that app runs as administrator. The text is in History",
+        PasteOutcome::Elevated => {
+            "Not typed: that app runs at a higher Windows integrity level. The text is in History"
+        }
+        PasteOutcome::IntegrityUnknown => {
+            "Not typed: could not verify the target app’s Windows integrity level. The text is in History"
+        }
         PasteOutcome::Cancelled => "Cancelled: nothing typed. The text is in History",
     }
 }
@@ -297,6 +303,7 @@ fn deliver_with(
         Decision::NoTarget => (slot.settle(PasteOutcome::NoTarget), None),
         Decision::ReadOnly => (slot.settle(PasteOutcome::ReadOnly), None),
         Decision::Elevated => (slot.settle(PasteOutcome::Elevated), None),
+        Decision::IntegrityUnknown => (slot.settle(PasteOutcome::IntegrityUnknown), None),
     };
     Delivery { outcome, pinned: Some(target.pinned), method }
 }

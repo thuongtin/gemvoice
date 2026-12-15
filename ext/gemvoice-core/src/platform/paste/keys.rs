@@ -1,6 +1,6 @@
 //! One marked down/up pair per chord, Unicode burst or remote scalar.
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, EventField};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
@@ -48,6 +48,53 @@ fn pair(
     }
     up.post(CGEventTapLocation::HID);
     true
+}
+
+const RELEASE_LIMIT: Duration = Duration::from_millis(180);
+const RELEASE_STABLE: Duration = Duration::from_millis(8);
+
+unsafe extern "C" {
+    fn CGEventSourceFlagsState(state: CGEventSourceStateID) -> u64;
+}
+
+pub(super) fn modifiers_released() -> bool {
+    let blocked =
+        CGEventFlags::CGEventFlagAlternate | CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagShift;
+    // SAFETY: reads the HID flags table; no state is mutated. The aggregate
+    // modifier flags are set if either physical side is down.
+    let flags = unsafe { CGEventSourceFlagsState(CGEventSourceStateID::HIDSystemState) };
+    flags & blocked.bits() == 0
+}
+
+fn release_gate(
+    mut sample: impl FnMut() -> (bool, bool),
+    elapsed: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> bool {
+    let mut clean_since = None;
+    loop {
+        let (released, cancelled) = sample();
+        let now = elapsed();
+        if cancelled || now > RELEASE_LIMIT {
+            return false;
+        }
+        if released {
+            if now - *clean_since.get_or_insert(now) >= RELEASE_STABLE {
+                return true;
+            }
+        } else {
+            clean_since = None;
+        }
+        if now == RELEASE_LIMIT {
+            return false;
+        }
+        pause((RELEASE_LIMIT - now).min(Duration::from_millis(4)));
+    }
+}
+
+pub(super) fn wait_for_release(cancel: &AtomicBool) -> bool {
+    let start = Instant::now();
+    release_gate(|| (modifiers_released(), cancel.load(Ordering::Acquire)), || start.elapsed(), std::thread::sleep)
 }
 
 pub(super) fn command_v(code: u16, gap: Duration, target: i32, ready: impl FnOnce() -> bool) -> bool {
@@ -142,6 +189,30 @@ mod tests {
             calls < 2
         }));
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn a_repress_resets_the_clean_interval() {
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        assert!(release_gate(
+            || (clock.get().as_millis() != 4, false),
+            || clock.get(),
+            |step| clock.set(clock.get() + step)
+        ));
+        assert_eq!(clock.get(), Duration::from_millis(16));
+    }
+
+    proptest! {
+        #[test]
+        fn release_wait_times_out_or_cancels(release in 0..250u64, cancel in 0..250u64) {
+            let clock = std::cell::Cell::new(Duration::ZERO);
+            let ok = release_gate(|| (clock.get().as_millis() >= u128::from(release),
+                clock.get().as_millis() >= u128::from(cancel)), || clock.get(),
+                |step| clock.set(clock.get() + step));
+            let clean_at = release.div_ceil(4) * 4 + 8;
+            prop_assert_eq!(ok, clean_at <= 180 && clean_at < cancel);
+            prop_assert!(clock.get() <= RELEASE_LIMIT);
+        }
     }
 
     proptest! {

@@ -28,6 +28,22 @@ pub struct Target {
     pub pinned: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Integrity {
+    #[default]
+    Compatible,
+    Unknown,
+    Higher,
+}
+
+fn compare_integrity(target: Option<u32>, ours: Option<u32>) -> Integrity {
+    match (target, ours) {
+        (Some(target), Some(ours)) if target > ours => Integrity::Higher,
+        (Some(_), Some(_)) => Integrity::Compatible,
+        _ => Integrity::Unknown,
+    }
+}
+
 /// What is known about a target right before typing into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Probe {
@@ -37,9 +53,7 @@ pub struct Probe {
     pub bound: bool,
     /// The classic control is read-only.
     pub read_only: bool,
-    /// Its process runs at a higher integrity level than GemVoice, so
-    /// Windows would drop the typed keys without telling.
-    pub elevated: bool,
+    pub integrity: Integrity,
 }
 
 /// What to do with a transcript.
@@ -50,6 +64,7 @@ pub enum Decision {
     NoTarget,
     ReadOnly,
     Elevated,
+    IntegrityUnknown,
     Clipboard(Target),
 }
 
@@ -58,8 +73,10 @@ pub fn decide(current: Option<Target>, probe: impl Fn(&Target) -> Probe) -> Deci
     let found = probe(&target);
     if !found.alive {
         Decision::NoTarget
-    } else if found.elevated {
+    } else if found.integrity == Integrity::Higher {
         Decision::Elevated
+    } else if found.integrity == Integrity::Unknown {
+        Decision::IntegrityUnknown
     } else if found.read_only {
         Decision::ReadOnly
     } else if found.bound {
@@ -119,27 +136,26 @@ fn integrity(process: HANDLE) -> Option<u32> {
     level
 }
 
-/// Whether the window's process runs above GemVoice's integrity level. An
-/// unreadable process counts as elevated: Windows denies that query
-/// exactly to processes it also shields from input.
+/// Keep the hook conservative, independently of the delivery status copy.
 pub(crate) fn elevated(window: isize) -> bool {
-    let mut pid = 0u32;
-    // SAFETY: `pid` is a valid out pointer.
-    unsafe { GetWindowThreadProcessId(window as _, &mut pid) };
+    window_integrity(window) != Integrity::Compatible
+}
+
+fn window_integrity(window: isize) -> Integrity {
+    let (_, pid) = window_identity(window);
     if pid == 0 {
-        return false;
+        return Integrity::Unknown;
     }
     // SAFETY: only queries; the handle is closed below.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
-        return true;
+        return Integrity::Unknown;
     }
     let theirs = integrity(process);
     // SAFETY: opened above.
     unsafe { CloseHandle(process) };
     // SAFETY: the pseudo handle of this process needs no closing.
-    let ours = integrity(unsafe { GetCurrentProcess() });
-    !matches!((theirs, ours), (Some(t), Some(o)) if t <= o)
+    compare_integrity(theirs, integrity(unsafe { GetCurrentProcess() }))
 }
 
 /// Only the basename is used for dispatch, never logged.
@@ -247,7 +263,11 @@ pub fn probe(target: &Target) -> Probe {
         alive,
         bound,
         read_only: style & ES_READONLY != 0,
-        elevated: elevated(target.window) || (target.control != target.window && elevated(target.control)),
+        integrity: window_integrity(target.window).max(if target.control == target.window {
+            Integrity::Compatible
+        } else {
+            window_integrity(target.control)
+        }),
     }
 }
 
@@ -307,15 +327,16 @@ mod tests {
     use proptest::prelude::*;
 
     const TARGET: Target = Target { window: 1, pid: 5, control: 2, pinned: false };
-    const EDIT: Probe = Probe { alive: true, bound: true, read_only: false, elevated: false };
+    const EDIT: Probe = Probe { alive: true, bound: true, read_only: false, integrity: Integrity::Compatible };
 
     #[test]
     fn delivery_uses_the_current_surface() {
         assert_eq!(decide(None, |_| panic!("no target to probe")), Decision::NoTarget);
         for (found, expected) in [
             (Probe::default(), Decision::NoTarget),
-            (Probe { elevated: true, read_only: true, ..EDIT }, Decision::Elevated),
+            (Probe { integrity: Integrity::Higher, read_only: true, ..EDIT }, Decision::Elevated),
             (Probe { read_only: true, ..EDIT }, Decision::ReadOnly),
+            (Probe { integrity: Integrity::Unknown, ..EDIT }, Decision::IntegrityUnknown),
             (EDIT, Decision::Insert(TARGET)),
             (Probe { bound: false, ..EDIT }, Decision::Clipboard(TARGET)),
         ] {
@@ -344,15 +365,17 @@ mod tests {
         #[test]
         fn only_a_live_non_elevated_writable_target_can_receive_text(
             current in proptest::option::of(1isize..10),
-            alive: bool, bound: bool, read_only: bool, elevated: bool,
+            alive: bool, bound: bool, read_only: bool,
+            target_level in proptest::option::of(0..5u32), ours in proptest::option::of(0..5u32),
         ) {
             let current = current.map(|control| Target { control, ..TARGET });
-            let decision = decide(current, |_| Probe { alive, bound, read_only, elevated });
+            let integrity = compare_integrity(target_level, ours);
+            let decision = decide(current, |_| Probe { alive, bound, read_only, integrity });
             let destination = match decision {
                 Decision::Insert(target) | Decision::Clipboard(target) => Some(target),
                 _ => None,
             };
-            prop_assert_eq!(destination, current.filter(|_| alive && !read_only && !elevated));
+            prop_assert_eq!(destination, current.filter(|_| alive && !read_only && target_level.zip(ours).is_some_and(|(t, o)| t <= o)));
             if destination.is_some() {
                 prop_assert_eq!(matches!(decision, Decision::Insert(_)), bound);
             }
