@@ -13,24 +13,41 @@ const PAGE_SIZE = 50;
 
 type Kind = "all" | "dictation" | "file";
 
+type Deletion = { ticket: string; kind: "entry" | "all"; saving: boolean };
+// Keep the accepted ticket when the user leaves and returns to History.
+const deletion = signal<Deletion | null>(null);
+
+async function saveDeletion(edit: Deletion) {
+  deletion.set({ ...edit, saving: true });
+  try {
+    await GemVoice.commitHistoryRevision(edit.ticket);
+    deletion.set(null);
+    inform(edit.kind === "all" ? "History cleared" : "Transcript deleted");
+  } catch {
+    deletion.set({ ...edit, saving: false });
+  }
+}
+
+function retryDeletion() {
+  const edit = deletion();
+  if (edit && !edit.saving) void saveDeletion(edit);
+}
+
 export function History() {
   const query = signal("");
   const kind = signal<Kind>("all");
   const confirming = signal(false);
   const limit = signal(PAGE_SIZE);
-  const deleting = signal(false);
   const revision = computed(() => historyHealth().acceptedRevision);
-  const clearAll = async () => {
-    if (deleting()) return;
-    deleting.set(true);
+  const deleteHistory = (id?: string) => {
+    if (deletion()) return;
     try {
-      await GemVoice.clearHistory();
+      const ticket = id === undefined ? GemVoice.clearHistory() : GemVoice.deleteEntry(id);
       confirming.set(false);
-      inform("History cleared");
+      void saveDeletion({ ticket, kind: id === undefined ? "all" : "entry", saving: true });
     } catch (error) {
+      // Acceptance failed: the user can still keep the entries.
       fail(error);
-    } finally {
-      deleting.set(false);
     }
   };
   const found = computed(() => {
@@ -54,21 +71,28 @@ export function History() {
               <Btn
                 label="Delete all"
                 tone="danger"
-                disabled={deleting()}
-                onPress={() => void clearAll()}
+                onPress={() => deleteHistory()}
               />
-              <Btn label="Keep" tone="quiet" disabled={deleting()} onPress={() => confirming.set(false)} />
+              <Btn label="Keep" tone="quiet" onPress={() => confirming.set(false)} />
             </>
           ) : (
             <Btn
               label="Clear all"
               tone="danger"
-              disabled={status().historyCount === 0}
+              disabled={deletion() !== null || status().historyCount === 0}
               onPress={() => confirming.set(true)}
             />
           )}
         </View>
       </Heading>
+      {deletion() ? (
+        <View class="flex-row items-center gap-3 rounded-lg border border-panel-line bg-panel px-4 py-3">
+          <Text class="flex-1 text-sm text-ink-2">
+            {deletion()?.saving ? "Saving History deletion..." : "Could not confirm the deletion was saved to disk."}
+          </Text>
+          {deletion()?.saving ? null : <Btn label="Retry save" onPress={retryDeletion} />}
+        </View>
+      ) : null}
       <View class="flex-row items-center gap-3">
         <Field
           testID="history-search"
@@ -100,7 +124,7 @@ export function History() {
                 {dayLabel(day().items[0]?.timestampMs ?? 0, Date.now())}
               </Text>
               <Each of={day().items} key={(entry) => entry.id}>
-                {(entry) => <EntryRow entry={entry()} />}
+                {(entry) => <EntryRow entry={entry()} onDelete={deleteHistory} />}
               </Each>
             </View>
           )}
@@ -113,7 +137,7 @@ export function History() {
   );
 }
 
-function EntryRow(props: { entry: Entry }) {
+function EntryRow(props: { entry: Entry; onDelete: (id: string) => void }) {
   const entry = () => props.entry;
   return (
     <View class="flex-row gap-[18px] rounded-xl border border-panel-line bg-panel px-5 py-[18px]">
@@ -143,7 +167,8 @@ function EntryRow(props: { entry: Entry }) {
           label="Delete"
           tone="danger"
           icon={ICONS.trash}
-          onPress={() => void GemVoice.deleteEntry(entry().id).catch(fail)}
+          disabled={deletion() !== null}
+          onPress={() => props.onDelete(entry().id)}
         />
       </View>
     </View>

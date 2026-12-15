@@ -85,10 +85,13 @@ export function Btn(props: {
 }
 
 /** A square 44 point button showing only an icon, named for assistive tech. */
-export function IconBtn(props: { label: string; icon: ImageAsset; onPress: () => void; tone?: "plain" | "danger" }) {
+export function IconBtn(props: {
+  label: string; icon: ImageAsset; onPress: () => void; tone?: "plain" | "danger"; disabled?: boolean;
+}) {
   return (
     <Button
       accessibilityLabel={props.label}
+      disabled={props.disabled}
       onPress={props.onPress}
       class={
         props.tone === "danger"

@@ -409,6 +409,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn retry_commits_the_accepted_clear_without_clearing_new_entries() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path());
+        let mut initial = History::default();
+        initial.push(entry(1), 10);
+        store.save_history(&initial).unwrap();
+        let disk = store.clone();
+        let recover = Arc::new(AtomicBool::new(false));
+        let writable = Arc::clone(&recover);
+        let worker = HistoryWorker::spawn(
+            initial,
+            move |snapshot| {
+                if writable.load(Ordering::SeqCst) {
+                    disk.save_history(snapshot)
+                } else {
+                    Err(std::io::Error::other("disk"))
+                }
+            },
+            || {},
+        );
+
+        let cleared = worker.clear().unwrap();
+        assert!(worker.commit(cleared, deadline()).is_err());
+        assert_eq!(worker.status(), (cleared, 0, true));
+        assert!(worker.page("", "all", 10).is_empty());
+        assert_eq!(store.load_history().entries[0].id, "h1");
+        recover.store(true, Ordering::SeqCst);
+        worker.commit(cleared, deadline()).unwrap();
+        assert_eq!(worker.status(), (cleared, cleared, false));
+        assert!(store.load_history().entries.is_empty());
+
+        worker.push(entry(2), 10).unwrap();
+        worker.commit(cleared, deadline()).unwrap();
+        assert_eq!(worker.status().0, cleared + 1);
+        assert!(worker.shutdown(deadline()));
+        let saved = store.load_history();
+        assert_eq!(saved.entries.len(), 1);
+        assert_eq!(saved.entries[0].id, "h2");
+    }
+
     proptest! {
         #[test]
         fn drained_history_matches_sequential_model(ops in proptest::collection::vec((0u8..3, 0u64..64), 1..96)) {

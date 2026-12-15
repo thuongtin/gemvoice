@@ -413,14 +413,20 @@ impl GemVoice {
         engine().earlier_entries().iter().map(Entry::from).collect()
     }
 
-    /// Deletes one history entry.
-    pub async fn delete_entry(id: String) -> Result<bool, String> {
-        off_main(move || engine().delete_history(&id)).await?
+    /// Accepts an entry deletion. The opaque ticket preserves the full revision.
+    pub fn delete_entry(id: String) -> Result<String, String> {
+        engine().delete_history(&id).map(|revision| revision.to_string())
     }
 
-    /// Deletes the whole history.
-    pub async fn clear_history() -> Result<(), String> {
-        off_main(|| engine().clear_history()).await?
+    /// Accepts a History clear without waiting on disk.
+    pub fn clear_history() -> Result<String, String> {
+        engine().clear_history().map(|revision| revision.to_string())
+    }
+
+    /// Commits an accepted deletion without applying it again.
+    pub async fn commit_history_revision(ticket: String) -> Result<(), String> {
+        let revision = ticket.parse::<u64>().map_err(|_| "Invalid History revision".to_string())?;
+        off_main(move || engine().commit_history_revision(revision)).await?
     }
 
     /// Puts `text` on the clipboard; whether it worked.

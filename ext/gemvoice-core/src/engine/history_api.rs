@@ -27,20 +27,24 @@ impl Engine {
         history.entries.into_iter().skip(1).take(count).collect()
     }
 
-    /// Deletes one entry and acknowledges it only after durable storage.
-    pub fn delete_history(&self, id: &str) -> Result<bool, String> {
+    /// Accepts an entry deletion in memory and returns its commit ticket.
+    pub fn delete_history(&self, id: &str) -> Result<u64, String> {
         let (deleted, revision) = self.shared.history.remove(id)?;
         if deleted {
             self.shared.notify();
         }
-        self.shared.history.commit(revision, Instant::now() + HISTORY_DEADLINE)?;
-        Ok(deleted)
+        Ok(revision)
     }
 
-    /// Clears History and acknowledges it only after durable storage.
-    pub fn clear_history(&self) -> Result<(), String> {
+    /// Accepts a History clear in memory and returns its commit ticket.
+    pub fn clear_history(&self) -> Result<u64, String> {
         let revision = self.shared.history.clear()?;
         self.shared.notify();
+        Ok(revision)
+    }
+
+    /// Waits for an already accepted edit without repeating the mutation.
+    pub fn commit_history_revision(&self, revision: u64) -> Result<(), String> {
         self.shared.history.commit(revision, Instant::now() + HISTORY_DEADLINE)
     }
 

@@ -244,6 +244,59 @@ describe("GemVoice", () => {
     await app.waitFor("text:History pagination row 63");
   });
 
+  test("accepted History clear removes Keep and retries only the original revision", async () => {
+    const app = await quitFixture();
+    await app.host.send("seedDeletion", false);
+    await app.press("id:nav-history");
+    await app.waitFor("text:Deploy the Kubernetes cluster tomorrow");
+    await app.press("role:button[Clear all]");
+    await app.waitFor("role:button[Keep]");
+    await app.press("role:button[Delete all]");
+    await app.waitFor("text:Saving History deletion...");
+    expect(app.texts()).not.toContain("Keep");
+    expect(app.texts()).not.toContain("History cleared");
+    await app.host.send("finishDeletion", false);
+    await app.waitFor("role:button[Retry save]");
+    expect(app.texts()).not.toContain("Keep");
+    expect(app.texts()).not.toContain("History cleared");
+
+    await app.press("id:nav-home");
+    await app.press("id:nav-history");
+    await app.press("role:button[Retry save]");
+    await app.waitFor("text:Saving History deletion...");
+    await app.host.send("finishDeletion", true);
+    await app.waitFor("text:History cleared");
+    expect(app.texts()).not.toContain("Retry save");
+    expect(app.texts()).not.toContain("Deploy the Kubernetes cluster tomorrow");
+  });
+
+  test("History clear refused before acceptance still offers Keep", async () => {
+    const app = await quitFixture();
+    await app.host.send("seedDeletion", true);
+    await app.press("id:nav-history");
+    await app.press("role:button[Clear all]");
+    await app.press("role:button[Delete all]");
+    await app.waitFor("text:Fixture refused deletion before acceptance");
+    await app.waitFor("role:button[Keep]");
+    expect(app.texts()).not.toContain("Retry save");
+    await app.press("role:button[Keep]");
+    await app.waitFor("text:Deploy the Kubernetes cluster tomorrow");
+  });
+
+  test("accepted History entry deletion also retries only the original revision", async () => {
+    const app = await quitFixture();
+    await app.host.send("seedDeletion", false);
+    await app.press("id:nav-history");
+    await app.press("role:button[Delete]");
+    await app.waitFor("text:Saving History deletion...");
+    await app.host.send("finishDeletion", false);
+    await app.press("role:button[Retry save]");
+    await app.waitFor("text:Saving History deletion...");
+    await app.host.send("finishDeletion", true);
+    await app.waitFor("text:Transcript deleted");
+    expect(app.texts()).not.toContain("Deploy the Kubernetes cluster tomorrow");
+  });
+
   test("Windows History lists transcripts and copies only on request", async () => {
     const calls: Calls = {};
     const app = await launch(calls, {}, "windows");

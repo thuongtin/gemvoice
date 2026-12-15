@@ -80,3 +80,40 @@ host.on<{ accepted: number; durable: number; failed: boolean }>("historyCommit",
   writeFailed = edit.failed;
   read.set({ ...read(), version: read().version + 1, message: "Saved to History" });
 });
+
+const fixturePage = GemVoice.historyPage;
+let rejectDeletion = false;
+let mutations = 0;
+let finishDeletion: ((result: boolean) => void) | undefined;
+
+function publishDeletion() {
+  read.set({ ...read(), version: read().version + 1, historyCount: mutations === 0 ? 1 : 0 });
+}
+
+function acceptDeletion() {
+  if (rejectDeletion) throw new Error("Fixture refused deletion before acceptance");
+  accepted = ++mutations;
+  publishDeletion();
+  return String(accepted);
+}
+
+GemVoice.historyPage = (...args) => mutations === 0 ? fixturePage(...args) : [];
+GemVoice.clearHistory = acceptDeletion;
+GemVoice.deleteEntry = acceptDeletion;
+GemVoice.commitHistoryRevision = async (ticket) => {
+  const result = await new Promise<boolean>((resolve) => { finishDeletion = resolve; });
+  if (!result || ticket !== "1" || mutations !== 1) {
+    writeFailed = true;
+    publishDeletion();
+    throw new Error("Fixture could not commit the original deletion");
+  }
+  durable = accepted;
+  writeFailed = false;
+  publishDeletion();
+};
+
+host.on<boolean>("seedDeletion", (reject) => {
+  rejectDeletion = reject;
+  publishDeletion();
+});
+host.on<boolean>("finishDeletion", (result) => finishDeletion?.(result));
