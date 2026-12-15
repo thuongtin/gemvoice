@@ -58,12 +58,29 @@ fn end_timings_account_for_the_whole_exchange_without_content() {
         .collect();
     let event = |name: &str| records.iter().find(|r| r["event"] == name).unwrap();
     let http = event("gemini.http");
-    assert_eq!(http["http_version"], "HTTP/1.1");
+    // Only the event envelope, fixed endpoint code, counts, status/error
+    // codes, sizes and timings belong here, not response metadata.
+    let allowed = [
+        "ts",
+        "event",
+        "endpoint",
+        "attempt",
+        "status",
+        "error",
+        "request_bytes",
+        "response_bytes",
+        "ms",
+        "headers_us",
+        "body_us",
+    ];
+    assert!(http.as_object().unwrap().keys().all(|key| allowed.contains(&key.as_str())));
     let total = http["ms"].as_u64().unwrap() * 1000;
     let sum = http["headers_us"].as_u64().unwrap() + http["body_us"].as_u64().unwrap();
     // Each interval rounds down separately to whole microseconds.
     assert!(sum + 1 >= total && sum < total + 1000);
     let saved = event("history.save");
+    let allowed = ["ts", "event", "ok", "bytes", "encode_us", "write_sync_us"];
+    assert!(saved.as_object().unwrap().keys().all(|key| allowed.contains(&key.as_str())));
     assert_eq!(saved["ok"], true);
     assert!(saved["encode_us"].is_u64() && saved["write_sync_us"].is_u64());
 }

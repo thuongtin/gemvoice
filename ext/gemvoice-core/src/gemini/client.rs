@@ -457,7 +457,6 @@ fn exchange(
     // Includes resolution, any new connection, upload and server wait.
     // A failed send has no response headers and no body timing.
     let headers = Instant::now();
-    let version = response.as_ref().ok().map(|r| format!("{:?}", r.version()));
     let status = response.as_ref().ok().map(|r| r.status().as_u16());
     let body = response.and_then(read_body);
     let finished = Instant::now();
@@ -468,7 +467,6 @@ fn exchange(
             "attempt": attempt,
             "status": status,
             "ms": finished.duration_since(started).as_millis() as u64,
-            "http_version": version,
             "headers_us": status.map(|_| headers.duration_since(started).as_micros()),
             "body_us": status.map(|_| finished.duration_since(headers).as_micros()),
             "request_bytes": request_bytes,
