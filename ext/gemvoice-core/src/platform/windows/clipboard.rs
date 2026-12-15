@@ -9,7 +9,9 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW,
+};
 
 use super::clipboard_policy::{self, Save};
 
@@ -108,8 +110,37 @@ impl Owner {
                 if unsafe { OpenClipboard(self.0) } != 0 { Some(Session { owner: self }) } else { None }
             },
             || start.elapsed(),
-            std::thread::sleep,
+            |delay| self.wait(delay),
         )
+    }
+
+    pub(super) fn pump(&self) {
+        if !self.0.is_null() {
+            // SAFETY: only dispatch messages for this thread's private
+            // window. PeekMessage also services pending sent messages,
+            // including WM_DESTROYCLIPBOARD from a newer clipboard writer.
+            unsafe {
+                let mut message = MSG::default();
+                for _ in 0..8 {
+                    if PeekMessageW(&mut message, self.0, 0, 0, PM_REMOVE) == 0 {
+                        break;
+                    }
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+    }
+
+    pub(super) fn wait(&self, duration: Duration) {
+        let start = Instant::now();
+        loop {
+            self.pump();
+            let left = duration.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(20)));
+        }
     }
 
     #[cfg(test)]

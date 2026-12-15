@@ -28,9 +28,7 @@ pub(super) struct Pending {
 
 impl Pending {
     pub(super) fn restore(self) {
-        if !self.delay.is_zero() {
-            std::thread::sleep(self.delay);
-        }
+        self.owner.wait(self.delay);
         // Cancellation before SendInput still owes a rollback. Never
         // consult the global slot here: it may belong to a new dictation.
         let superseded = || !RESTORE.lock().unwrap_or_else(PoisonError::into_inner).pending_generation(self.generation);
@@ -324,7 +322,7 @@ fn finish_reversible(
     slot: &Slot,
     prepared: ReversiblePaste,
     mut look: impl FnMut() -> Result<ChordTarget, PasteOutcome>,
-    pause: impl FnMut(Duration),
+    mut pause: impl FnMut(Duration),
     modifiers_blocked: impl FnOnce() -> bool,
     sequence: impl Fn() -> u32,
     emit: impl FnOnce(u32, bool) -> Sent,
@@ -332,7 +330,11 @@ fn finish_reversible(
     let ReversiblePaste { mark, mut pending } = prepared;
     let live_target = look().and_then(|target| {
         if is_remote(&target.app) {
-            remote_lead_in(slot, pause)?;
+            remote_lead_in(slot, |delay| {
+                pending.owner.pump();
+                pause(delay);
+            })?;
+            pending.owner.pump();
             look()
         } else {
             Ok(target)
