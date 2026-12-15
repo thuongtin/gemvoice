@@ -3,6 +3,7 @@
 import { host, signal } from "nsh";
 import { Tray } from "nsh/desktop";
 import { GemVoice } from "gemvoice-native";
+import { DEFAULT_HOTKEY, RIGHT_OPTION } from "./src/platformText";
 import { connect, EMPTY_STATUS } from "./src/state";
 import "./App";
 
@@ -22,3 +23,24 @@ host.on<boolean>("replay", (replaying) => {
   read.set({ ...EMPTY_STATUS, version: read().version + 1, replaying });
 });
 host.on("trayCancel", () => cancel?.());
+
+// Publish the native status shape returned after successful capture and preset calls.
+function updateHotkeyStatus(capturingHotkey: boolean, hotkeyLabel = read().hotkeyLabel) {
+  read.set({ ...read(), version: read().version + 1, capturingHotkey, hotkeyLabel });
+}
+
+const captureHotkey = GemVoice.captureHotkey;
+GemVoice.captureHotkey = (on) => {
+  captureHotkey(on);
+  updateHotkeyStatus(on);
+};
+const setPreset = GemVoice.setHotkeyPreset;
+GemVoice.setHotkeyPreset = (id) => {
+  setPreset(id);
+  if (id === RIGHT_OPTION.id) updateHotkeyStatus(false, RIGHT_OPTION.label);
+};
+const reset = GemVoice.resetHotkey;
+GemVoice.resetHotkey = () => {
+  reset();
+  updateHotkeyStatus(false, DEFAULT_HOTKEY);
+};

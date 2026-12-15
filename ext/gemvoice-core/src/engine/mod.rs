@@ -8,6 +8,7 @@
 
 mod diag;
 mod files;
+mod preferences;
 mod runner;
 mod transcriber;
 
@@ -52,7 +53,7 @@ enum Command {
     Cancel(Instant),
     Transcribed { session: u64, result: Box<Result<Outcome, GeminiError>> },
     Pasted { session: u64, outcome: PasteOutcome },
-    SettingsChanged,
+    SaveSettings(preferences::Edit, Sender<Result<Settings, String>>),
     CaptureHotkey(bool),
     Monitor(bool),
     Shutdown,
@@ -633,20 +634,6 @@ impl Engine {
     /// The saved settings.
     pub fn settings(&self) -> Settings {
         self.shared.settings()
-    }
-
-    /// Saves `settings` (normalized); returns what was stored.
-    pub fn update_settings(&self, settings: Settings) -> Result<Settings, String> {
-        let saved = self.shared.change_settings(|s| *s = settings)?;
-        debug_log::set_enabled(saved.debug_logging);
-        debug_log::event("settings.changed", diag::settings_summary(&saved));
-        self.send(Command::SettingsChanged);
-        Ok(saved)
-    }
-
-    /// The next key combination pressed becomes the hotkey (Esc aborts).
-    pub fn capture_hotkey(&self, on: bool) {
-        self.send(Command::CaptureHotkey(on));
     }
 
     /// Keeps the microphone open for the level meter while idle.

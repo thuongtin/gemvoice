@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::transcriber::{self, LiveHandle};
-use super::{Command, LiveText, Shared};
+use super::{Command, LiveText, Shared, diag, preferences::Edit};
 use crate::debug_log;
 use crate::dictation::{Action, action_for, escape_cancels};
 use crate::gemini::GeminiError;
@@ -21,7 +21,7 @@ use crate::hotkey::{Capture, CaptureStep, HotkeyEvent, KEY_ESCAPE, KeyInput, Mat
 use crate::platform::audio::{MAX_RECORDING_SECS, Open, Opened, Recorder, Recording};
 use crate::platform::ducking::{Ducker, Journal};
 use crate::platform::paste::{self, PasteOutcome};
-use crate::settings::{DictationMode, HotkeyMode, PasteMethod};
+use crate::settings::{DictationMode, HotkeyMode, PasteMethod, Settings};
 use crate::state_machine::{Event, Machine, Phase};
 use crate::storage::now_ms;
 use crate::transcribe::Outcome;
@@ -173,19 +173,8 @@ impl Runner {
             }
             Command::Transcribed { session, result } => self.transcribed(session, *result),
             Command::Pasted { session, outcome } => self.pasted(session, outcome),
-            Command::SettingsChanged => {
-                let settings = self.shared.settings();
-                if self.matcher.hotkey() != settings.hotkey {
-                    self.matcher.set_hotkey(settings.hotkey);
-                    self.sync_key_filter();
-                }
-                if self.microphone != settings.microphone {
-                    self.microphone = settings.microphone;
-                    if self.monitor && self.machine.phase() != Phase::Recording {
-                        self.apply_monitor();
-                    }
-                }
-                self.publish();
+            Command::SaveSettings(edit, reply) => {
+                let _ = reply.send(self.save_settings(edit));
             }
             Command::CaptureHotkey(on) => {
                 self.capture = on.then(Capture::default);
@@ -202,6 +191,30 @@ impl Runner {
             }
             Command::Shutdown => {}
         }
+    }
+
+    fn save_settings(&mut self, edit: Edit) -> Result<Settings, String> {
+        let may_change_hotkey = !matches!(&edit, Edit::Preferences(_));
+        let explicit_hotkey = matches!(&edit, Edit::Hotkey(_));
+        let settings = self.shared.change_settings(|s| edit.apply(s))?;
+        let hotkey_changed = may_change_hotkey && self.matcher.hotkey() != settings.hotkey;
+        if explicit_hotkey || hotkey_changed {
+            self.capture = None;
+            if hotkey_changed {
+                self.matcher.set_hotkey(settings.hotkey);
+            }
+            self.sync_key_filter();
+        }
+        if self.microphone != settings.microphone {
+            self.microphone = settings.microphone.clone();
+            if self.monitor && self.machine.phase() != Phase::Recording {
+                self.apply_monitor();
+            }
+        }
+        debug_log::set_enabled(settings.debug_logging);
+        debug_log::event("settings.changed", diag::settings_summary(&settings));
+        self.publish();
+        Ok(settings)
     }
 
     fn tick(&mut self) {
@@ -260,9 +273,11 @@ impl Runner {
         let mode = self.shared.settings().hotkey_mode;
         // Clicking into the target field while this Hold press is recording
         // must not throw the dictation away. A drag (Option-drag in Finder)
-        // still cancels it, and a click still disarms a press that did not
+        // still cancels it. The Right Option preset also cancels on clicks.
+        // For other shortcuts a click still disarms a press that did not
         // start the recording (menu bar start) so its release stops nothing.
-        if matches!(input, KeyInput::Mouse { drag: false, .. })
+        if !self.matcher.hotkey().is_right_option()
+            && matches!(input, KeyInput::Mouse { drag: false, .. })
             && mode == HotkeyMode::Hold
             && phase == Phase::Recording
             && self.held_session == Some(self.machine.session())
@@ -272,7 +287,7 @@ impl Runner {
         let Some(event) = self.matcher.feed(input) else {
             return;
         };
-        let modifier_only = self.matcher.hotkey().key_code.is_none();
+        let modifier_only = self.matcher.hotkey().is_modifier_only();
         let action = action_for(mode, phase, event, modifier_only);
         match action {
             Some(Action::Start) => {

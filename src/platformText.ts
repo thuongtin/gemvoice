@@ -15,6 +15,9 @@ export const KEY_STORE_SHORT = IS_WINDOWS ? "Credential Manager" : "Keychain";
 /** The label of the default dictation shortcut. */
 export const DEFAULT_HOTKEY = IS_WINDOWS ? "Ctrl+Win" : "Option";
 
+/** The macOS side-specific preset. Option without a side still accepts either key. */
+export const RIGHT_OPTION = { id: "right_option", label: "Right Option" } as const;
+
 /** Shortcuts a Windows keyboard can use without recording one (F18 for a Stream Deck or a remapped key). */
 export const WINDOWS_PRESETS: readonly { id: string; label: string }[] = [
   { id: "ctrl_space", label: "Ctrl+Space" },

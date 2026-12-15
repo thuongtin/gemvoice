@@ -86,6 +86,8 @@ function fakes(calls: Calls) {
       "GemVoice.launchedAtLogin": false,
       "GemVoice.setDockIconVisible": record("setDockIconVisible"),
       "GemVoice.captureHotkey": record("captureHotkey"),
+      "GemVoice.setHotkeyPreset": record("setHotkeyPreset"),
+      "GemVoice.resetHotkey": record("resetHotkey"),
       "GemVoice.setMonitor": record("setMonitor"),
       "GemVoice.pointerLocation": { x: 100, y: 100 },
       "GemVoice.logFolder": "/Users/test/Library/Application Support/com.thuongtin.gemvoice/logs",
@@ -236,6 +238,64 @@ describe("GemVoice", () => {
     expect(calls.savePrefs[0]).toEqual([{ ...PREFS, pasteMethod: "copy_only" }]);
   });
 
+  test("macOS places both Option presets side by side and updates the Settings and Home badges", async () => {
+    const calls: Calls = {};
+    const app = await open("./App.replay.fixture.tsx", {
+      platform: "macos",
+      width: 780,
+      height: 800,
+      modules: fakes(calls),
+      host: {},
+    });
+    await app.press("id:nav-settings");
+    const any = "role:button[Use Option]";
+    const right = "role:button[Use Right Option]";
+    await app.waitFor(right);
+    const leftButton = app.layout(any);
+    const rightButton = app.layout(right);
+    if (!leftButton || !rightButton) throw new Error("Missing Option preset buttons");
+    expect(leftButton.y).toBe(rightButton.y);
+    expect(leftButton.x + leftButton.width).toBeLessThan(rightButton.x);
+    expect(rightButton.clipped).toBe(false);
+
+    await app.press(right);
+    await app.waitFor("text:Right Option");
+    await app.waitUntil(() => calls.setHotkeyPreset?.length === 1);
+    expect(calls.setHotkeyPreset).toEqual([["right_option"]]);
+    await app.press("id:nav-home");
+    await app.waitFor("text:Right Option");
+
+    await app.press("id:nav-settings");
+    await app.press(any);
+    await app.waitFor("text:Option");
+    await app.waitUntil(() => calls.resetHotkey?.length === 1);
+    expect(app.texts()).not.toContain("Right Option");
+    expect(calls.savePrefs ?? []).toEqual([]);
+  });
+
+  test("selecting either macOS Option preset exits shortcut capture", async () => {
+    const calls: Calls = {};
+    const app = await open("./App.replay.fixture.tsx", {
+      platform: "macos",
+      width: 780,
+      height: 800,
+      modules: fakes(calls),
+      host: {},
+    });
+    await app.press("id:nav-settings");
+    for (const label of ["Right Option", "Right Option", "Option"]) {
+      await app.press("role:button[Change shortcut]");
+      await app.waitFor("text:Press keys...");
+      await app.press(`role:button[Use ${label}]`);
+      await app.waitFor("role:button[Change shortcut]");
+      await app.waitFor(`text:${label}`);
+      expect(app.texts()).not.toContain("Press keys...");
+    }
+    await app.waitUntil(() => calls.resetHotkey?.length === 1);
+    expect(calls.captureHotkey).toEqual([[true], [true], [true]]);
+    expect(calls.setHotkeyPreset).toEqual([["right_option"], ["right_option"]]);
+  });
+
   test("settings switches dictation between Live and Batch", async () => {
     const calls: Calls = {};
     const app = await launch(calls);
@@ -334,6 +394,8 @@ describe("GemVoice", () => {
     );
     await app.press("id:nav-settings");
     await app.waitFor("text:History only");
+    expect(app.texts()).toContain("Use Ctrl+Win");
+    expect(app.texts()).not.toContain("Use Right Option");
     expect(app.texts()).not.toContain("Use the clipboard for apps that need it");
     expect(app.texts()).not.toContain("Restore the clipboard after pasting");
     expect(app.texts().some((text) => text.includes("Automatic insertion never uses the clipboard."))).toBe(true);

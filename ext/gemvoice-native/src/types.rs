@@ -5,7 +5,7 @@ use gemvoice_core::engine::{FileResult, FileView, KeyStatus, Snapshot};
 use gemvoice_core::history::{EntryKind, HistoryEntry, Transport};
 use gemvoice_core::platform::audio::MicInfo;
 use gemvoice_core::platform::permissions::{Access, Permissions};
-use gemvoice_core::settings::{DictationMode, HotkeyMode, HudPosition, PasteMethod, Settings};
+use gemvoice_core::settings::{DictationMode, HotkeyMode, HudPosition, PasteMethod, Preferences, Settings};
 use gemvoice_core::vocab::{ImportSummary, VocabEntry, VocabSource};
 use gemvoice_core::wav::FLOOR_DBFS;
 use nsh_core::prelude::*;
@@ -418,37 +418,37 @@ impl From<&Settings> for Prefs {
 }
 
 impl Prefs {
-    /// These preferences applied over `base` (which keeps the hotkey).
-    pub fn apply(&self, base: &Settings) -> Result<Settings, String> {
-        let mut out = base.clone();
-        out.hotkey_mode = match self.hotkey_mode.as_str() {
-            "hold" => HotkeyMode::Hold,
-            "toggle" => HotkeyMode::Toggle,
-            other => return Err(format!("Unknown hotkey mode {other}")),
-        };
-        out.dictation_mode = match self.dictation_mode.as_str() {
-            "live" => DictationMode::Live,
-            "batch" => DictationMode::Batch,
-            other => return Err(format!("Unknown dictation mode {other}")),
-        };
-        out.paste_method = match self.paste_method.as_str() {
-            "paste" => PasteMethod::Paste,
-            "copy_only" => PasteMethod::CopyOnly,
-            other => return Err(format!("Unknown paste method {other}")),
-        };
-        out.microphone = self.microphone.clone().filter(|m| !m.is_empty());
-        out.restore_clipboard = self.restore_clipboard;
-        out.ducking = self.ducking;
-        out.duck_percent = u8::try_from(self.duck_percent.min(100)).unwrap_or(100);
-        out.launch_at_login = self.launch_at_login;
-        out.smart_formatting = self.smart_formatting;
-        out.language_codes = self.language_codes.clone();
-        out.silence_threshold_dbfs = self.silence_threshold_dbfs;
-        out.hud_position = HudPosition::parse(&self.hud_position)
-            .ok_or_else(|| format!("Unknown HUD position {}", self.hud_position))?;
-        out.history_limit = self.history_limit as usize;
-        out.debug_logging = self.debug_logging;
-        Ok(out.normalized())
+    /// Parses only the fields editable by the preference form.
+    pub fn into_values(self) -> Result<Preferences, String> {
+        Ok(Preferences {
+            hotkey_mode: match self.hotkey_mode.as_str() {
+                "hold" => HotkeyMode::Hold,
+                "toggle" => HotkeyMode::Toggle,
+                other => return Err(format!("Unknown hotkey mode {other}")),
+            },
+            dictation_mode: match self.dictation_mode.as_str() {
+                "live" => DictationMode::Live,
+                "batch" => DictationMode::Batch,
+                other => return Err(format!("Unknown dictation mode {other}")),
+            },
+            paste_method: match self.paste_method.as_str() {
+                "paste" => PasteMethod::Paste,
+                "copy_only" => PasteMethod::CopyOnly,
+                other => return Err(format!("Unknown paste method {other}")),
+            },
+            microphone: self.microphone,
+            restore_clipboard: self.restore_clipboard,
+            ducking: self.ducking,
+            duck_percent: u8::try_from(self.duck_percent.min(100)).unwrap_or(100),
+            launch_at_login: self.launch_at_login,
+            smart_formatting: self.smart_formatting,
+            language_codes: self.language_codes,
+            silence_threshold_dbfs: self.silence_threshold_dbfs,
+            hud_position: HudPosition::parse(&self.hud_position)
+                .ok_or_else(|| format!("Unknown HUD position {}", self.hud_position))?,
+            history_limit: self.history_limit as usize,
+            debug_logging: self.debug_logging,
+        })
     }
 }
 
@@ -536,7 +536,9 @@ mod tests {
         prefs.hud_position = "top".into();
         assert_eq!(prefs.dictation_mode, "batch");
         prefs.dictation_mode = "live".into();
-        let out = prefs.apply(&base).unwrap();
+        let mut out = base.clone();
+        prefs.into_values().unwrap().apply(&mut out);
+        let out = out.normalized();
         assert_eq!(out.dictation_mode, DictationMode::Live);
         assert_eq!(out.hud_position, HudPosition::Top);
         assert_eq!(out.hotkey, base.hotkey);
@@ -545,17 +547,32 @@ mod tests {
         assert!(out.duck_percent <= 100);
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn prefs_round_trip_keeps_right_option() {
+        let hotkey = gemvoice_core::hotkey::Hotkey::right_option();
+        let base = Settings { hotkey, ..Settings::default() };
+        let mut prefs = Prefs::from(&base);
+        prefs.hotkey_mode = "toggle".into();
+        let mut saved = base;
+        prefs.into_values().unwrap().apply(&mut saved);
+        let saved = saved.normalized();
+        assert_eq!(saved.hotkey, hotkey);
+        assert_eq!(saved.hotkey.label(), "Right Option");
+        assert_eq!(Prefs::from(&saved).hotkey_mode, "toggle");
+    }
+
     #[test]
     fn prefs_reject_unknown_modes() {
         let base = Settings::default();
         let mut prefs = Prefs::from(&base);
         prefs.hotkey_mode = "sometimes".into();
-        assert!(prefs.apply(&base).is_err());
+        assert!(prefs.into_values().is_err());
         let mut prefs = Prefs::from(&base);
         prefs.hud_position = "left".into();
-        assert!(prefs.apply(&base).is_err());
+        assert!(prefs.into_values().is_err());
         let mut prefs = Prefs::from(&base);
         prefs.dictation_mode = "fast".into();
-        assert!(prefs.apply(&base).is_err());
+        assert!(prefs.into_values().is_err());
     }
 }

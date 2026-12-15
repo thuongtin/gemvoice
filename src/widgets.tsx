@@ -4,7 +4,7 @@ import { resource, Text, View } from "nsh";
 import { GemVoice, type Mic, type Perms } from "gemvoice-native";
 import { accessLabel, decibels, meterPercent } from "./format";
 import { attempt, fail, prefs, status, updatePrefs } from "./state";
-import { DEFAULT_HOTKEY, IS_WINDOWS, WINDOWS_PRESETS } from "./platformText";
+import { DEFAULT_HOTKEY, IS_WINDOWS, RIGHT_OPTION, WINDOWS_PRESETS } from "./platformText";
 import { Badge, Btn, Card, Keycap, Meter, Segmented } from "./ui";
 
 /** The input chooser with a live level meter. */
@@ -96,16 +96,27 @@ export function HotkeyCard() {
       </Text>
       <View class="flex-row flex-wrap gap-2.5">
         <Btn label={capturing() ? "Cancel" : "Change shortcut"} onPress={() => GemVoice.captureHotkey(!capturing())} />
-        <Btn label={`Use ${DEFAULT_HOTKEY}`} tone="quiet" onPress={() => attempt(() => GemVoice.resetHotkey())} />
-        {IS_WINDOWS
-          ? WINDOWS_PRESETS.map((preset) => (
-              <Btn
-                label={preset.label}
-                tone="quiet"
-                onPress={() => attempt(() => GemVoice.setHotkeyPreset(preset.id))}
-              />
-            ))
-          : null}
+        {IS_WINDOWS ? (
+          <>
+            <Btn label={`Use ${DEFAULT_HOTKEY}`} tone="quiet" onPress={() => attempt(() => GemVoice.resetHotkey())} />
+            {WINDOWS_PRESETS.map((preset) => (
+              <Btn label={preset.label} tone="quiet" onPress={() => attempt(() => GemVoice.setHotkeyPreset(preset.id))} />
+            ))}
+          </>
+        ) : (
+          <View class="flex-row shrink-0 gap-2.5">
+            <Btn
+              label={`Use ${DEFAULT_HOTKEY}`}
+              tone={status().hotkeyLabel === DEFAULT_HOTKEY ? "plain" : "quiet"}
+              onPress={() => attempt(() => GemVoice.resetHotkey())}
+            />
+            <Btn
+              label={`Use ${RIGHT_OPTION.label}`}
+              tone={status().hotkeyLabel === RIGHT_OPTION.label ? "plain" : "quiet"}
+              onPress={() => attempt(() => GemVoice.setHotkeyPreset(RIGHT_OPTION.id))}
+            />
+          </View>
+        )}
       </View>
       {status().keyTapActive ? null : (
         <Text class="text-xs leading-normal text-amber-ink">

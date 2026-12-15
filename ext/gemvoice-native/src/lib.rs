@@ -305,9 +305,7 @@ impl GemVoice {
 
     /// Saves the settings; returns them as stored.
     pub fn save_prefs(prefs: Prefs) -> Result<Prefs, String> {
-        let engine = engine();
-        let next = prefs.apply(&engine.settings())?;
-        engine.update_settings(next).map(|s| Prefs::from(&s))
+        engine().update_preferences(prefs.into_values()?).map(|s| Prefs::from(&s))
     }
 
     /// While on, the next key combination becomes the hotkey (Esc cancels).
@@ -317,19 +315,13 @@ impl GemVoice {
 
     /// Puts the hotkey back to the default (Option on macOS, Ctrl+Win on Windows).
     pub fn reset_hotkey() -> Result<(), String> {
-        let engine = engine();
-        let mut settings = engine.settings();
-        settings.hotkey = Hotkey::default();
-        engine.update_settings(settings).map(|_| ())
+        engine().set_hotkey(Hotkey::default())
     }
 
-    /// Sets a ready-made hotkey: `ctrl_space`, `alt`, `f18` or `default`.
+    /// Sets a ready-made hotkey, including `right_option` on macOS.
     pub fn set_hotkey_preset(id: String) -> Result<(), String> {
         let hotkey = Hotkey::preset(&id).ok_or_else(|| format!("Unknown shortcut {id}"))?;
-        let engine = engine();
-        let mut settings = engine.settings();
-        settings.hotkey = hotkey;
-        engine.update_settings(settings).map(|_| ())
+        engine().set_hotkey(hotkey)
     }
 
     /// Listens to the microphone for the level meter outside a recording.
