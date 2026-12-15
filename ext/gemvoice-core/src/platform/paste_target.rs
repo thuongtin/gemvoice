@@ -14,6 +14,7 @@ pub(super) fn is_shell_target(class: &str, application: &str, focus_class: &str)
 
 /// UIA control type IDs. Keep the decision independent of COM for tests.
 pub(super) const EDIT: i32 = 50004;
+pub(super) const GROUP: i32 = 50026;
 pub(super) const DOCUMENT: i32 = 50030;
 const COMBO_BOX: i32 = 50003;
 
@@ -45,14 +46,22 @@ pub(super) fn console_or_remote(application: &str, class: &str) -> bool {
 
 impl Input {
     pub(super) fn access(self, console_or_remote: bool) -> Access {
-        // A Group without TextEdit is a container, not an editor.
-        if !self.enabled || (self.kind == 50026 && !self.text_edit) {
+        if !self.enabled {
             return Access::Unsupported;
         }
         // Button, CheckBox, Hyperlink, Image, ListItem, MenuItem, RadioButton,
         // Slider, TabItem, ToolBar and TreeItem are never input surfaces.
         if matches!(self.kind, 50000 | 50002 | 50005 | 50006 | 50007 | 50011 | 50013 | 50015 | 50019 | 50021 | 50024) {
             return Access::Unsupported;
+        }
+        // Firefox contenteditable can be a Group without TextEdit.
+        // Only an explicitly writable text range identifies a Group editor.
+        if self.kind == GROUP {
+            return match self.text_read_only {
+                None => Access::Unsupported,
+                Some(false) if self.value_read_only != Some(true) => Access::Writable,
+                Some(_) => Access::ReadOnly,
+            };
         }
         if self.value_read_only == Some(true) || self.text_read_only == Some(true) {
             return Access::ReadOnly;
@@ -95,11 +104,11 @@ mod tests {
         let input = Input { kind: EDIT, enabled: true, ..Input::default() };
         let document = Input { kind: DOCUMENT, ..input };
         let combo = Input { kind: COMBO_BOX, ..input };
-        let group = Input { kind: 50026, ..input };
+        let group = Input { kind: GROUP, ..input };
         assert_eq!(input.access(false), Access::Writable);
         assert_eq!(Input { value_read_only: Some(false), ..input }.access(false), Access::Writable);
         assert_eq!(Input { text_read_only: Some(false), ..document }.access(false), Access::Writable);
-        assert_eq!(Input { text_edit: true, ..group }.access(false), Access::Writable);
+        assert_eq!(Input { text_edit: true, text_read_only: Some(false), ..group }.access(false), Access::Writable);
         assert_eq!(Input { value_read_only: Some(false), ..combo }.access(false), Access::Writable);
         assert_eq!(Input { text_read_only: Some(true), text_edit: true, ..document }.access(false), Access::ReadOnly);
         assert_eq!(Input { value_read_only: Some(true), ..combo }.access(false), Access::ReadOnly);
@@ -111,6 +120,19 @@ mod tests {
             assert_eq!(button.access(false), Access::Unsupported);
             assert_eq!(button.access(true), Access::Unsupported);
         }
+    }
+
+    #[test]
+    fn firefox_contenteditable_group_requires_writable_text() {
+        let group = Input { kind: GROUP, enabled: true, ..Input::default() };
+        let editor = Input { text_read_only: Some(false), ..group };
+        assert_eq!(editor.access(false), Access::Writable);
+        assert_eq!(Input { text_read_only: Some(true), ..group }.access(false), Access::ReadOnly);
+        assert_eq!(group.access(false), Access::Unsupported);
+        assert_eq!(Input { text_edit: true, ..group }.access(false), Access::Unsupported);
+        assert_eq!(Input { enabled: false, ..editor }.access(false), Access::Unsupported);
+        assert_eq!(Input { kind: 50000, ..editor }.access(false), Access::Unsupported);
+        assert_eq!(Input { value_read_only: Some(true), ..editor }.access(false), Access::ReadOnly);
     }
 
     #[test]
@@ -139,6 +161,15 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn missing_or_mixed_group_text_is_not_writable(text_edit: bool, canvas: bool, value in proptest::option::of(any::<bool>())) {
+            let group = Input {
+                kind: GROUP, enabled: true, text_edit, value_read_only: value,
+                text_read_only: None,
+            };
+            prop_assert_eq!(group.access(canvas), Access::Unsupported);
+        }
+
         #[test]
         fn disabled_or_read_only_never_receives_a_chord(kind in 50000..50041i32, canvas: bool, text_edit: bool) {
             let field = Input { kind, text_edit, ..Input::default() };

@@ -9,6 +9,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
+use windows::Win32::System::Variant::VT_BOOL;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextEditPattern,
     IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_EditControlTypeId, UIA_IsReadOnlyAttributeId,
@@ -17,7 +18,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::Interface;
 
-use super::paste_target::{DOCUMENT, EDIT, Input};
+use super::paste_target::{DOCUMENT, EDIT, GROUP, Input};
 
 /// How long a call into a slow or hung app may take before it is given up.
 const TIMEOUT_MS: u32 = 500;
@@ -109,14 +110,19 @@ pub(super) fn focused_input(expected: u64) -> Option<Input> {
             None
         };
         let text_edit = element.GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId).is_ok();
-        // Document pages often have no ValuePattern. Never infer that
-        // selectable text is writable merely from TextPattern support.
-        let text_read_only = if (kind == DOCUMENT || ((kind == EDIT || text_edit) && value_read_only.is_none()))
+        // Firefox may expose only TextPattern on a focused editable Group.
+        // Probe its own range even when a Value or TextEdit pattern exists.
+        let text_read_only = if (matches!(kind, DOCUMENT | GROUP)
+            || ((kind == EDIT || text_edit) && value_read_only.is_none()))
             && available(UIA_IsTextPatternAvailablePropertyId)?
         {
             let pattern = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
             let range = pattern.DocumentRange().ok()?;
             let attr = range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok()?;
+            // Do not let VariantToBoolean coerce a mixed or missing attribute.
+            if attr.vt() != VT_BOOL {
+                return None;
+            }
             Some(bool::try_from(&attr).ok()?)
         } else {
             None
@@ -176,6 +182,7 @@ mod tests {
     #[test]
     fn early_veto_is_specific_to_edit_controls() {
         use windows::Win32::UI::Accessibility::{UIA_DocumentControlTypeId, UIA_GroupControlTypeId};
+        assert_eq!(GROUP, UIA_GroupControlTypeId.0);
         assert!(read_only_counts(UIA_EditControlTypeId.0));
         assert!(!read_only_counts(UIA_GroupControlTypeId.0), "a contenteditable div");
         assert!(!read_only_counts(UIA_DocumentControlTypeId.0));
