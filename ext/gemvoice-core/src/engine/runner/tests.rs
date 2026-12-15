@@ -596,7 +596,7 @@ fn escape_and_cancel_stop_paced_paste_last_but_not_the_next_replay() {
         assert_eq!(sent, [u16::from(b'a')]);
         assert_eq!(f.view().phase, Phase::Idle);
         assert!(!f.runner.cancel.load(Ordering::Acquire));
-        assert!(replay.clear(&mut lock(&f.runner.shared.view)));
+        replay.finish(Some("Cancelled"));
         assert!(f.view().replay.is_none());
 
         let next = Replay::register(f.runner.shared.clone());
@@ -625,14 +625,62 @@ fn idle_escape_and_stale_replay_events_cannot_cancel_a_later_delivery() {
     let old = Replay::register(f.runner.shared.clone());
     let current = Replay::register(f.runner.shared.clone());
     assert!(old.cancel.load(Ordering::Acquire));
-    assert!(!old.clear(&mut lock(&f.runner.shared.view)));
+    assert_eq!(f.wakes.try_iter().count(), 2);
+    old.finish(Some("Stale"));
     drop(old);
+    assert!(f.view().message.is_none() && f.wakes.try_recv().is_err());
     let before = f.view().replay.unwrap().0 - Duration::from_millis(1);
     f.runner.handle(Command::Key(down(KEY_ESCAPE), before));
     f.runner.handle(Command::Cancel(before));
     f.key(KeyInput::Down { code: KEY_ESCAPE, modifiers: Modifiers::NONE, repeat: true });
     assert!(!current.cancel.load(Ordering::Acquire));
     drop(current); // A failed spawn never gets a delivery callback.
+    f.wakes.try_recv().unwrap();
     assert!(f.view().replay.is_none());
     assert!(f.wakes.try_recv().is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn replay_publishes_both_edges_while_idle_without_a_key_tap() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use crate::engine::Replay;
+
+    for outcome in [Some("Pasted"), Some("Cancelled"), Some("Failed"), None] {
+        let mut f = Fixture::new();
+        let shared = f.runner.shared.clone();
+        let snapshot = || shared.snapshot(shared.version.load(Ordering::SeqCst), false);
+        let before = snapshot();
+        assert!(!before.replaying);
+        let replay = Replay::register(shared.clone());
+        f.wakes.try_recv().unwrap();
+        let active = snapshot();
+        assert!(active.replaying && !active.key_tap_active);
+        assert_eq!(active.phase, "idle");
+        assert_eq!(active.version, before.version + 1);
+
+        if outcome == Some("Cancelled") {
+            f.runner.handle(Command::Cancel(Instant::now()));
+            assert!(replay.cancel.load(Ordering::Acquire));
+        }
+        if let Some(message) = outcome {
+            replay.finish(Some(message));
+            drop(replay);
+        } else {
+            assert!(
+                catch_unwind(AssertUnwindSafe(move || {
+                    let _guard = replay;
+                    panic!("delivery failed before callback");
+                }))
+                .is_err()
+            );
+        }
+        assert_eq!(f.wakes.try_iter().count(), 1);
+        let after = snapshot();
+        assert_eq!(after.version, active.version + 1);
+        assert_eq!(after.phase, "idle");
+        assert!(!after.replaying);
+        assert_eq!(after.message.as_deref(), outcome);
+    }
 }

@@ -200,13 +200,55 @@ impl Shared {
     }
 
     fn update_view(&self, f: impl FnOnce(&mut View)) {
+        self.update_view_if(|view| {
+            f(view);
+            true
+        });
+    }
+
+    fn update_view_if(&self, f: impl FnOnce(&mut View) -> bool) {
         {
             let mut view = lock(&self.view);
-            f(&mut view);
+            if !f(&mut view) {
+                return;
+            }
             self.bump();
         }
         if let Some(wake) = self.wake.get() {
             wake();
+        }
+    }
+
+    fn snapshot(&self, version: u64, key_tap_active: bool) -> Snapshot {
+        let view = lock(&self.view).clone();
+        let data = lock(&self.data);
+        let meter = view.meter(&self.levels);
+        Snapshot {
+            version,
+            phase: view.phase.as_str(),
+            #[cfg(target_os = "macos")]
+            replaying: view.replay.is_some(),
+            #[cfg(windows)]
+            replaying: false,
+            elapsed_ms: meter.elapsed_ms,
+            rms_dbfs: meter.rms_dbfs,
+            peak_dbfs: meter.peak_dbfs,
+            live: view.live,
+            live_text: meter.live_text,
+            capturing_hotkey: view.capturing_hotkey,
+            monitoring: view.monitoring,
+            device: view.device,
+            error: view.error,
+            message: view.message,
+            hotkey_label: data.settings.hotkey.label(),
+            key_tap_active,
+            hud_position: data.settings.hud_position,
+            latest: data.history.entries.first().cloned(),
+            history_count: data.history.entries.len(),
+            total_cost_usd: data.history.total_cost(),
+            vocabulary_active: data.vocabulary.entries.iter().filter(|e| e.enabled).count(),
+            vocabulary_total: data.vocabulary.entries.len(),
+            file: view.file,
         }
     }
 
@@ -383,6 +425,8 @@ impl View {
 pub struct Snapshot {
     pub version: u64,
     pub phase: &'static str,
+    /// A cancellable Paste Last delivery, independent of the dictation phase.
+    pub replaying: bool,
     pub elapsed_ms: u64,
     pub rms_dbfs: f32,
     pub peak_dbfs: f32,
@@ -424,20 +468,25 @@ struct Replay {
 impl Replay {
     fn register(shared: Arc<Shared>) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut view = lock(&shared.view);
-        if let Some((_, previous)) = view.replay.replace((Instant::now(), cancel.clone())) {
-            previous.store(true, Ordering::Release);
-        }
-        drop(view);
+        shared.update_view(|view| {
+            if let Some((_, previous)) = view.replay.replace((Instant::now(), cancel.clone())) {
+                previous.store(true, Ordering::Release);
+            }
+        });
         Self { shared, cancel }
     }
 
-    fn clear(&self, view: &mut View) -> bool {
-        if view.replay.as_ref().is_some_and(|(_, token)| Arc::ptr_eq(token, &self.cancel)) {
+    fn finish(&self, message: Option<&str>) {
+        self.shared.update_view_if(|view| {
+            if !view.replay.as_ref().is_some_and(|(_, token)| Arc::ptr_eq(token, &self.cancel)) {
+                return false;
+            }
             view.replay = None;
-            return true;
-        }
-        false
+            if let Some(message) = message {
+                view.message = Some(message.into());
+            }
+            true
+        });
     }
 }
 
@@ -445,7 +494,7 @@ impl Replay {
 impl Drop for Replay {
     fn drop(&mut self) {
         // Covers a failed spawn or unwind before the delivery callback.
-        self.clear(&mut lock(&self.shared.view));
+        self.finish(None);
     }
 }
 
@@ -553,33 +602,7 @@ impl Engine {
     pub fn snapshot(&self) -> Snapshot {
         // Read the version first. A concurrent edit may cause one extra
         // refresh, never a stale view tagged with a newer version.
-        let version = self.version();
-        let view = lock(&self.shared.view).clone();
-        let data = lock(&self.shared.data);
-        let meter = view.meter(&self.shared.levels);
-        Snapshot {
-            version,
-            phase: view.phase.as_str(),
-            elapsed_ms: meter.elapsed_ms,
-            rms_dbfs: meter.rms_dbfs,
-            peak_dbfs: meter.peak_dbfs,
-            live: view.live,
-            live_text: meter.live_text,
-            capturing_hotkey: view.capturing_hotkey,
-            monitoring: view.monitoring,
-            device: view.device,
-            error: view.error,
-            message: view.message,
-            hotkey_label: data.settings.hotkey.label(),
-            key_tap_active: self.key_tap_active(),
-            hud_position: data.settings.hud_position,
-            latest: data.history.entries.first().cloned(),
-            history_count: data.history.entries.len(),
-            total_cost_usd: data.history.total_cost(),
-            vocabulary_active: data.vocabulary.entries.iter().filter(|e| e.enabled).count(),
-            vocabulary_total: data.vocabulary.entries.len(),
-            file: view.file,
-        }
+        self.shared.snapshot(self.version(), self.key_tap_active())
     }
 
     /// Starts recording (as the hotkey would).
@@ -683,14 +706,11 @@ impl Engine {
                     };
                     #[cfg(windows)]
                     let message = paste::last_message(outcome);
-                    shared.update_view(|v| {
-                        // Disarm at delivery, before a delayed clipboard restore.
-                        #[cfg(target_os = "macos")]
-                        if !replay.clear(v) {
-                            return;
-                        }
-                        v.message = Some(message.into());
-                    });
+                    // Disarm at delivery, before a delayed clipboard restore.
+                    #[cfg(target_os = "macos")]
+                    replay.finish(Some(message));
+                    #[cfg(windows)]
+                    shared.update_view(|v| v.message = Some(message.into()));
                 };
                 #[cfg(target_os = "macos")]
                 paste::deliver_cancellable(&text, true, settings.restore_clipboard, &replay.cancel, done);

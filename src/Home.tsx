@@ -8,7 +8,7 @@ import { wave } from "./Hud";
 import { barOpacity, PANEL_BARS, panelBarHeight } from "./hudLayout";
 import { ICONS } from "./icons";
 import { IS_WINDOWS } from "./platformText";
-import { attempt, copyText, isBusy, page, phaseTitle, prefs, status, version } from "./state";
+import { attempt, canCancel, copyText, isBusy, page, phaseTitle, prefs, status, version } from "./state";
 import { Badge, Btn, Card, Dot, Eyebrow, Heading, Icon, Keycap, Stat } from "./ui";
 import { PermissionsCard, permissionsMissing } from "./widgets";
 
@@ -117,7 +117,7 @@ function Hero() {
             disabled={phase() === "transcribing" || phase() === "pasting"}
             onPress={() => GemVoice.toggleDictation()}
           />
-          {isBusy(phase()) ? (
+          {canCancel() ? (
             <Btn label="Cancel" tone="outline" large onPress={() => GemVoice.cancelDictation()} />
           ) : (
             <Btn label="Transcribe a file" tone="outline" large onPress={() => page.set("file")} />
