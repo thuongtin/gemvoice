@@ -472,10 +472,10 @@ fn pasting(f: &mut Fixture) -> u64 {
 fn a_refused_insertion_shows_a_notice_and_a_cancel_or_insert_goes_idle() {
     let mut f = Fixture::new();
     let session = pasting(&mut f);
-    f.runner.pasted(session, PasteOutcome::Unsupported);
+    f.runner.pasted(session, PasteOutcome::ReadOnly);
     let view = f.view();
     assert_eq!(view.phase, Phase::Error, "the HUD shows refusals");
-    assert_eq!(view.error.as_deref(), Some(paste::message(PasteOutcome::Unsupported)));
+    assert_eq!(view.error.as_deref(), Some(paste::message(PasteOutcome::ReadOnly)));
     assert!(f.runner.error_at.is_some(), "held, then idle");
     f.runner.handle(Command::Cancel(Instant::now()));
     assert_eq!(f.view().phase, Phase::Idle, "Escape dismisses the notice");
@@ -499,7 +499,7 @@ fn a_late_delivery_result_never_touches_the_next_session() {
     let old = pasting(&mut f);
     f.runner.pasted(old, PasteOutcome::Pasted);
     let new = pasting(&mut f);
-    for outcome in [PasteOutcome::Cancelled, PasteOutcome::Unsupported, PasteOutcome::Pasted] {
+    for outcome in [PasteOutcome::Cancelled, PasteOutcome::ReadOnly, PasteOutcome::Pasted] {
         f.runner.pasted(old, outcome);
         assert_eq!(f.view().phase, Phase::Idle, "{outcome:?}");
         assert_eq!(f.runner.machine.phase(), Phase::Pasting, "{outcome:?}");

@@ -2,8 +2,8 @@
 //! delivery into Edge app mode with a disposable profile. Edge reports its
 //! field values and input, keydown and paste counts in the window title.
 //! The cold Edge case goes straight from the first capture to arming.
-//! Separate cases require an identified, stable field before arming.
-//! A successful paste must change the sequence twice and restore all bytes.
+//! With a complete snapshot, a paste changes the sequence twice and restores all bytes.
+//! Without a snapshot, pasting leaves the transient clipboard item in place.
 //! Refusals must leave field state, events, bytes and sequence untouched.
 //!
 //! Run on a disposable Windows desktop: gemvoice-win-clipboard --out <dir>
@@ -40,10 +40,9 @@ mod windows_main {
 
     const EDGE: &str = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
 
-    use super::receipt::{SAMPLE, page_state, pasted_once, sequence_ok};
+    use super::receipt::{SAMPLE, no_restore_sequence_ok, page_state, pasted_once, sequence_ok};
 
     /// Synthetic values are escaped so even delimiters survive the title.
-    /// Readonly and button cases use real DOM controls, not probe overrides.
     const PAGE: &str = r##"<!doctype html><meta charset="utf-8"><title>GVT|load</title>
 <body style="font:16px sans-serif">
 <input id="a" style="width:90%"><br><textarea id="b" style="width:90%"></textarea>
@@ -196,7 +195,9 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
 
     fn deliver(case: Scenario, target: focus::Target) -> (PasteOutcome, u32) {
         paste::arm(Some(target));
-        std::thread::sleep(Duration::from_millis(500));
+        if case != Scenario::Cold {
+            std::thread::sleep(Duration::from_millis(500));
+        }
         if case == Scenario::Cancelled && !paste::cancel() {
             paste::disarm();
             return (PasteOutcome::Failed, 0);
@@ -218,8 +219,6 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
         Cold,
         Identified,
         HistoryOnly,
-        ReadOnly,
-        Button,
         Shell,
         Cancelled,
         Unpreservable,
@@ -228,37 +227,16 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
     impl Scenario {
         fn accepts(self, outcome: PasteOutcome) -> bool {
             match self {
-                // A cold UIA tree can change while the first field settles.
-                Self::Cold => {
-                    matches!(outcome, PasteOutcome::Pasted | PasteOutcome::TargetChanged | PasteOutcome::Unsupported)
-                }
-                Self::Identified => outcome == PasteOutcome::Pasted,
+                Self::Cold | Self::Identified | Self::Unpreservable => outcome == PasteOutcome::Pasted,
                 Self::HistoryOnly => outcome == PasteOutcome::Kept,
-                Self::ReadOnly => outcome == PasteOutcome::ReadOnly,
-                Self::Button => outcome == PasteOutcome::Unsupported,
                 Self::Shell => outcome == PasteOutcome::Shell,
                 Self::Cancelled => outcome == PasteOutcome::Cancelled,
-                Self::Unpreservable => outcome == PasteOutcome::ClipboardUnsafe,
             }
         }
     }
 
     fn capture(window: HWND) -> Option<focus::Target> {
         focus::capture().filter(|target| target.window == window as isize)
-    }
-
-    fn wait_for_identified(window: HWND) -> Option<focus::Target> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut previous = None;
-        while Instant::now() < deadline {
-            let now = capture(window).filter(|target| focus::identified_field(*target));
-            if now.is_some() && now == previous {
-                return now;
-            }
-            previous = now;
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        None
     }
 
     fn check_case(run: &mut Run, window: HWND, field: &str, case: Scenario) {
@@ -285,10 +263,7 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
             run.case(&label, false, json!({"error":"invalid field or clipboard fixture"}));
             return;
         }
-        // No identity probe before the cold capture. Every other case
-        // requires a real stable non-root UIA identity, even refusals.
-        let target = if case == Scenario::Cold { capture(window) } else { wait_for_identified(window) };
-        let Some(target) = target else {
+        let Some(target) = capture(window) else {
             run.case(&label, false, json!({ "error": "required target capture missing" }));
             return;
         };
@@ -299,16 +274,22 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
         let end = page_state(&final_title);
         let pasted = outcome == PasteOutcome::Pasted;
         let page_ok = end.is_some_and(|state| if pasted { pasted_once(&state, field) } else { state == start });
-        // SAFETY: no arguments; do not query UIA again to check foreground.
+        // SAFETY: no arguments.
         let foreground_same = unsafe { GetForegroundWindow() } == window;
         let after = clipboard::read_snapshot().ok();
-        let marks_ok = sequence_ok(pasted, sequence, offered, restored, clipboard::sequence());
+        let final_mark = clipboard::sequence();
+        let snapshot_skipped = case == Scenario::Unpreservable;
+        let marks_ok = if snapshot_skipped {
+            no_restore_sequence_ok(sequence, offered, restored, final_mark)
+        } else {
+            sequence_ok(pasted, sequence, offered, restored, final_mark)
+        };
         let bytes_same = before == after;
         run.case(
             &label,
-            case.accepts(outcome) && foreground_same && page_ok && marks_ok && bytes_same,
+            case.accepts(outcome) && foreground_same && page_ok && marks_ok && (snapshot_skipped || bytes_same),
             json!({
-                "outcome": outcome, "initial_element_present": target.element.is_some(),
+                "outcome": outcome,
                 "foreground_same": foreground_same, "field_and_events_ok": page_ok,
                 "clipboard_sequence_ok": marks_ok, "clipboard_bytes_same": bytes_same,
                 "shell_class_fixture":case == Scenario::Shell,
@@ -369,8 +350,6 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
             (Scenario::Identified, "b"),
             (Scenario::Identified, "c"),
             (Scenario::HistoryOnly, "a"),
-            (Scenario::ReadOnly, "d"),
-            (Scenario::Button, "e"),
             (Scenario::Shell, "a"),
             (Scenario::Cancelled, "b"),
             (Scenario::Unpreservable, "c"),
@@ -413,19 +392,12 @@ window.addEventListener("load", () => { document.getElementById(f).focus(); show
         use super::*;
 
         #[test]
-        fn stable_fields_must_paste_and_refusals_cannot_pass_as_success() {
-            assert!(Scenario::Cold.accepts(PasteOutcome::TargetChanged));
-            assert!(!Scenario::Identified.accepts(PasteOutcome::TargetChanged));
-            assert!(!Scenario::Identified.accepts(PasteOutcome::Unsupported));
-            assert!(Scenario::Identified.accepts(PasteOutcome::Pasted));
-            for case in [
-                Scenario::HistoryOnly,
-                Scenario::ReadOnly,
-                Scenario::Button,
-                Scenario::Cancelled,
-                Scenario::Shell,
-                Scenario::Unpreservable,
-            ] {
+        fn edge_paste_cases_require_an_accepted_chord() {
+            for case in [Scenario::Cold, Scenario::Identified, Scenario::Unpreservable] {
+                assert!(case.accepts(PasteOutcome::Pasted));
+                assert!(!case.accepts(PasteOutcome::ChordRefused));
+            }
+            for case in [Scenario::HistoryOnly, Scenario::Cancelled, Scenario::Shell] {
                 assert!(!case.accepts(PasteOutcome::Pasted));
                 assert!(!case.accepts(PasteOutcome::Copied));
             }
@@ -498,6 +470,10 @@ mod receipt {
             }
     }
 
+    pub(super) fn no_restore_sequence_ok(before: u32, offered: u32, restored: u32, final_mark: u32) -> bool {
+        before != 0 && offered != 0 && before != offered && offered == restored && restored == final_mark
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -510,7 +486,7 @@ mod receipt {
             }
         }
         #[test]
-        fn button_refusal_detects_a_chord_even_if_no_value_changes() {
+        fn a_chord_without_insertion_is_not_paste_evidence() {
             let initial = page_state("GVT|e||||||0|0|0|0|e|END").unwrap();
             let injected = page_state("GVT|e||||||4|0|0|1|e|END").unwrap();
             assert_eq!(initial.focus, "e");
@@ -530,6 +506,9 @@ mod receipt {
             assert!(!pasted_once(&state, "b"));
             assert!(page_state("GVT|b||||0|b").is_none());
             assert!(sequence_ok(true, 1, 2, 3, 3));
+            assert!(no_restore_sequence_ok(1, 2, 2, 2));
+            assert!(!no_restore_sequence_ok(1, 2, 3, 3));
+            assert!(!no_restore_sequence_ok(1, 1, 1, 1));
             assert!(!sequence_ok(true, 1, 2, 2, 2));
             assert!(!sequence_ok(true, 1, 2, 3, 4));
             assert!(sequence_ok(false, 1, 1, 1, 1));

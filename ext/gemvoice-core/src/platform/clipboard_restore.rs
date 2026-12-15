@@ -88,58 +88,75 @@ mod tests {
     }
 }
 
-/// Only the writer closure may mutate the native board. A matching mark
-/// already has an original snapshot; otherwise require a complete save.
 #[cfg(any(windows, test))]
-pub(super) fn with_preserved<S, E, T>(
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SnapshotOutcome<E> {
+    Inherited,
+    Saved,
+    Skipped(Option<E>),
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn resolve_snapshot<S, E>(
     owns: bool,
     save: impl FnOnce() -> Result<(S, usize), E>,
-    write: impl FnOnce(Option<S>) -> T,
-) -> Result<T, Option<E>> {
+) -> (Option<S>, SnapshotOutcome<E>) {
     if owns {
-        return Ok(write(None));
+        return (None, SnapshotOutcome::Inherited);
     }
-    let (snapshot, missing) = save().map_err(Some)?;
-    if missing != 0 {
-        return Err(None);
+    match save() {
+        Ok((snapshot, 0)) => (Some(snapshot), SnapshotOutcome::Saved),
+        Ok(_) => (None, SnapshotOutcome::Skipped(None)),
+        Err(err) => (None, SnapshotOutcome::Skipped(Some(err))),
     }
-    Ok(write(Some(snapshot)))
 }
 
 #[cfg(test)]
 mod preservation_tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
-    fn failed_or_incomplete_snapshot_leaves_bytes_and_sequence_untouched() {
-        for save in [Err("too_large"), Err("unsupported"), Err("unreadable"), Ok(("partial", 1))] {
-            let mut board = (17, b"original".to_vec());
-            let original = board.clone();
-            let result = with_preserved(
-                false,
-                || save,
-                |_| {
-                    board.0 += 1;
-                    board.1 = b"temporary".to_vec();
-                },
-            );
-            assert!(result.is_err());
-            assert_eq!(board, original);
+    fn an_unreadable_clipboard_still_pastes_and_restores_nothing() {
+        for failed in [Err("too_large"), Err("unreadable"), Ok(("partial", 1))] {
+            let mut state = ClipboardRestore::new();
+            let old = state.publish(0, 1, Some("original"));
+            let (saved, outcome) = resolve_snapshot(state.owns(17), || failed);
+            assert_eq!(outcome, SnapshotOutcome::Skipped(failed.err()));
+            let new = state.publish(17, 18, saved);
+            assert!(!state.owns(18));
+            assert_eq!(state.finish(old, 18), Decision::Superseded);
+            assert_eq!(state.finish(new, 18), Decision::Superseded);
         }
     }
 
-    #[test]
-    fn adjacent_paste_reuses_only_a_matching_original() {
-        let mut state = ClipboardRestore::new();
-        state.publish(3, 4, Some("original"));
-        let inherited = with_preserved(
-            state.owns(4),
-            || -> Result<(&str, usize), ()> { panic!("must not resnapshot") },
-            |saved| saved,
-        );
-        assert_eq!(inherited, Ok(None));
-        let changed = with_preserved(state.owns(5), || Err::<(&str, usize), _>("unsupported"), |_| panic!("no write"));
-        assert_eq!(changed, Err(Some("unsupported")));
-        assert_eq!(with_preserved(false, || Ok::<_, ()>(("new", 0)), |saved| saved), Ok(Some("new")));
+    proptest! {
+        #[test]
+        fn snapshot_choice_controls_restore(owns: bool, missing in 0..4usize, fails: bool, value: u32) {
+            let mut state = ClipboardRestore::new();
+            let old = state.publish(0, 1, Some(value));
+            let before = if owns { 1 } else { 2 };
+            let (saved, outcome) = resolve_snapshot(state.owns(before), || {
+                assert!(!owns, "must not resnapshot");
+                if fails { Err("unreadable") } else { Ok((value, missing)) }
+            });
+            let expected = if owns {
+                SnapshotOutcome::Inherited
+            } else if fails {
+                SnapshotOutcome::Skipped(Some("unreadable"))
+            } else if missing != 0 {
+                SnapshotOutcome::Skipped(None)
+            } else {
+                SnapshotOutcome::Saved
+            };
+            prop_assert_eq!(outcome, expected);
+            let mark = 3;
+            let new = state.publish(before, mark, saved);
+            prop_assert_eq!(state.finish(old, mark), Decision::Superseded);
+            let restores = owns || (!fails && missing == 0);
+            prop_assert_eq!(state.owns(mark), restores);
+            prop_assert_eq!(state.finish(new, mark),
+                if restores { Decision::Restore(value) } else { Decision::Superseded });
+        }
     }
 }

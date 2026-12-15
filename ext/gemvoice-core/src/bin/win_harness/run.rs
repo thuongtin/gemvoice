@@ -65,15 +65,15 @@ enum Kind {
     EscWhilePasting,
     /// Escape after the session ended: the text stays, nothing else changes.
     EscAfterDone,
-    TargetChanged,
+    FocusMoved,
     FocusLost,
     Silence,
     NetworkError,
 }
 
 impl Kind {
-    fn expected_inserts(self) -> usize {
-        usize::from(matches!(self, Kind::Normal | Kind::EscAfterDone))
+    fn expected_inserts(self) -> (usize, usize) {
+        (usize::from(matches!(self, Kind::Normal | Kind::EscAfterDone)), usize::from(self == Kind::FocusMoved))
     }
 
     fn parse(name: &str) -> Option<Kind> {
@@ -213,7 +213,7 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
             std::thread::sleep(Duration::from_millis(500));
             tap(keys::VK_ESCAPE);
         }
-        Kind::TargetChanged => {
+        Kind::FocusMoved => {
             std::thread::sleep(Duration::from_millis(500));
             focus::pin(Some(Some(ui.edit_b)));
         }
@@ -266,13 +266,13 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
     let inserted_a = count(&Ui::text(target_a)).saturating_sub(a0);
     let inserted_b = count(&Ui::text(ui.edit_b)).saturating_sub(b0);
     let requests = mock.requests() - r0;
-    let expected = kind.expected_inserts();
+    let (expected_a, expected_b) = kind.expected_inserts();
     let hud_ok = hud.is_some_and(|(ms, kept)| ms <= HUD_MAX_MS && kept);
     let requests_ok = match kind {
         Kind::Silence | Kind::EscWhileRecording => requests == 0,
         Kind::Normal
         | Kind::Refused
-        | Kind::TargetChanged
+        | Kind::FocusMoved
         | Kind::FocusLost
         | Kind::EscWhileTranscribing
         | Kind::EscWhilePasting
@@ -282,8 +282,7 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
     let pass = hud_ok
         && streams_while_recording <= 1
         && streams_after == 0
-        && inserted_a == expected
-        && inserted_b == 0
+        && (inserted_a, inserted_b) == (expected_a, expected_b)
         && requests_ok
         && (kind != Kind::Refused || notice.is_some())
         && snapshot.phase == "idle";
@@ -299,7 +298,7 @@ fn run_cycle(n: usize, kind: Kind, ui: &Ui, mock: &Mock, shots: Option<&Path>) -
         streams_after,
         inserted_a,
         inserted_b,
-        expected,
+        expected: expected_a + expected_b,
         requests,
         release_to_idle_ms,
         final_phase: snapshot.phase.to_owned(),
@@ -322,7 +321,10 @@ impl Cycle {
             streams_after: 0,
             inserted_a: 0,
             inserted_b: 0,
-            expected: kind.expected_inserts(),
+            expected: {
+                let (a, b) = kind.expected_inserts();
+                a + b
+            },
             requests: 0,
             release_to_idle_ms: 0.0,
             final_phase: "skipped".into(),
@@ -440,7 +442,7 @@ pub fn main() -> ExitCode {
         _ if chosen.is_some() => chosen.as_ref().map_or(Kind::Normal, |c| c[n - 1]),
         6 => Kind::EscWhileRecording,
         7 => Kind::EscWhileTranscribing,
-        8 if !foreground => Kind::TargetChanged,
+        8 if !foreground => Kind::FocusMoved,
         9 if !foreground => Kind::FocusLost,
         _ => Kind::Normal,
     };
@@ -449,13 +451,14 @@ pub fn main() -> ExitCode {
         let kind = plan(n);
         let cycle = run_cycle(n, kind, &ui, &mock, (n == 1).then_some(out.as_path()));
         println!(
-            "cycle {:>2} {:<22} hud {:>6} ms  inserted A {} B {} (want {})  requests {}  streams after {}  -> {}",
+            "cycle {:>2} {:<22} hud {:>6} ms  inserted A {} B {} (want A {} B {})  requests {}  streams after {}  -> {}",
             cycle.n,
             format!("{:?}", cycle.kind),
             cycle.hud_ms.map_or("-".into(), |ms| format!("{ms:.1}")),
             cycle.inserted_a,
             cycle.inserted_b,
-            cycle.expected,
+            kind.expected_inserts().0,
+            kind.expected_inserts().1,
             cycle.requests,
             cycle.streams_after,
             if cycle.pass { "PASS" } else { "FAIL" }
@@ -489,7 +492,13 @@ pub fn main() -> ExitCode {
     let p = |q: f64| sorted.get(((sorted.len() as f64 - 1.0) * q).round() as usize).copied();
     let normal_inserts: usize = results.iter().filter(|c| c.kind == Kind::Normal).map(|c| c.inserted_a).sum();
     let normal_cycles = results.iter().filter(|c| c.kind == Kind::Normal).count();
-    let duplicates = results.iter().filter(|c| c.inserted_a > c.expected || c.inserted_b > 0).count();
+    let duplicates = results
+        .iter()
+        .filter(|c| {
+            let (a, b) = c.kind.expected_inserts();
+            c.inserted_a > a || c.inserted_b > b
+        })
+        .count();
     let checks = [
         ("hook installed", hook_installed),
         ("HUD styles never activate", ui.hud_never_activates()),

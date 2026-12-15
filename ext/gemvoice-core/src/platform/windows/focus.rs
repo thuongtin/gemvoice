@@ -1,10 +1,6 @@
-//! The insertion target on Windows: the foreground window, its process and
-//! its focused control (and the UI Automation element inside it), captured
-//! when a dictation starts and compared again right before the text goes in.
-//! A different (or missing) target means the user moved on, so nothing is
-//! inserted (fail-closed, like the macOS state machine). A classic Edit or
-//! RichEdit control gets `EM_REPLACESEL` at its own handle; other fields need
-//! another identity check before a clipboard chord. Read-only and higher-integrity targets are never written.
+//! Windows foreground capture and delivery-time target checks.
+
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -13,11 +9,11 @@ use windows_sys::Win32::Security::{
     TokenIntegrityLevel,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IsWindow,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
 };
 
 /// A window and the control in it that has the keyboard focus (window
@@ -28,9 +24,6 @@ pub struct Target {
     /// The process of the foreground window.
     pub pid: u32,
     pub control: isize,
-    /// The UI Automation identity of the focused element (a hash of its
-    /// runtime id), an extra check that the field is still the same one.
-    pub element: Option<u64>,
     /// Set by the test harness instead of read from the foreground.
     pub pinned: bool,
 }
@@ -42,7 +35,7 @@ pub struct Probe {
     /// The control takes a write bound to it (`EM_REPLACESEL`): a classic
     /// Edit or RichEdit control, or the harness's pinned one.
     pub bound: bool,
-    /// The control or the focused element is read-only.
+    /// The classic control is read-only.
     pub read_only: bool,
     /// Its process runs at a higher integrity level than GemVoice, so
     /// Windows would drop the typed keys without telling.
@@ -53,46 +46,26 @@ pub struct Probe {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
-    /// Insert into this target (the one captured at the start).
     Insert(Target),
-    /// No target was captured, or none has the focus now.
     NoTarget,
-    /// The focus moved to another window or control.
-    TargetChanged,
-    /// The captured window was closed.
-    TargetGone,
-    /// The focused control does not take typing.
     ReadOnly,
-    /// The target runs as administrator; typing would be dropped.
     Elevated,
-    /// The field takes no write bound to it (a web page, an app that draws
-    /// its own text boxes).
-    Unsupported,
+    Clipboard(Target),
 }
 
-/// Decides whether the transcript may go into `armed` (captured at the
-/// start) given the target that has the focus now.
-pub fn decide(armed: Option<Target>, current: Option<Target>, probe: impl Fn(&Target) -> Probe) -> Decision {
-    let Some(armed) = armed else {
-        return Decision::NoTarget;
-    };
-    let found = probe(&armed);
+pub fn decide(current: Option<Target>, probe: impl Fn(&Target) -> Probe) -> Decision {
+    let Some(target) = current else { return Decision::NoTarget };
+    let found = probe(&target);
     if !found.alive {
-        return Decision::TargetGone;
-    }
-    let Some(current) = current else {
-        return Decision::NoTarget;
-    };
-    if armed != current {
-        Decision::TargetChanged
+        Decision::NoTarget
     } else if found.elevated {
         Decision::Elevated
     } else if found.read_only {
         Decision::ReadOnly
-    } else if !found.bound {
-        Decision::Unsupported
+    } else if found.bound {
+        Decision::Insert(target)
     } else {
-        Decision::Insert(armed)
+        Decision::Clipboard(target)
     }
 }
 
@@ -190,34 +163,80 @@ pub(super) fn application(pid: u32) -> Option<String> {
     Some(path.rsplit('\\').next()?.to_ascii_lowercase())
 }
 
-/// Recheck foreground handles after potentially slow UI Automation calls.
-pub(super) fn foreground_thread(t: &Target) -> Option<u32> {
+pub(super) fn is_shell_target(target: &Target) -> bool {
+    !target.pinned && shell_class(target.window, target.pid, &class_name(target.control))
+}
+
+fn shell_class(window: isize, pid: u32, control: &str) -> bool {
+    let class = class_name(window);
+    super::paste_target::is_shell_class(&class)
+        && super::paste_target::is_shell_target(&class, &application(pid).unwrap_or_default(), control)
+}
+
+fn is_shell_window(window: isize) -> bool {
+    shell_class(window, window_identity(window).1, "")
+}
+
+fn window_identity(window: isize) -> (u32, u32) {
     let mut pid = 0;
-    let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-    // SAFETY: these queries take handles and valid local out pointers.
-    unsafe {
-        let window = GetForegroundWindow();
-        let thread = GetWindowThreadProcessId(window, &mut pid);
-        if thread == 0 || window as isize != t.window || pid != t.pid || GetGUIThreadInfo(thread, &mut info) == 0 {
-            return None;
+    // SAFETY: an invalid window yields zero and the out pointer is valid.
+    let thread = unsafe { GetWindowThreadProcessId(window as _, &mut pid) };
+    (thread, pid)
+}
+
+pub(super) fn bring_to_front(target: Target, cancelled: impl Fn() -> bool) -> bool {
+    if target.pinned || target.window == 0 || cancelled() {
+        return false;
+    }
+    let window = target.window as _;
+    // SAFETY: these queries accept a stale handle.
+    if unsafe { IsWindow(window) == 0 || IsWindowVisible(window) == 0 || IsIconic(window) != 0 } {
+        return false;
+    }
+    let (thread, pid) = window_identity(target.window);
+    // SAFETY: GetCurrentProcessId takes no arguments.
+    if thread == 0
+        || pid != target.pid
+        || pid == unsafe { GetCurrentProcessId() }
+        || is_shell_window(target.window)
+        || cancelled()
+    {
+        return false;
+    }
+    // SAFETY: the candidate was checked above. Windows may refuse activation.
+    unsafe { SetForegroundWindow(window) };
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        if cancelled() {
+            return false;
         }
-        (info.hwndFocus as isize == t.control).then_some(thread)
+        // SAFETY: GetForegroundWindow takes no arguments.
+        if unsafe { GetForegroundWindow() } == window && window_identity(target.window).1 == target.pid {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
     }
 }
 
-/// Require positive evidence on the armed UIA element, not merely a
-/// missing read-only flag on an arbitrary focusable control.
-pub(super) fn clipboard_access(target: &Target, canvas: bool) -> super::paste_target::Access {
-    target
-        .element
-        .and_then(super::uia::focused_input)
-        .map_or(super::paste_target::Access::Unsupported, |input| input.access(canvas))
+/// Resolve the keyboard layout thread and app only for the checked foreground.
+pub(super) fn foreground_info(target: &Target) -> Option<(u32, String)> {
+    if target.pinned {
+        return None;
+    }
+    let app = application(target.pid).unwrap_or_default();
+    let (thread, pid) = window_identity(target.window);
+    (thread != 0 && pid == target.pid && capture().as_ref() == Some(target)).then_some((thread, app))
 }
 
 /// What Windows says about `target` now.
 pub fn probe(target: &Target) -> Probe {
     // SAFETY: IsWindow accepts any value and only checks it.
-    let alive = unsafe { IsWindow(target.control as _) != 0 };
+    let alive = unsafe { IsWindow(target.window as _) != 0 && IsWindow(target.control as _) != 0 }
+        && (target.pinned || window_identity(target.window).1 == target.pid);
     if !alive || target.pinned {
         return Probe { alive, bound: alive, ..Probe::default() };
     }
@@ -227,7 +246,7 @@ pub fn probe(target: &Target) -> Probe {
     Probe {
         alive,
         bound,
-        read_only: style & ES_READONLY != 0 || super::uia::focused_read_only(),
+        read_only: style & ES_READONLY != 0,
         elevated: elevated(target.window) || (target.control != target.window && elevated(target.control)),
     }
 }
@@ -251,8 +270,7 @@ pub fn pin(control: Option<Option<isize>>) {
 #[cfg(feature = "test-hooks")]
 fn pinned() -> Option<Option<Target>> {
     let pinned = *pin::PINNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    pinned
-        .map(|control| control.map(|control| Target { window: control, pid: 0, control, element: None, pinned: true }))
+    pinned.map(|control| control.map(|control| Target { window: control, pid: 0, control, pinned: true }))
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -270,28 +288,17 @@ pub fn capture() -> Option<Target> {
     if window.is_null() {
         return None;
     }
-    let mut pid = 0u32;
-    // SAFETY: `window` is a window handle; `pid` is a valid out pointer.
-    let thread = unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    let (thread, pid) = window_identity(window as isize);
+    if thread == 0 {
+        return None;
+    }
     // SAFETY: an all-zero GUITHREADINFO is valid once cbSize is set.
     let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<GUITHREADINFO>() as u32;
     // SAFETY: `info` is a valid, sized out structure.
-    let ok = thread != 0 && unsafe { GetGUIThreadInfo(thread, &mut info) } != 0;
+    let ok = unsafe { GetGUIThreadInfo(thread, &mut info) } != 0;
     let control = if ok && !info.hwndFocus.is_null() { info.hwndFocus } else { window };
-    Some(Target {
-        window: window as isize,
-        pid,
-        control: control as isize,
-        element: super::uia::focused_element(),
-        pinned: false,
-    })
-}
-
-/// Whether a harness capture identifies a non-root field on the current target.
-#[cfg(feature = "test-hooks")]
-pub fn identified_field(target: Target) -> bool {
-    target.element.is_some() && !super::uia::focused_is_root(target.control) && capture() == Some(target)
+    Some(Target { window: window as isize, pid, control: control as isize, pinned: false })
 }
 
 #[cfg(test)]
@@ -299,68 +306,21 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn target(window: isize, control: isize) -> Target {
-        Target { window, pid: 5, control, element: Some(9), pinned: false }
-    }
-
-    const FINE: Probe = Probe { alive: true, bound: true, read_only: false, elevated: false };
-    const WEB: Probe = Probe { bound: false, ..FINE };
-
-    fn classic(armed: Option<Target>, current: Option<Target>, probe: Probe) -> Decision {
-        decide(armed, current, |_| probe)
-    }
+    const TARGET: Target = Target { window: 1, pid: 5, control: 2, pinned: false };
+    const EDIT: Probe = Probe { alive: true, bound: true, read_only: false, elevated: false };
 
     #[test]
-    fn the_same_live_target_gets_the_text() {
-        let a = target(1, 2);
-        assert_eq!(classic(Some(a), Some(a), FINE), Decision::Insert(a));
-    }
-
-    #[test]
-    fn a_moved_lost_or_closed_target_gets_nothing() {
-        let a = target(1, 2);
-        assert_eq!(classic(Some(a), Some(target(1, 3)), FINE), Decision::TargetChanged, "another field, same window");
-        assert_eq!(classic(Some(a), Some(target(4, 2)), FINE), Decision::TargetChanged);
-        assert_eq!(classic(Some(a), None, FINE), Decision::NoTarget);
-        assert_eq!(classic(None, Some(a), FINE), Decision::NoTarget);
-        assert_eq!(classic(Some(a), Some(a), Probe::default()), Decision::TargetGone);
-        assert_eq!(classic(Some(a), None, Probe::default()), Decision::TargetGone, "closed, nothing focused");
-    }
-
-    #[test]
-    fn another_field_or_process_behind_the_same_handles_gets_nothing() {
-        let a = target(1, 2);
-        let b = Target { element: Some(10), ..a };
-        assert_eq!(classic(Some(a), Some(b), FINE), Decision::TargetChanged);
-        let unknown = Target { element: None, ..a };
-        assert_eq!(classic(Some(a), Some(unknown), FINE), Decision::TargetChanged, "no longer identifiable");
-        assert_eq!(classic(Some(unknown), Some(unknown), FINE), Decision::Insert(unknown));
-        let reused = Target { pid: 6, ..a };
-        assert_eq!(classic(Some(a), Some(reused), FINE), Decision::TargetChanged, "a reused handle");
-        let pinned = Target { element: None, pinned: true, ..a };
-        assert_eq!(classic(Some(pinned), Some(pinned), FINE), Decision::Insert(pinned));
-    }
-
-    #[test]
-    fn read_only_and_elevated_targets_get_nothing() {
-        let a = target(1, 2);
-        for (probe, expected) in [
-            (Probe { read_only: true, ..FINE }, Decision::ReadOnly),
-            (Probe { elevated: true, ..FINE }, Decision::Elevated),
-            (Probe { read_only: true, ..WEB }, Decision::ReadOnly),
-            (Probe { elevated: true, ..WEB }, Decision::Elevated),
+    fn delivery_uses_the_current_surface() {
+        assert_eq!(decide(None, |_| panic!("no target to probe")), Decision::NoTarget);
+        for (found, expected) in [
+            (Probe::default(), Decision::NoTarget),
+            (Probe { elevated: true, read_only: true, ..EDIT }, Decision::Elevated),
+            (Probe { read_only: true, ..EDIT }, Decision::ReadOnly),
+            (EDIT, Decision::Insert(TARGET)),
+            (Probe { bound: false, ..EDIT }, Decision::Clipboard(TARGET)),
         ] {
-            assert_eq!(classic(Some(a), Some(a), probe), expected);
+            assert_eq!(decide(Some(TARGET), |_| found), expected);
         }
-    }
-
-    #[test]
-    fn a_field_without_a_bound_write_is_unsupported() {
-        let a = target(1, 2);
-        assert_eq!(classic(Some(a), Some(a), WEB), Decision::Unsupported);
-        assert_eq!(classic(Some(a), Some(target(1, 3)), WEB), Decision::TargetChanged, "focus moved too");
-        assert_eq!(classic(Some(a), None, WEB), Decision::NoTarget);
-        assert_eq!(classic(Some(a), Some(a), Probe { alive: false, ..WEB }), Decision::TargetGone);
     }
 
     #[test]
@@ -382,22 +342,19 @@ mod tests {
 
     proptest! {
         #[test]
-        fn text_goes_only_to_the_captured_writable_target(
-            armed in proptest::option::of((0isize..4, 0isize..4, 5u32..7, proptest::option::of(0u64..3))),
-            current in proptest::option::of((0isize..4, 0isize..4, 5u32..7, proptest::option::of(0u64..3))),
-            alive in any::<bool>(),
-            bound in any::<bool>(),
-            read_only in any::<bool>(),
-            elevated in any::<bool>(),
+        fn only_a_live_non_elevated_writable_target_can_receive_text(
+            current in proptest::option::of(1isize..10),
+            alive: bool, bound: bool, read_only: bool, elevated: bool,
         ) {
-            let make = |(w, c, pid, e)| Target { element: e, pid, ..target(w, c) };
-            let (armed, current) = (armed.map(make), current.map(make));
-            let probe = Probe { alive, bound, read_only, elevated };
-            if let Decision::Insert(t) = decide(armed, current, |_| probe) {
-                prop_assert!(alive && !read_only && !elevated);
-                prop_assert!(bound);
-                prop_assert_eq!(Some(t), armed);
-                prop_assert_eq!(Some(t), current);
+            let current = current.map(|control| Target { control, ..TARGET });
+            let decision = decide(current, |_| Probe { alive, bound, read_only, elevated });
+            let destination = match decision {
+                Decision::Insert(target) | Decision::Clipboard(target) => Some(target),
+                _ => None,
+            };
+            prop_assert_eq!(destination, current.filter(|_| alive && !read_only && !elevated));
+            if destination.is_some() {
+                prop_assert_eq!(matches!(decision, Decision::Insert(_)), bound);
             }
         }
     }
