@@ -29,6 +29,12 @@ impl Fixture {
         Self { runner, commands, audio: Box::new(audio), wakes }
     }
 
+    fn save(&mut self, edit: Edit) -> Result<Settings, String> {
+        let (reply, saved) = mpsc::channel();
+        self.runner.handle(Command::SaveSettings(edit, reply));
+        saved.try_recv().unwrap()
+    }
+
     fn view(&self) -> View {
         lock(&self.runner.shared.view).clone()
     }
@@ -711,4 +717,52 @@ fn right_option_hold_cancels_on_click_and_toggle_acts_on_release() {
         f.key(up);
         assert_ne!(f.view().phase, Phase::Recording);
     }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn selecting_right_option_during_capture_keeps_the_first_press_for_dictation() {
+    let mut f = Fixture::new();
+    let temp = tempfile::tempdir().unwrap();
+    Arc::get_mut(&mut f.runner.shared).unwrap().store = Store::new(temp.path());
+    let right = crate::hotkey::Hotkey::right_option();
+    f.runner.handle(Command::CaptureHotkey(true));
+    assert!(f.view().capturing_hotkey);
+    f.save(Edit::Hotkey(right)).unwrap();
+    assert!(!f.view().capturing_hotkey);
+
+    f.key(KeyInput::MacFlags { code: 61, flags: 0x0008_0040 });
+    assert_eq!(f.view().phase, Phase::Recording);
+    assert!((f.audio)().unwrap().collect);
+    f.key(KeyInput::MacFlags { code: 61, flags: 0 });
+    assert_eq!(f.view().phase, Phase::Idle);
+    assert_eq!(f.runner.shared.store.load_settings().hotkey, right);
+}
+
+#[test]
+fn only_a_successful_hotkey_edit_ends_capture() {
+    let mut f = Fixture::new();
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("not-a-directory");
+    std::fs::write(&file, "").unwrap();
+    let shared = Arc::get_mut(&mut f.runner.shared).unwrap();
+    shared.store = Store::new(file);
+    let current = f.runner.matcher.hotkey();
+    f.runner.handle(Command::CaptureHotkey(true));
+    assert!(f.save(Edit::Hotkey(current)).is_err());
+    assert!(f.view().capturing_hotkey);
+
+    Arc::get_mut(&mut f.runner.shared).unwrap().store = Store::new(temp.path());
+    f.save(Edit::Hotkey(current)).unwrap();
+    assert!(!f.view().capturing_hotkey);
+
+    f.runner.handle(Command::CaptureHotkey(true));
+    let mut settings = f.runner.shared.settings();
+    settings.history_limit += 1;
+    f.save(Edit::Replace(Box::new(settings.clone()))).unwrap();
+    assert!(f.view().capturing_hotkey);
+
+    settings.hotkey = crate::hotkey::Hotkey::default();
+    f.save(Edit::Replace(Box::new(settings))).unwrap();
+    assert!(!f.view().capturing_hotkey);
 }

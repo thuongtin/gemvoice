@@ -24,14 +24,23 @@ host.on<boolean>("replay", (replaying) => {
 });
 host.on("trayCancel", () => cancel?.());
 
-// Update the fake native status after the same call the real picker makes.
+// Publish the native status shape returned after successful capture and preset calls.
+function updateHotkeyStatus(capturingHotkey: boolean, hotkeyLabel = read().hotkeyLabel) {
+  read.set({ ...read(), version: read().version + 1, capturingHotkey, hotkeyLabel });
+}
+
+const captureHotkey = GemVoice.captureHotkey;
+GemVoice.captureHotkey = (on) => {
+  captureHotkey(on);
+  updateHotkeyStatus(on);
+};
 const setPreset = GemVoice.setHotkeyPreset;
 GemVoice.setHotkeyPreset = (id) => {
   setPreset(id);
-  if (id === RIGHT_OPTION.id) read.set({ ...read(), version: read().version + 1, hotkeyLabel: RIGHT_OPTION.label });
+  if (id === RIGHT_OPTION.id) updateHotkeyStatus(false, RIGHT_OPTION.label);
 };
 const reset = GemVoice.resetHotkey;
 GemVoice.resetHotkey = () => {
   reset();
-  read.set({ ...read(), version: read().version + 1, hotkeyLabel: DEFAULT_HOTKEY });
+  updateHotkeyStatus(false, DEFAULT_HOTKEY);
 };

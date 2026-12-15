@@ -273,6 +273,29 @@ describe("GemVoice", () => {
     expect(calls.savePrefs ?? []).toEqual([]);
   });
 
+  test("selecting either macOS Option preset exits shortcut capture", async () => {
+    const calls: Calls = {};
+    const app = await open("./App.replay.fixture.tsx", {
+      platform: "macos",
+      width: 780,
+      height: 800,
+      modules: fakes(calls),
+      host: {},
+    });
+    await app.press("id:nav-settings");
+    for (const label of ["Right Option", "Right Option", "Option"]) {
+      await app.press("role:button[Change shortcut]");
+      await app.waitFor("text:Press keys...");
+      await app.press(`role:button[Use ${label}]`);
+      await app.waitFor("role:button[Change shortcut]");
+      await app.waitFor(`text:${label}`);
+      expect(app.texts()).not.toContain("Press keys...");
+    }
+    await app.waitUntil(() => calls.resetHotkey?.length === 1);
+    expect(calls.captureHotkey).toEqual([[true], [true], [true]]);
+    expect(calls.setHotkeyPreset).toEqual([["right_option"], ["right_option"]]);
+  });
+
   test("settings switches dictation between Live and Batch", async () => {
     const calls: Calls = {};
     const app = await launch(calls);
