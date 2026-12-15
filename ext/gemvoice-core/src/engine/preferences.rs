@@ -2,12 +2,16 @@
 
 use std::sync::mpsc;
 
-use crate::{hotkey::Hotkey, settings::Settings};
+use crate::{
+    hotkey::Hotkey,
+    settings::{Preferences, Settings},
+};
 
 use super::{Command, Engine};
 
 pub(super) enum Edit {
     Replace(Box<Settings>),
+    Preferences(Preferences),
     Hotkey(Hotkey),
 }
 
@@ -15,6 +19,7 @@ impl Edit {
     pub(super) fn apply(self, settings: &mut Settings) {
         match self {
             Self::Replace(next) => *settings = *next,
+            Self::Preferences(prefs) => prefs.apply(settings),
             Self::Hotkey(hotkey) => settings.hotkey = hotkey,
         }
     }
@@ -24,6 +29,11 @@ impl Engine {
     /// Saves settings and returns the normalized values after the runner applies them.
     pub fn update_settings(&self, settings: Settings) -> Result<Settings, String> {
         self.save_settings(Edit::Replace(Box::new(settings)))
+    }
+
+    /// Updates only UI preferences, keeping the shortcut current at execution time.
+    pub fn update_preferences(&self, prefs: Preferences) -> Result<Settings, String> {
+        self.save_settings(Edit::Preferences(prefs))
     }
 
     /// Selects a shortcut and exits capture, even if that shortcut was already selected.

@@ -101,6 +101,70 @@ pub struct Settings {
     pub debug_logging: bool,
 }
 
+/// Editable UI preferences, deliberately excluding the shortcut binding and legacy fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Preferences {
+    pub hotkey_mode: HotkeyMode,
+    pub dictation_mode: DictationMode,
+    pub microphone: Option<String>,
+    pub paste_method: PasteMethod,
+    pub restore_clipboard: bool,
+    pub ducking: bool,
+    pub duck_percent: u8,
+    pub launch_at_login: bool,
+    pub smart_formatting: bool,
+    pub language_codes: Vec<String>,
+    pub silence_threshold_dbfs: f32,
+    pub hud_position: HudPosition,
+    pub history_limit: usize,
+    pub debug_logging: bool,
+}
+
+impl From<&Settings> for Preferences {
+    fn from(settings: &Settings) -> Self {
+        Self {
+            hotkey_mode: settings.hotkey_mode,
+            dictation_mode: settings.dictation_mode,
+            microphone: settings.microphone.clone(),
+            paste_method: settings.paste_method,
+            restore_clipboard: settings.restore_clipboard,
+            ducking: settings.ducking,
+            duck_percent: settings.duck_percent,
+            launch_at_login: settings.launch_at_login,
+            smart_formatting: settings.smart_formatting,
+            language_codes: settings.language_codes.clone(),
+            silence_threshold_dbfs: settings.silence_threshold_dbfs,
+            hud_position: settings.hud_position,
+            history_limit: settings.history_limit,
+            debug_logging: settings.debug_logging,
+        }
+    }
+}
+
+impl Preferences {
+    /// Applies only these fields to the settings the runner currently owns.
+    pub fn apply(self, settings: &mut Settings) {
+        *settings = Settings {
+            hotkey_mode: self.hotkey_mode,
+            dictation_mode: self.dictation_mode,
+            microphone: self.microphone,
+            paste_method: self.paste_method,
+            restore_clipboard: self.restore_clipboard,
+            ducking: self.ducking,
+            duck_percent: self.duck_percent,
+            launch_at_login: self.launch_at_login,
+            smart_formatting: self.smart_formatting,
+            language_codes: self.language_codes,
+            silence_threshold_dbfs: self.silence_threshold_dbfs,
+            hud_position: self.hud_position,
+            history_limit: self.history_limit,
+            debug_logging: self.debug_logging,
+            hotkey: settings.hotkey,
+            legacy_show_hud: settings.legacy_show_hud,
+        };
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {

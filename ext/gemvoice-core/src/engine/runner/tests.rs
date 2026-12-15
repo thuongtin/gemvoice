@@ -7,6 +7,7 @@ use proptest::prelude::*;
 use super::*;
 use crate::engine::{View, lock};
 use crate::hotkey::{KEY_F18, Modifiers};
+use crate::settings::Preferences;
 use crate::storage::Store;
 
 struct Fixture {
@@ -757,12 +758,40 @@ fn only_a_successful_hotkey_edit_ends_capture() {
     assert!(!f.view().capturing_hotkey);
 
     f.runner.handle(Command::CaptureHotkey(true));
-    let mut settings = f.runner.shared.settings();
-    settings.history_limit += 1;
-    f.save(Edit::Replace(Box::new(settings.clone()))).unwrap();
+    let settings = f.runner.shared.settings();
+    let prefs = Preferences { history_limit: settings.history_limit + 1, ..Preferences::from(&settings) };
+    f.save(Edit::Preferences(prefs)).unwrap();
     assert!(f.view().capturing_hotkey);
 
+    let mut settings = f.runner.shared.settings();
     settings.hotkey = crate::hotkey::Hotkey::default();
     f.save(Edit::Replace(Box::new(settings))).unwrap();
     assert!(!f.view().capturing_hotkey);
+}
+
+#[test]
+fn queued_preferences_save_preserves_a_just_captured_hotkey() {
+    let mut f = Fixture::new();
+    let temp = tempfile::tempdir().unwrap();
+    Arc::get_mut(&mut f.runner.shared).unwrap().store = Store::new(temp.path());
+    f.save(Edit::Hotkey(crate::hotkey::Hotkey::default())).unwrap();
+    f.runner.handle(Command::CaptureHotkey(true));
+
+    let (reply, saved) = mpsc::channel();
+    f.runner.tx.send(Command::Key(down(KEY_F18), Instant::now())).unwrap();
+    let snapshot = f.runner.shared.settings();
+    assert_ne!(snapshot.hotkey, crate::hotkey::Hotkey::f18());
+    let prefs = Preferences { hotkey_mode: HotkeyMode::Toggle, ..Preferences::from(&snapshot) };
+    f.runner.tx.send(Command::SaveSettings(Edit::Preferences(prefs), reply)).unwrap();
+
+    f.runner.handle(f.commands.try_recv().unwrap());
+    assert_eq!(f.runner.shared.settings().hotkey, crate::hotkey::Hotkey::f18());
+    f.runner.handle(f.commands.try_recv().unwrap());
+
+    assert!(!f.view().capturing_hotkey);
+    let saved = saved.try_recv().unwrap().unwrap();
+    assert_eq!(f.runner.matcher.hotkey(), crate::hotkey::Hotkey::f18());
+    assert_eq!(saved.hotkey, crate::hotkey::Hotkey::f18());
+    assert_eq!(saved.hotkey_mode, HotkeyMode::Toggle);
+    assert_eq!(f.runner.shared.store.load_settings(), saved);
 }

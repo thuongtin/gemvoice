@@ -305,9 +305,7 @@ impl GemVoice {
 
     /// Saves the settings; returns them as stored.
     pub fn save_prefs(prefs: Prefs) -> Result<Prefs, String> {
-        let engine = engine();
-        let next = prefs.apply(&engine.settings())?;
-        engine.update_settings(next).map(|s| Prefs::from(&s))
+        engine().update_preferences(prefs.into_values()?).map(|s| Prefs::from(&s))
     }
 
     /// While on, the next key combination becomes the hotkey (Esc cancels).

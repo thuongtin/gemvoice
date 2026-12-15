@@ -194,9 +194,10 @@ impl Runner {
     }
 
     fn save_settings(&mut self, edit: Edit) -> Result<Settings, String> {
+        let may_change_hotkey = !matches!(&edit, Edit::Preferences(_));
         let explicit_hotkey = matches!(&edit, Edit::Hotkey(_));
         let settings = self.shared.change_settings(|s| edit.apply(s))?;
-        let hotkey_changed = self.matcher.hotkey() != settings.hotkey;
+        let hotkey_changed = may_change_hotkey && self.matcher.hotkey() != settings.hotkey;
         if explicit_hotkey || hotkey_changed {
             self.capture = None;
             if hotkey_changed {
