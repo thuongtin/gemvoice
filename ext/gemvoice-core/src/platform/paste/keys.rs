@@ -1,4 +1,5 @@
 //! One marked down/up pair per chord, Unicode burst or remote scalar.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, EventField};
@@ -6,6 +7,7 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 
 use crate::platform::SYNTHETIC_EVENT_MARK;
+use crate::platform::focus::TypingTarget;
 
 pub(super) fn pid(app: &NSRunningApplication) -> i32 {
     // SAFETY: processIdentifier returns pid_t (i32 on macOS).
@@ -16,7 +18,14 @@ pub(super) fn frontmost(expected: i32) -> bool {
     expected > 0 && NSWorkspace::sharedWorkspace().frontmostApplication().is_some_and(|app| pid(&app) == expected)
 }
 
-fn pair(source: &CGEventSource, code: u16, flags: CGEventFlags, units: &[u16], gap: Duration, target: i32) -> bool {
+fn pair(
+    source: &CGEventSource,
+    code: u16,
+    flags: CGEventFlags,
+    units: &[u16],
+    gap: Duration,
+    ready: impl FnOnce() -> bool,
+) -> bool {
     let (Ok(down), Ok(up)) = (
         CGEvent::new_keyboard_event(source.clone(), code, true),
         CGEvent::new_keyboard_event(source.clone(), code, false),
@@ -30,7 +39,7 @@ fn pair(source: &CGEventSource, code: u16, flags: CGEventFlags, units: &[u16], g
             event.set_string_from_utf16_unchecked(units);
         }
     }
-    if !frontmost(target) {
+    if !ready() {
         return false;
     }
     down.post(CGEventTapLocation::HID);
@@ -43,7 +52,7 @@ fn pair(source: &CGEventSource, code: u16, flags: CGEventFlags, units: &[u16], g
 
 pub(super) fn command_v(code: u16, gap: Duration, target: i32) -> bool {
     let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else { return false };
-    pair(&source, code, CGEventFlags::CGEventFlagCommand, &[], gap, target)
+    pair(&source, code, CGEventFlags::CGEventFlagCommand, &[], gap, || frontmost(target))
 }
 
 /// Empty slices represent Shift+Return. Never split a surrogate pair.
@@ -73,16 +82,27 @@ fn chunks(text: &str, paced: bool, mut emit: impl FnMut(&[u16]) -> bool) -> bool
     len == 0 || emit(&buffer[..len])
 }
 
-pub(super) fn type_text(text: &str, target: i32, paced: bool) -> bool {
+fn guarded_chunks(text: &str, paced: bool, cancel: &AtomicBool, mut emit: impl FnMut(&[u16]) -> bool) -> bool {
+    chunks(text, paced, |units| !cancel.load(Ordering::Acquire) && emit(units))
+}
+
+pub(super) fn type_text(text: &str, target: i32, identity: Option<&TypingTarget>, cancel: &AtomicBool) -> bool {
+    let paced = identity.is_some();
     let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else { return false };
     if paced {
         std::thread::sleep(Duration::from_millis(50));
     }
     let gap = Duration::from_millis(if paced { 4 } else { 0 });
-    chunks(text, paced, |units| {
+    guarded_chunks(text, paced, cancel, |units| {
         let (key, flags) =
             if units.is_empty() { (36, CGEventFlags::CGEventFlagShift) } else { (0, CGEventFlags::empty()) };
-        let posted = pair(&source, key, flags, units, gap, target);
+        let posted = pair(&source, key, flags, units, gap, || {
+            // AX calls may block. Check both foreground and cancellation
+            // again immediately before key-down. Always finish its key-up.
+            identity.is_none_or(|original| TypingTarget::capture(target).as_ref() == Some(original))
+                && frontmost(target)
+                && !cancel.load(Ordering::Acquire)
+        });
         if paced {
             std::thread::sleep(gap);
         }
@@ -94,6 +114,20 @@ pub(super) fn type_text(text: &str, target: i32, paced: bool) -> bool {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn cancel_mid_stream_stops_before_the_next_scalar_or_return() {
+        for text in ["a😀b", "a\nb", "a\r\nb"] {
+            let token = AtomicBool::new(false);
+            let mut sent = Vec::new();
+            assert!(!guarded_chunks(text, true, &token, |units| {
+                sent.extend_from_slice(units);
+                token.store(true, Ordering::Release);
+                true
+            }));
+            assert_eq!(sent, [u16::from(b'a')]);
+        }
+    }
 
     #[test]
     fn a_focus_change_stops_the_stream_without_replaying_the_prefix() {

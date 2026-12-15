@@ -33,6 +33,7 @@ const TEXT_ROLES: &[&str] = &["AXTextField", "AXTextArea", "AXComboBox"];
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXUIElementCreateSystemWide() -> AxElement;
+    fn AXUIElementCreateApplication(pid: i32) -> AxElement;
     fn AXUIElementCopyAttributeValue(element: AxElement, attribute: CFStringRef, value: *mut CFTypeRef) -> i32;
     fn AXUIElementIsAttributeSettable(element: AxElement, attribute: CFStringRef, settable: *mut u8) -> i32;
     fn AXUIElementSetMessagingTimeout(element: AxElement, seconds: f32) -> i32;
@@ -44,13 +45,17 @@ const AX_TIMEOUT_SECS: f32 = 0.5;
 
 /// Reads `attribute` of `element`; `None` when it has no value.
 fn copy_attribute(element: AxElement, attribute: &str) -> Option<CFType> {
+    query_attribute(element, attribute).ok()
+}
+
+fn query_attribute(element: AxElement, attribute: &str) -> Result<CFType, i32> {
     let name = CFString::new(attribute);
     let mut value: CFTypeRef = std::ptr::null();
     // SAFETY: `element` is a live AXUIElement, `name` outlives the call and
     // `value` is a valid out pointer.
     let error = unsafe { AXUIElementCopyAttributeValue(element, name.as_concrete_TypeRef(), &mut value) };
     // SAFETY: on success the value follows the Create rule: we own it.
-    (error == AX_SUCCESS && !value.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(value) })
+    (error == AX_SUCCESS && !value.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(value) }).ok_or(error)
 }
 
 fn settable(element: AxElement, attribute: &str) -> bool {
@@ -86,5 +91,60 @@ pub fn focused() -> Focus {
         Focus::Editable
     } else {
         Focus::NotEditable
+    }
+}
+
+/// System-wide focus is insufficient here: multiple remote sessions can
+/// share one process. Keep actual AX references on this delivery thread.
+/// CFType's PartialEq uses CFEqual rather than pointer equality.
+#[derive(PartialEq)]
+pub(super) struct TypingTarget {
+    pid: i32,
+    window: CFType,
+    element: Option<CFType>,
+}
+
+impl TypingTarget {
+    pub(super) fn capture(pid: i32) -> Option<Self> {
+        if pid <= 0 {
+            return None;
+        }
+        // SAFETY: a positive process identifier; the Create reference is
+        // adopted once and remains valid across the attribute reads.
+        let app = unsafe { AXUIElementCreateApplication(pid) };
+        if app.is_null() {
+            return None;
+        }
+        let app = unsafe { CFType::wrap_under_create_rule(app) };
+        // SAFETY: the owned application element is live.
+        unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), AX_TIMEOUT_SECS) };
+        let window = copy_attribute(app.as_CFTypeRef(), "AXFocusedWindow")?;
+        let element = match query_attribute(app.as_CFTypeRef(), "AXFocusedUIElement") {
+            Ok(value) => Some(value),
+            // AttributeUnsupported and NoValue are normal for a remote
+            // canvas. A timeout or a stale element is not evidence of that.
+            Err(-25205 | -25212) => None,
+            Err(_) => return None,
+        };
+        Some(Self { pid, window, element })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_is_bound_to_the_same_window_and_optional_element() {
+        let id = |s: &str| CFString::new(s).as_CFType();
+        let target =
+            |pid, window, element: Option<&str>| TypingTarget { pid, window: id(window), element: element.map(id) };
+        let original = target(2, "one", Some("field"));
+        assert!(original == target(2, "one", Some("field")));
+        assert!(original != target(3, "one", Some("field")));
+        assert!(original != target(2, "two", Some("field")));
+        assert!(original != target(2, "one", Some("other")));
+        assert!(original != target(2, "one", None));
+        assert!(target(2, "one", None) == target(2, "one", None));
     }
 }

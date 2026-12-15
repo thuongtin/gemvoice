@@ -7,6 +7,7 @@ mod layout;
 mod promise;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,8 @@ pub enum PasteOutcome {
     Copied,
     Failed,
     PostDenied,
+    FilePromise,
+    Cancelled,
     Interrupted,
     Manual,
 }
@@ -40,6 +43,8 @@ pub(crate) fn message(outcome: PasteOutcome, paste_wanted: bool) -> &'static str
         PasteOutcome::PostDenied => {
             "Allow Accessibility and Post Events for GemVoice in System Settings. Text is in History"
         }
+        PasteOutcome::FilePromise => "Clipboard has a pending file transfer. Your dictation is in History",
+        PasteOutcome::Cancelled => "Typing cancelled. Check the field for partial text. Full text is in History",
         PasteOutcome::Interrupted => "Typing stopped. Check the field before copying from History",
         PasteOutcome::Manual => "Paste shortcut not sent. Press Command+V to paste manually",
     }
@@ -109,19 +114,27 @@ fn clipboard_paste(
     target: i32,
     gap: Duration,
     focus: Focus,
+    cancel: &AtomicBool,
 ) -> (PasteOutcome, Option<Pending>) {
     let code = layout::key_code();
     let mut state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
     let board = NSPasteboard::generalPasteboard();
     let before = board.changeCount();
     let can_offer = restore && promise::available();
-    let snapshot_needed = can_offer || (restore && focus == Focus::Editable);
-    let saved = if snapshot_needed && !state.owns(before) {
-        let Some(snapshot) = board::snapshot(&board) else { return (PasteOutcome::Failed, None) };
-        Some(snapshot)
+    // The promise check applies even when AppKit cannot serve a lazy
+    // offer or AX cannot classify the current field.
+    let saved = if restore && !state.owns(before) {
+        match board::snapshot(&board) {
+            Ok(snapshot) => Some(snapshot),
+            Err(board::SnapshotError::IncompleteFilePromise) => return (PasteOutcome::FilePromise, None),
+            Err(board::SnapshotError::Unreadable) => return (PasteOutcome::Failed, None),
+        }
     } else {
         None
     };
+    if cancel.load(Ordering::Acquire) {
+        return (PasteOutcome::Cancelled, None);
+    }
     if !keys::frontmost(target) {
         return (PasteOutcome::Interrupted, None);
     }
@@ -135,11 +148,17 @@ fn clipboard_paste(
     };
     let Some((mark, offer)) = result else { return (PasteOutcome::Failed, None) };
     let generation = state.publish(before, mark, saved);
+    std::thread::sleep(gap);
+    if cancel.load(Ordering::Acquire) {
+        if let Decision::Restore(saved) = state.finish(generation, board.changeCount()) {
+            board::restore(&board, saved, mark);
+        }
+        return (PasteOutcome::Cancelled, None);
+    }
     if !temporary {
         state.keep(generation);
     }
     let pending = temporary.then_some(Pending { generation, offer });
-    std::thread::sleep(gap);
     let posted = board.changeCount() == mark && keys::command_v(code, gap, target);
     let outcome = if posted {
         PasteOutcome::Pasted
@@ -151,10 +170,32 @@ fn clipboard_paste(
     (outcome, pending)
 }
 
-fn deliver_inner(text: &str, paste: bool, restore: bool) -> (PasteOutcome, Option<Pending>) {
+fn deliver_inner(text: &str, paste: bool, restore: bool, cancel: &AtomicBool) -> (PasteOutcome, Option<Pending>) {
+    if cancel.load(Ordering::Acquire) {
+        return (PasteOutcome::Cancelled, None);
+    }
     let trusted = permissions::accessibility_trusted();
     if paste && !permissions::automatic_allowed(trusted) {
         return (PasteOutcome::PostDenied, None);
+    }
+    if (!paste || !trusted) && restore {
+        // Legacy AX denial normally falls back to Copy, but this automatic
+        // write must also leave an unfulfilled file promise untouched.
+        let state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
+        let board = NSPasteboard::generalPasteboard();
+        let before = board.changeCount();
+        if !state.owns(before) {
+            match board::snapshot(&board) {
+                Ok(_) => {}
+                Err(board::SnapshotError::IncompleteFilePromise) => return (PasteOutcome::FilePromise, None),
+                Err(board::SnapshotError::Unreadable) => return (PasteOutcome::Failed, None),
+            }
+        }
+        if cancel.load(Ordering::Acquire) {
+            return (PasteOutcome::Cancelled, None);
+        }
+        let ok = board::write_text(&board, text, false, before).is_some();
+        return (if ok { PasteOutcome::Copied } else { PasteOutcome::Failed }, None);
     }
     if !paste || !trusted {
         return (if copy(text) { PasteOutcome::Copied } else { PasteOutcome::Failed }, None);
@@ -165,6 +206,12 @@ fn deliver_inner(text: &str, paste: bool, restore: bool) -> (PasteOutcome, Optio
     let target = keys::pid(&app);
     let bundle = app.bundleIdentifier().map(|id| id.to_string()).unwrap_or_default();
     let paced = pacing::paced_typing(&bundle);
+    let identity = if paced {
+        let Some(identity) = focus::TypingTarget::capture(target) else { return (PasteOutcome::Interrupted, None) };
+        Some(identity)
+    } else {
+        None
+    };
     let typing = paced
         || app
             .bundleURL()
@@ -177,21 +224,38 @@ fn deliver_inner(text: &str, paste: bool, restore: bool) -> (PasteOutcome, Optio
     }
     let focus = if restore && !typing { focus::focused() } else { Focus::Unknown };
     let result = if typing {
-        let typed = keys::type_text(text, target, paced);
-        (if typed { PasteOutcome::Pasted } else { PasteOutcome::Interrupted }, None)
+        let typed = keys::type_text(text, target, identity.as_ref(), cancel);
+        let outcome = if typed {
+            PasteOutcome::Pasted
+        } else if cancel.load(Ordering::Acquire) {
+            PasteOutcome::Cancelled
+        } else {
+            PasteOutcome::Interrupted
+        };
+        (outcome, None)
     } else {
-        clipboard_paste(text, restore, target, pacing::gap(&bundle), focus)
+        clipboard_paste(text, restore, target, pacing::gap(&bundle), focus, cancel)
     };
     if result.0 == PasteOutcome::Pasted {
         gate.posted(Instant::now());
     }
-    debug_log::event("paste.target", json!({"focus":focus,"typing":typing,"paced":paced,"frontmost":bundle}));
+    debug_log::event("paste.target", json!({"focus":focus,"typing":typing,"paced":paced}));
     result
 }
 
 pub fn deliver(text: &str, paste: bool, restore_clipboard: bool, done: impl FnOnce(PasteOutcome)) {
+    deliver_cancellable(text, paste, restore_clipboard, &AtomicBool::new(false), done);
+}
+
+pub(crate) fn deliver_cancellable(
+    text: &str,
+    paste: bool,
+    restore_clipboard: bool,
+    cancel: &AtomicBool,
+    done: impl FnOnce(PasteOutcome),
+) {
     objc2::rc::autoreleasepool(|_| {
-        let (outcome, pending) = deliver_inner(text, paste, restore_clipboard);
+        let (outcome, pending) = deliver_inner(text, paste, restore_clipboard, cancel);
         debug_log::event(
             "paste.deliver",
             json!({

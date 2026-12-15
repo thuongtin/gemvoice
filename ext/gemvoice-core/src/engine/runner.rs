@@ -241,15 +241,9 @@ impl Runner {
             return;
         }
         let phase = self.machine.phase();
-        // Windows: Escape while the text is on its way stops a write that
-        // has not happened yet.
-        #[cfg(windows)]
-        if matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. }) && phase == Phase::Pasting {
-            debug_log::event("hotkey.escape", json!({ "phase": phase.as_str() }));
-            self.cancel();
-            return;
-        }
-        if matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. }) && escape_cancels(phase) {
+        if matches!(input, KeyInput::Down { code: KEY_ESCAPE, repeat: false, .. })
+            && (escape_cancels(phase) || phase == Phase::Pasting)
+        {
             debug_log::event("hotkey.escape", json!({ "phase": phase.as_str() }));
             self.cancel();
             return;
@@ -576,6 +570,8 @@ impl Runner {
         self.publish();
         let tx = self.tx.clone();
         let text = outcome.text;
+        #[cfg(target_os = "macos")]
+        let cancel = self.cancel.clone();
         let spawned = std::thread::Builder::new().name("gemvoice-paste".into()).spawn(move || {
             let sent = std::cell::Cell::new(false);
             let done = |outcome| {
@@ -587,7 +583,7 @@ impl Runner {
                 #[cfg(windows)]
                 paste::deliver_with_shortcut(&text, paste_now, Some(settings.hotkey), done);
                 #[cfg(not(windows))]
-                paste::deliver(&text, paste_now, settings.restore_clipboard, done);
+                paste::deliver_cancellable(&text, paste_now, settings.restore_clipboard, &cancel, done);
             }));
             if result.is_err() && !sent.get() {
                 debug_log::event("paste.panicked", json!({ "session": session }));
@@ -606,7 +602,12 @@ impl Runner {
         // Show delivery refusals on Home and in the HUD instead of
         // confirming a paste that did not happen.
         #[cfg(target_os = "macos")]
-        if current && matches!(outcome, PasteOutcome::PostDenied | PasteOutcome::Interrupted | PasteOutcome::Manual) {
+        if current
+            && matches!(
+                outcome,
+                PasteOutcome::PostDenied | PasteOutcome::Interrupted | PasteOutcome::Manual | PasteOutcome::FilePromise
+            )
+        {
             debug_log::event("dictation.done", done);
             self.notice(paste::message(outcome, paste_wanted));
             return;
@@ -655,6 +656,10 @@ impl Runner {
                 self.error_at = None;
                 self.back_to_idle(None);
             }
+            // The worker owns completion: wait for its last key-up and
+            // report a partial insertion instead of starting a new session.
+            #[cfg(target_os = "macos")]
+            Phase::Pasting => self.cancel.store(true, Ordering::Release),
             // Windows: the delivery reports `Cancelled` when this came before
             // the write, and what happened when it came after.
             #[cfg(windows)]

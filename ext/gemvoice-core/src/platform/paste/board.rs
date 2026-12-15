@@ -28,7 +28,19 @@ unsafe extern "C" {
     fn PasteboardCopyItemFlavorData(board: CFTypeRef, item: ItemId, kind: CFStringRef, data: *mut CFDataRef) -> i32;
 }
 
-pub(super) struct Snapshot(Vec<Vec<(String, Vec<u8>)>>);
+type Entries = Vec<(String, Vec<u8>)>;
+
+#[derive(Clone)]
+pub(super) enum Snapshot {
+    Empty,
+    Items(Vec<Entries>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SnapshotError {
+    IncompleteFilePromise,
+    Unreadable,
+}
 
 fn unfulfilled(kind: &str, flags: u32) -> bool {
     let kind = kind.to_ascii_lowercase();
@@ -43,24 +55,54 @@ fn unfulfilled(kind: &str, flags: u32) -> bool {
             ))
 }
 
-pub(super) fn snapshot(board: &NSPasteboard) -> Option<Snapshot> {
+/// Inspect the whole board before rendering any flavor. A neighboring
+/// flavor can itself cause the owner to start exporting the promised file.
+fn capture<K: ToString>(
+    items: Vec<(ItemId, Vec<(K, u32)>)>,
+    mut read: impl FnMut(ItemId, &K) -> Option<Vec<u8>>,
+) -> Result<Snapshot, SnapshotError> {
+    if items.is_empty() {
+        return Ok(Snapshot::Empty);
+    }
+    if items.iter().flat_map(|(_, types)| types).any(|(kind, flags)| unfulfilled(&kind.to_string(), *flags)) {
+        return Err(SnapshotError::IncompleteFilePromise);
+    }
+    let mut saved = Vec::new();
+    for (id, types) in items {
+        let authoritative = types.iter().any(|(_, flags)| flags & TRANSLATED == 0);
+        let mut entries = Vec::new();
+        for (kind, flags) in types {
+            if authoritative && flags & TRANSLATED != 0 {
+                continue;
+            }
+            entries.push((kind.to_string(), read(id, &kind).ok_or(SnapshotError::Unreadable)?));
+        }
+        if entries.is_empty() {
+            return Err(SnapshotError::Unreadable);
+        }
+        saved.push(entries);
+    }
+    Ok(Snapshot::Items(saved))
+}
+
+pub(super) fn snapshot(board: &NSPasteboard) -> Result<Snapshot, SnapshotError> {
     let name = CFString::new(&board.name().to_string());
     let mut raw = ptr::null();
     // SAFETY: all out pointers are initialized locals. Every successful
-    // Create/Copy is owned by a CF wrapper; borrowed type strings are
-    // retained while the containing array is live. Item indices are 1-based.
+    // Create/Copy is owned by a CF wrapper. Keep the board and cloned type
+    // strings alive until all reads finish. Item indices are 1-based.
     unsafe {
         if PasteboardCreate(name.as_concrete_TypeRef(), &mut raw) != 0 || raw.is_null() {
-            return None;
+            return Err(SnapshotError::Unreadable);
         }
         let owner = CFType::wrap_under_create_rule(raw);
         let pb = owner.as_CFTypeRef();
         PasteboardSynchronize(pb);
         let mut count = 0;
         if PasteboardGetItemCount(pb, &mut count) != 0 {
-            return None;
+            return Err(SnapshotError::Unreadable);
         }
-        let mut saved = Vec::new();
+        let mut items = Vec::new();
         for i in 1..=count {
             let mut id = ptr::null();
             let mut types = ptr::null();
@@ -68,38 +110,27 @@ pub(super) fn snapshot(board: &NSPasteboard) -> Option<Snapshot> {
                 || PasteboardCopyItemFlavors(pb, id, &mut types) != 0
                 || types.is_null()
             {
-                return None;
+                return Err(SnapshotError::Unreadable);
             }
             let types = CFArray::<CFString>::wrap_under_create_rule(types);
             let mut choices = Vec::new();
-            let mut authoritative = false;
             for kind in types.iter() {
                 let mut flags = 0;
                 if PasteboardGetItemFlavorFlags(pb, id, kind.as_concrete_TypeRef(), &mut flags) != 0 {
-                    return None;
+                    return Err(SnapshotError::Unreadable);
                 }
-                authoritative |= flags & TRANSLATED == 0;
-                if !unfulfilled(&kind.to_string(), flags) {
-                    choices.push((kind, flags));
-                }
+                choices.push(((*kind).clone(), flags));
             }
-            let mut entries = Vec::new();
-            for (kind, flags) in choices {
-                if authoritative && flags & TRANSLATED != 0 {
-                    continue;
-                }
-                let mut data = ptr::null();
-                if PasteboardCopyItemFlavorData(pb, id, kind.as_concrete_TypeRef(), &mut data) != 0 || data.is_null() {
-                    return None;
-                }
-                let bytes = CFData::wrap_under_create_rule(data);
-                entries.push((kind.to_string(), bytes.bytes().to_vec()));
-            }
-            if !entries.is_empty() {
-                saved.push(entries);
-            }
+            items.push((id, choices));
         }
-        Some(Snapshot(saved))
+        capture(items, |id, kind| {
+            let mut data = ptr::null();
+            if PasteboardCopyItemFlavorData(pb, id, kind.as_concrete_TypeRef(), &mut data) != 0 || data.is_null() {
+                return None;
+            }
+            let bytes = CFData::wrap_under_create_rule(data);
+            Some(bytes.bytes().to_vec())
+        })
     }
 }
 
@@ -143,7 +174,10 @@ pub(super) fn write_text(board: &NSPasteboard, text: &str, transient: bool, expe
 
 pub(super) fn restore(board: &NSPasteboard, snapshot: Snapshot, expected: isize) -> bool {
     let mut items = Vec::new();
-    for entries in snapshot.0 {
+    let Snapshot::Items(saved) = snapshot else {
+        return replace(board, items, expected).is_some();
+    };
+    for entries in saved {
         let item = NSPasteboardItem::new();
         for (kind, bytes) in entries {
             if !item.setData_forType(&NSData::with_bytes(&bytes), &NSString::from_str(&kind)) {
@@ -160,7 +194,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn skips_promised_files_but_preserves_materialized_data() {
+    fn recognizes_only_unfulfilled_file_promises() {
         for kind in [
             "com.apple.pasteboard.promised-file-url",
             "NSFilesPromisePboardType",
@@ -170,6 +204,21 @@ mod tests {
             assert!(!unfulfilled(kind, 0));
         }
         assert!(!unfulfilled("public.utf8-plain-text", PROMISED));
+    }
+
+    #[test]
+    fn empty_is_restorable_but_a_mixed_file_promise_never_requests_bytes() {
+        let empty = capture::<&str>(vec![], |_, _| unreachable!()).unwrap();
+        assert!(matches!(empty, Snapshot::Empty));
+        let mixed = vec![
+            (ptr::null(), vec![("public.utf8-plain-text", 0)]),
+            (ptr::null(), vec![("public.png", TRANSLATED), ("com.apple.pasteboard.promised-file-url", PROMISED)]),
+        ];
+        let result = capture(mixed, |_, _| panic!("a promised board must not render any flavor"));
+        assert!(matches!(result, Err(SnapshotError::IncompleteFilePromise)));
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        board.clearContents();
+        assert!(matches!(snapshot(&board), Ok(Snapshot::Empty)));
     }
 
     #[test]
@@ -184,7 +233,7 @@ mod tests {
             assert!(items.objectAtIndex(0).dataForType(&NSString::from_str(marker)).is_some());
         }
         let newer = write_text(&board, "replacement", false, ours).unwrap();
-        assert!(!restore(&board, Snapshot(saved.0.clone()), ours));
+        assert!(!restore(&board, saved.clone(), ours));
         assert_eq!(board.changeCount(), newer);
         assert!(restore(&board, saved, newer));
         // SAFETY: immutable AppKit constant.

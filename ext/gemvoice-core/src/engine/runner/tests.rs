@@ -550,3 +550,26 @@ fn missing_post_access_is_a_notice_not_a_paste_confirmation() {
     assert!(f.view().error.as_deref().unwrap().contains("Post Events"));
     assert!(f.view().message.is_none());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn escape_and_cancel_interrupt_only_the_active_paste() {
+    for escape in [false, true] {
+        let mut f = Fixture::new();
+        let session = pasting(&mut f);
+        let token = f.runner.cancel.clone();
+        if escape {
+            f.key(down(KEY_ESCAPE));
+        } else {
+            f.runner.handle(Command::Cancel);
+        }
+        assert!(token.load(Ordering::Acquire));
+        assert_eq!(f.runner.machine.phase(), Phase::Pasting);
+        f.runner.pasted(session, PasteOutcome::Cancelled);
+        assert_eq!(f.view().phase, Phase::Idle);
+        assert!(f.view().message.unwrap().contains("History"));
+        f.runner.handle(Command::Start);
+        assert!(!f.runner.cancel.load(Ordering::Acquire));
+        assert!(token.load(Ordering::Acquire));
+    }
+}
