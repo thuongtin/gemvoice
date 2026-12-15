@@ -177,14 +177,17 @@ pub enum SaveError {
 
 impl Session<'_> {
     /// The formats on the clipboard, in order.
-    fn formats(&self) -> Vec<u32> {
+    fn formats(&self) -> Result<Vec<u32>, (SaveError, Option<u32>)> {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
         let mut formats = Vec::new();
         let mut format = 0;
         loop {
             // SAFETY: the clipboard is open on this thread.
+            unsafe { SetLastError(0) };
             format = unsafe { EnumClipboardFormats(format) };
             if format == 0 {
-                return formats;
+                // Zero is both end of enumeration and failure.
+                return if unsafe { GetLastError() } == 0 { Ok(formats) } else { Err((SaveError::Unreadable, None)) };
             }
             formats.push(format);
         }
@@ -193,7 +196,11 @@ impl Session<'_> {
     /// Saves every format. Reading a delayed-rendered format asks its owner
     /// to render it now.
     pub fn save(&self) -> Result<Snapshot, (SaveError, Option<u32>)> {
-        let plan = clipboard_policy::plan(&self.formats(), |f| clipboard_policy::ole_marker(&format_name(f)))
+        self.save_bounded(MAX_SAVED_BYTES)
+    }
+
+    pub(super) fn save_bounded(&self, budget: usize) -> Result<Snapshot, (SaveError, Option<u32>)> {
+        let plan = clipboard_policy::plan(&self.formats()?, |f| clipboard_policy::ole_marker(&format_name(f)))
             .map_err(|f| (SaveError::Unsupported, Some(f)))?;
         let mut saved = Vec::with_capacity(plan.len());
         let mut total = 0usize;
@@ -203,8 +210,8 @@ impl Session<'_> {
                 Save::Synthesized | Save::OleMarker => continue,
                 // The size is checked before anything is copied, so an
                 // oversized clipboard never costs its size in memory.
-                Save::Global => read_global(format, MAX_SAVED_BYTES - total).map(Data::Global),
-                Save::EnhMetafile => read_metafile(MAX_SAVED_BYTES - total).map(Data::EnhMetafile),
+                Save::Global => read_global(format, budget - total).map(Data::Global),
+                Save::EnhMetafile => read_metafile(budget - total).map(Data::EnhMetafile),
             };
             let data = match read {
                 Read::Data(data) => data,

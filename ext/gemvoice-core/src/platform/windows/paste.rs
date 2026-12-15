@@ -25,11 +25,12 @@ use crate::debug_log;
 pub enum PasteOutcome {
     /// The text went into the captured target.
     Pasted,
-    /// A partial or refused chord leaves the transcript for manual paste.
+    /// A partial or refused chord is never retried.
     ChordRefused,
     Shell,
     ModifiersHeld,
     ClipboardChanged,
+    ClipboardUnsafe,
     /// Explicit clipboard copy.
     Copied,
     /// The control did not take the text.
@@ -64,7 +65,8 @@ impl PasteOutcome {
 pub fn message(outcome: PasteOutcome) -> &'static str {
     match outcome {
         PasteOutcome::Pasted => "Inserted into the app",
-        PasteOutcome::ChordRefused => "Paste keys were blocked. Check the field, then press Ctrl+V if needed",
+        PasteOutcome::ChordRefused => "Paste keys were blocked. Check the field before copying from History",
+        PasteOutcome::ClipboardUnsafe => "Not typed: the clipboard could not be preserved. The text is in History",
         PasteOutcome::Shell => "Not typed on the desktop or taskbar. The text is in History",
         PasteOutcome::ModifiersHeld => "Not typed: release modifier keys. The text is in History",
         PasteOutcome::ClipboardChanged => "Not typed: the clipboard changed. The text is in History",
@@ -339,8 +341,21 @@ fn deliver_with(
     Delivery { outcome, pinned, method }
 }
 
+/// Test-only restrictions can only make a delivery more conservative.
+/// Production always uses the real surface and the normal snapshot budget.
+#[derive(Clone, Copy, Default)]
+pub(super) enum Restrictions {
+    #[default]
+    Normal,
+    #[cfg(feature = "test-hooks")]
+    Shell,
+    #[cfg(feature = "test-hooks")]
+    TinySnapshot,
+}
+
 #[derive(Default)]
 struct SystemWrite {
+    restrictions: Restrictions,
     pending: Option<fallback::Pending>,
     shortcut: Option<crate::hotkey::Hotkey>,
 }
@@ -351,7 +366,7 @@ impl Write for SystemWrite {
     }
 
     fn fallback(&mut self, slot: &Slot, target: Target, text: &str) -> PasteOutcome {
-        let (outcome, pending) = fallback::paste(slot, target, text, self.shortcut);
+        let (outcome, pending) = fallback::paste(slot, target, text, self.shortcut, self.restrictions);
         self.pending = pending;
         outcome
     }
@@ -370,8 +385,17 @@ pub(crate) fn deliver_with_shortcut(
     shortcut: Option<crate::hotkey::Hotkey>,
     done: impl FnOnce(PasteOutcome),
 ) {
+    deliver_inner(text, paste, SystemWrite { shortcut, ..Default::default() }, done);
+}
+
+#[cfg(feature = "test-hooks")]
+pub fn deliver_restricted(text: &str, shell: bool, done: impl FnOnce(PasteOutcome)) {
+    let restrictions = if shell { Restrictions::Shell } else { Restrictions::TinySnapshot };
+    deliver_inner(text, true, SystemWrite { restrictions, ..Default::default() }, done);
+}
+
+fn deliver_inner(text: &str, paste: bool, mut writer: SystemWrite, done: impl FnOnce(PasteOutcome)) {
     let _in_flight = InFlight::enter();
-    let mut writer = SystemWrite { shortcut, pending: None };
     let Delivery { outcome, pinned, method } =
         deliver_with(&ARMED, text, paste, focus::capture, focus::probe, &mut writer);
     debug_log::event(

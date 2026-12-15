@@ -87,3 +87,59 @@ mod tests {
         }
     }
 }
+
+/// Only the writer closure may mutate the native board. A matching mark
+/// already has an original snapshot; otherwise require a complete save.
+#[cfg(any(windows, test))]
+pub(super) fn with_preserved<S, E, T>(
+    owns: bool,
+    save: impl FnOnce() -> Result<(S, usize), E>,
+    write: impl FnOnce(Option<S>) -> T,
+) -> Result<T, Option<E>> {
+    if owns {
+        return Ok(write(None));
+    }
+    let (snapshot, missing) = save().map_err(Some)?;
+    if missing != 0 {
+        return Err(None);
+    }
+    Ok(write(Some(snapshot)))
+}
+
+#[cfg(test)]
+mod preservation_tests {
+    use super::*;
+
+    #[test]
+    fn failed_or_incomplete_snapshot_leaves_bytes_and_sequence_untouched() {
+        for save in [Err("too_large"), Err("unsupported"), Err("unreadable"), Ok(("partial", 1))] {
+            let mut board = (17, b"original".to_vec());
+            let original = board.clone();
+            let result = with_preserved(
+                false,
+                || save,
+                |_| {
+                    board.0 += 1;
+                    board.1 = b"temporary".to_vec();
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(board, original);
+        }
+    }
+
+    #[test]
+    fn adjacent_paste_reuses_only_a_matching_original() {
+        let mut state = ClipboardRestore::new();
+        state.publish(3, 4, Some("original"));
+        let inherited = with_preserved(
+            state.owns(4),
+            || -> Result<(&str, usize), ()> { panic!("must not resnapshot") },
+            |saved| saved,
+        );
+        assert_eq!(inherited, Ok(None));
+        let changed = with_preserved(state.owns(5), || Err::<(&str, usize), _>("unsupported"), |_| panic!("no write"));
+        assert_eq!(changed, Err(Some("unsupported")));
+        assert_eq!(with_preserved(false, || Ok::<_, ()>(("new", 0)), |saved| saved), Ok(Some("new")));
+    }
+}

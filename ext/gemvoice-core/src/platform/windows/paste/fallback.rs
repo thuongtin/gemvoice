@@ -9,12 +9,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyExW, SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 
-use super::{Armed, PasteOutcome, Slot, outcome_of};
+use super::{Armed, PasteOutcome, Restrictions, Slot, outcome_of};
 use crate::debug_log;
 use crate::hotkey::Hotkey;
 use crate::platform::chord::{self, Key, Stroke};
 use crate::platform::clipboard::{self, Owner, Snapshot};
-use crate::platform::clipboard_restore::{ClipboardRestore, Decision};
+use crate::platform::clipboard_restore::{ClipboardRestore, Decision, with_preserved};
 use crate::platform::focus::{self, Target};
 use crate::platform::{SYNTHETIC_EVENT_MARK, keys, paste_target};
 
@@ -64,7 +64,13 @@ fn blocked(shortcut: Option<Hotkey>) -> bool {
         })
 }
 
-fn send(thread: u32, shifted: bool) -> bool {
+enum Sent {
+    Complete,
+    Refused,
+    PartialPaste,
+}
+
+fn send(thread: u32, shifted: bool) -> Sent {
     // SAFETY: the thread was just retrieved from the foreground window.
     let layout = unsafe { GetKeyboardLayout(thread) };
     let emit = |strokes: &[Stroke]| {
@@ -97,13 +103,17 @@ fn send(thread: u32, shifted: bool) -> bool {
     };
     let batch = chord::control_chord(down(VK_CONTROL), shifted);
     let sent = emit(&batch);
-    let Some(cleanup) = chord::keystroke_refused(&batch, sent) else { return true };
+    let Some(cleanup) = chord::keystroke_refused(&batch, sent) else { return Sent::Complete };
     let released = if cleanup.is_empty() { 0 } else { emit(&cleanup) };
     debug_log::event(
         "paste.chord_refused",
         json!({"sent":sent,"expected":batch.len(),"cleanup":cleanup.len(),"released":released}),
     );
-    false
+    if batch.iter().take(sent).any(|stroke| stroke.key == Key::V && !stroke.up) {
+        Sent::PartialPaste
+    } else {
+        Sent::Refused
+    }
 }
 
 fn validate(target: Target) -> Result<u32, PasteOutcome> {
@@ -116,7 +126,13 @@ fn validate(target: Target) -> Result<u32, PasteOutcome> {
     }
 }
 
-fn prepare(slot: &Slot, target: Target, text: &str, expected: u32) -> Result<(u32, Option<Pending>), PasteOutcome> {
+fn prepare(
+    slot: &Slot,
+    target: Target,
+    text: &str,
+    expected: u32,
+    restrictions: Restrictions,
+) -> Result<(u32, Option<Pending>), PasteOutcome> {
     let mut state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
     let owner = Owner::new();
     let session = owner.open().ok_or(PasteOutcome::Failed)?;
@@ -127,40 +143,49 @@ fn prepare(slot: &Slot, target: Target, text: &str, expected: u32) -> Result<(u3
     if before == 0 {
         return Err(PasteOutcome::Failed);
     }
-    let saved = if state.owns(before) {
-        None
-    } else {
-        match session.save() {
-            Ok(s) if s.unrendered() == 0 => Some(s),
-            Ok(_) => {
-                debug_log::event("paste.snapshot_skipped", json!({"reason":"unrendered"}));
-                None
-            }
-            Err((reason, _)) => {
-                debug_log::event("paste.snapshot_skipped", json!({"reason":reason}));
-                None
-            }
-        }
+    let save = || {
+        let result = match restrictions {
+            Restrictions::Normal => session.save(),
+            #[cfg(feature = "test-hooks")]
+            Restrictions::Shell => Err((clipboard::SaveError::Unsupported, None)),
+            #[cfg(feature = "test-hooks")]
+            Restrictions::TinySnapshot => session.save_bounded(1),
+        };
+        result
+            .map(|snapshot| {
+                let missing = snapshot.unrendered();
+                (snapshot, missing)
+            })
+            .map_err(|(reason, _)| reason)
     };
-    // Delayed rendering may have taken a long time. Do not publish
-    // after cancellation or a move, even if no reliable snapshot exists.
-    if slot.peek() != Armed::Ready(target) || focus::foreground_thread(&target).is_none() {
-        return Err(PasteOutcome::TargetChanged);
-    }
-    if !session.put_transient(text) {
-        if clipboard::sequence() != before {
-            let failed_mark = clipboard::sequence();
-            let generation = state.publish(before, failed_mark, saved);
-            if let Decision::Restore(original) = state.finish(generation, failed_mark) {
-                session.put_back(&original);
-            }
+    with_preserved(state.owns(before), save, |saved| {
+        // Delayed rendering may have taken a long time. Do not publish
+        // after cancellation or a move.
+        if slot.peek() != Armed::Ready(target) || focus::foreground_thread(&target).is_none() {
+            return Err(PasteOutcome::TargetChanged);
         }
-        return Err(PasteOutcome::Failed);
-    }
-    let mark = clipboard::sequence();
-    let generation = state.publish(before, mark, saved);
-    let pending = state.owns(mark).then_some(Pending { generation, delay: Duration::ZERO });
-    Ok((mark, pending))
+        if !session.put_transient(text) {
+            if clipboard::sequence() != before {
+                let failed_mark = clipboard::sequence();
+                let generation = state.publish(before, failed_mark, saved);
+                if let Decision::Restore(original) = state.finish(generation, failed_mark) {
+                    session.put_back(&original);
+                }
+            }
+            return Err(PasteOutcome::Failed);
+        }
+        let mark = clipboard::sequence();
+        let generation = state.publish(before, mark, saved);
+        let pending = state.owns(mark).then_some(Pending { generation, delay: Duration::ZERO });
+        Ok((mark, pending))
+    })
+    .map_err(|reason| {
+        debug_log::event(
+            "paste.snapshot_refused",
+            json!({"reason":reason.unwrap_or(clipboard::SaveError::Unreadable)}),
+        );
+        PasteOutcome::ClipboardUnsafe
+    })?
 }
 
 pub(super) fn paste(
@@ -168,12 +193,18 @@ pub(super) fn paste(
     target: Target,
     text: &str,
     shortcut: Option<Hotkey>,
+    restrictions: Restrictions,
 ) -> (PasteOutcome, Option<Pending>) {
     let refuse = |reason| (slot.settle(reason), None);
     let Some(app) = focus::application(target.pid) else { return refuse(PasteOutcome::Unsupported) };
     let class = focus::class_name(target.window);
     let control = focus::class_name(target.control);
-    if paste_target::is_shell_target(&class, &app, &control) {
+    let shell = paste_target::is_shell_target(&class, &app, &control);
+    #[cfg(feature = "test-hooks")]
+    let shell = shell
+        || (matches!(restrictions, Restrictions::Shell)
+            && paste_target::is_shell_target("Shell_TrayWnd", "explorer.exe", &control));
+    if shell {
         return refuse(PasteOutcome::Shell);
     }
     if target.pinned
@@ -199,7 +230,7 @@ pub(super) fn paste(
     if slot.peek() != Armed::Ready(target) {
         return refuse(PasteOutcome::TargetChanged);
     }
-    let (mark, mut pending) = match prepare(slot, target, text, expected) {
+    let (mark, mut pending) = match prepare(slot, target, text, expected, restrictions) {
         Ok(result) => result,
         Err(reason) => return refuse(reason),
     };
@@ -220,16 +251,20 @@ pub(super) fn paste(
     if let Err(reason) = slot.take(target) {
         return (reason, pending);
     }
-    if !send(thread, chord::terminal(&app)) {
-        if let Some(p) = pending {
-            RESTORE.lock().unwrap_or_else(PoisonError::into_inner).keep(p.generation);
-        }
-        let outcome =
-            if clipboard::sequence() == mark { PasteOutcome::ChordRefused } else { PasteOutcome::ClipboardChanged };
-        return (outcome, None);
-    }
-    if let Some(p) = &mut pending {
+    let sent = send(thread, chord::terminal(&app));
+    // A short batch can still have reached V-down. Give the target time
+    // to consume that paste before restoring, never send the chord again.
+    if !matches!(sent, Sent::Refused)
+        && let Some(p) = &mut pending
+    {
         p.delay = Duration::from_millis(if remote { 3000 } else { 500 });
     }
-    (PasteOutcome::Pasted, pending)
+    let outcome = if matches!(sent, Sent::Complete) {
+        PasteOutcome::Pasted
+    } else if clipboard::sequence() == mark {
+        PasteOutcome::ChordRefused
+    } else {
+        PasteOutcome::ClipboardChanged
+    };
+    (outcome, pending)
 }
