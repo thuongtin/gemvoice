@@ -26,6 +26,7 @@ pub enum PasteOutcome {
     Shell,
     ModifiersHeld,
     ClipboardChanged,
+    ClipboardUnsafe,
     /// Explicit clipboard copy.
     Copied,
     /// The control did not take the text.
@@ -58,6 +59,7 @@ pub fn message(outcome: PasteOutcome) -> &'static str {
         PasteOutcome::Shell => "Not typed on the desktop or taskbar. The text is in History",
         PasteOutcome::ModifiersHeld => "Not typed: release modifier keys. The text is in History",
         PasteOutcome::ClipboardChanged => "Not typed: the clipboard changed. The text is in History",
+        PasteOutcome::ClipboardUnsafe => "Not typed: the clipboard could not be preserved. The text is in History",
         PasteOutcome::Copied => "Copied to the clipboard",
         PasteOutcome::Kept => "Saved to History",
         PasteOutcome::Failed => "Not typed: the field did not take the text. The text is in History",
@@ -219,8 +221,9 @@ fn target_for_delivery(
     if (current.is_none() || current.as_ref().is_some_and(&is_shell))
         && matches!(slot.peek(), Armed::Ready(_))
         && let Some(candidate) = return_to.filter(|t| !t.pinned)
-        && return_to_window(candidate)
     {
+        // A failed recall only means the starting window did not come forward.
+        return_to_window(candidate);
         current = look();
     }
     match slot.peek() {

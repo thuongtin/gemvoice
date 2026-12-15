@@ -92,6 +92,39 @@ fn recover_only_from_shell_or_absent_foreground() {
 }
 
 #[test]
+fn failed_recall_rereads_foreground_and_inserts_into_a_different_editor() {
+    for initial in [None, Some(field(SHELL_CONTROL))] {
+        let slot = Slot::new();
+        let starting = field(1);
+        let editor = Target { window: 8, pid: 7, ..field(5) };
+        let current = Cell::new(initial);
+        let captures = Cell::new(0);
+        slot.arm(Some(starting));
+        let find = |return_to| {
+            target_for_delivery(
+                &slot,
+                return_to,
+                || {
+                    captures.set(captures.get() + 1);
+                    current.get()
+                },
+                |t| t.control == SHELL_CONTROL,
+                |candidate| {
+                    assert_eq!(candidate, starting);
+                    current.set(Some(editor));
+                    false
+                },
+            )
+        };
+        let mut recorder = Recorder::default();
+        let outcome = deliver_with(&slot, "sample", true, find, |_| EDIT, &mut recorder).outcome;
+        assert_eq!(outcome, PasteOutcome::Pasted);
+        assert_eq!(captures.get(), 2);
+        assert_eq!(recorder.written, [(editor, "sample".into(), false)]);
+    }
+}
+
+#[test]
 fn armed_without_a_starting_window_still_pastes_and_can_cancel() {
     let slot = Slot::new();
     let mut recorder = Recorder::default();

@@ -96,6 +96,7 @@ pub(super) enum SnapshotOutcome<E> {
     Skipped(Option<E>),
 }
 
+/// Select the original bytes, without deciding whether an unrestorable write is allowed.
 #[cfg(any(windows, test))]
 pub(super) fn resolve_snapshot<S, E>(
     owns: bool,
@@ -117,7 +118,7 @@ mod preservation_tests {
     use proptest::prelude::*;
 
     #[test]
-    fn an_unreadable_clipboard_still_pastes_and_restores_nothing() {
+    fn publishing_without_a_snapshot_supersedes_the_previous_restore() {
         for failed in [Err("too_large"), Err("unreadable"), Ok(("partial", 1))] {
             let mut state = ClipboardRestore::new();
             let old = state.publish(0, 1, Some("original"));

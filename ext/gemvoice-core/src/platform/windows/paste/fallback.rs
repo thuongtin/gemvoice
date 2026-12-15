@@ -138,7 +138,50 @@ fn require_ready(slot: &Slot) -> Result<(), PasteOutcome> {
     }
 }
 
-fn prepare(slot: &Slot, text: &str, restrictions: Restrictions) -> Result<(u32, Option<Pending>), PasteOutcome> {
+struct ChordTarget {
+    thread: u32,
+    app: String,
+}
+
+enum Prepared {
+    Reversible { mark: u32, pending: Pending },
+    Committed { mark: Option<u32>, target: ChordTarget },
+    Finished(PasteOutcome),
+}
+
+fn checked_chord_target() -> Result<ChordTarget, PasteOutcome> {
+    let current = checked_foreground()?;
+    let (thread, app) = focus::foreground_info(&current).ok_or(PasteOutcome::NoTarget)?;
+    Ok(ChordTarget { thread, app })
+}
+
+/// With no original to restore, take the slot before the only clipboard write.
+/// An unsuccessful write is a committed failure, not a cancellable refusal.
+fn commit_without_restore(
+    slot: &Slot,
+    look: impl FnOnce() -> Result<ChordTarget, PasteOutcome>,
+    modifiers_blocked: impl FnOnce() -> bool,
+    publish: impl FnOnce() -> Option<u32>,
+) -> Result<Prepared, PasteOutcome> {
+    let target = look()?;
+    if is_remote(&target.app) {
+        return Err(PasteOutcome::ClipboardUnsafe);
+    }
+    if modifiers_blocked() {
+        return Err(PasteOutcome::ModifiersHeld);
+    }
+    if let Err(reason) = slot.take() {
+        return Ok(Prepared::Finished(reason));
+    }
+    Ok(Prepared::Committed { mark: publish(), target })
+}
+
+fn prepare(
+    slot: &Slot,
+    text: &str,
+    shortcut: Option<Hotkey>,
+    restrictions: Restrictions,
+) -> Result<Prepared, PasteOutcome> {
     let mut state = RESTORE.lock().unwrap_or_else(PoisonError::into_inner);
     let owner = Owner::new();
     let session = owner.open().ok_or(PasteOutcome::Failed)?;
@@ -146,7 +189,8 @@ fn prepare(slot: &Slot, text: &str, restrictions: Restrictions) -> Result<(u32, 
     if before == 0 {
         return Err(PasteOutcome::Failed);
     }
-    let (saved, outcome) = resolve_snapshot(state.owns(before), || {
+    let owns = state.owns(before);
+    let (saved, outcome) = resolve_snapshot(owns, || {
         let result = match restrictions {
             Restrictions::Normal => session.save(),
             #[cfg(feature = "test-hooks")]
@@ -169,29 +213,100 @@ fn prepare(slot: &Slot, text: &str, restrictions: Restrictions) -> Result<(u32, 
             }),
         );
     }
-    // Snapshotting can wait on delayed rendering. Check again before writing.
+    let reversible = owns || saved.is_some();
+    let publish = || {
+        if !session.put_transient(text) {
+            let failed_mark = clipboard::sequence();
+            if failed_mark != before {
+                let generation = state.publish(before, failed_mark, saved);
+                if let Decision::Restore(original) = state.finish(generation, failed_mark) {
+                    session.put_back(&original);
+                }
+            }
+            return None;
+        }
+        let mark = clipboard::sequence();
+        let generation = state.publish(before, mark, saved);
+        Some((mark, generation))
+    };
+    // Snapshotting can wait on delayed rendering. Recheck before publication.
+    if !reversible {
+        return commit_without_restore(
+            slot,
+            checked_chord_target,
+            || blocked(shortcut),
+            || publish().map(|(mark, _)| mark),
+        );
+    }
     if checked_foreground()?.pinned {
         return Err(PasteOutcome::NoTarget);
     }
     require_ready(slot)?;
-    if !session.put_transient(text) {
-        let failed_mark = clipboard::sequence();
-        if failed_mark != before {
-            let generation = state.publish(before, failed_mark, saved);
-            if let Decision::Restore(original) = state.finish(generation, failed_mark) {
-                session.put_back(&original);
-            }
-        }
-        return Err(PasteOutcome::Failed);
-    }
-    let mark = clipboard::sequence();
-    let generation = state.publish(before, mark, saved);
-    let pending = state.owns(mark).then_some(Pending { generation, delay: Duration::ZERO });
-    Ok((mark, pending))
+    let (mark, generation) = publish().ok_or(PasteOutcome::Failed)?;
+    Ok(Prepared::Reversible { mark, pending: Pending { generation, delay: Duration::ZERO } })
 }
 
 fn is_remote(app: &str) -> bool {
     matches!(app, "mstsc.exe" | "msrdc.exe")
+}
+
+fn sent_outcome(sent: Sent, mark: u32, sequence: impl FnOnce() -> u32) -> PasteOutcome {
+    if matches!(sent, Sent::Complete) {
+        PasteOutcome::Pasted
+    } else if sequence() == mark {
+        PasteOutcome::ChordRefused
+    } else {
+        PasteOutcome::ClipboardChanged
+    }
+}
+
+fn finish_committed(
+    mark: Option<u32>,
+    target: ChordTarget,
+    sequence: impl Fn() -> u32,
+    emit: impl FnOnce(u32, bool) -> Sent,
+) -> PasteOutcome {
+    let Some(mark) = mark else { return PasteOutcome::Failed };
+    if mark == 0 || sequence() != mark {
+        return PasteOutcome::ClipboardChanged;
+    }
+    let sent = emit(target.thread, chord::terminal(&target.app));
+    sent_outcome(sent, mark, sequence)
+}
+
+fn remote_lead_in(slot: &Slot, mut pause: impl FnMut(Duration)) -> Result<(), PasteOutcome> {
+    for _ in 0..20 {
+        require_ready(slot)?;
+        pause(Duration::from_millis(20));
+    }
+    require_ready(slot)
+}
+
+fn finish_reversible(
+    slot: &Slot,
+    mark: u32,
+    mut pending: Pending,
+    lead_in: impl FnOnce() -> Result<(), PasteOutcome>,
+    checked_chord: impl FnOnce() -> Result<ChordTarget, PasteOutcome>,
+    sequence: impl Fn() -> u32,
+    emit: impl FnOnce(u32, bool) -> Sent,
+) -> (PasteOutcome, Option<Pending>) {
+    let target = match lead_in().and_then(|()| checked_chord()) {
+        Ok(target) => target,
+        Err(reason) => return (slot.settle(reason), Some(pending)),
+    };
+    if mark == 0 || sequence() != mark {
+        return (slot.settle(PasteOutcome::ClipboardChanged), Some(pending));
+    }
+    if let Err(reason) = slot.take() {
+        return (reason, Some(pending));
+    }
+    let sent = emit(target.thread, chord::terminal(&target.app));
+    // A short batch can still have reached V-down. Do not retry.
+    if !matches!(sent, Sent::Refused) {
+        pending.delay = Duration::from_millis(if is_remote(&target.app) { 3000 } else { 500 });
+    }
+    (sent_outcome(sent, mark, sequence), Some(pending))
 }
 
 pub(super) fn paste(
@@ -240,45 +355,33 @@ pub(super) fn paste(
         FocusDecision::ReadOnly => return refuse(PasteOutcome::ReadOnly),
     }
     let app = focus::application(now.pid).unwrap_or_default();
-    let (mark, mut pending) = match prepare(slot, text, restrictions) {
-        Ok(result) => result,
-        Err(reason) => return refuse(reason),
-    };
-    if is_remote(&app) {
-        for _ in 0..20 {
-            if let Err(reason) = require_ready(slot) {
-                return (slot.settle(reason), pending);
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    match prepare(slot, text, shortcut, restrictions) {
+        Err(reason) => refuse(reason),
+        Ok(Prepared::Finished(reason)) => (reason, None),
+        Ok(Prepared::Committed { mark, target }) => (finish_committed(mark, target, clipboard::sequence, send), None),
+        Ok(Prepared::Reversible { mark, pending }) => finish_reversible(
+            slot,
+            mark,
+            pending,
+            || {
+                if is_remote(&app) {
+                    remote_lead_in(slot, std::thread::sleep)?;
+                }
+                Ok(())
+            },
+            || {
+                let target = checked_chord_target()?;
+                if blocked(shortcut) {
+                    return Err(PasteOutcome::ModifiersHeld);
+                }
+                Ok(target)
+            },
+            clipboard::sequence,
+            send,
+        ),
     }
-    let (thread, app_now) =
-        match checked_foreground().and_then(|current| focus::foreground_info(&current).ok_or(PasteOutcome::NoTarget)) {
-            Ok(info) => info,
-            Err(reason) => return (slot.settle(reason), pending),
-        };
-    if blocked(shortcut) {
-        return (slot.settle(PasteOutcome::ModifiersHeld), pending);
-    }
-    if mark == 0 || clipboard::sequence() != mark {
-        return (slot.settle(PasteOutcome::ClipboardChanged), pending);
-    }
-    if let Err(reason) = slot.take() {
-        return (reason, pending);
-    }
-    let sent = send(thread, chord::terminal(&app_now));
-    // A short batch can still have reached V-down. Do not retry.
-    if !matches!(sent, Sent::Refused)
-        && let Some(p) = &mut pending
-    {
-        p.delay = Duration::from_millis(if is_remote(&app_now) { 3000 } else { 500 });
-    }
-    let outcome = if matches!(sent, Sent::Complete) {
-        PasteOutcome::Pasted
-    } else if clipboard::sequence() == mark {
-        PasteOutcome::ChordRefused
-    } else {
-        PasteOutcome::ClipboardChanged
-    };
-    (outcome, pending)
 }
+
+#[cfg(test)]
+#[path = "fallback_tests.rs"]
+mod tests;
