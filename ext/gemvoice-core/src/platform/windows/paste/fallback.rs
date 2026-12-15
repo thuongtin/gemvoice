@@ -143,9 +143,14 @@ struct ChordTarget {
     app: String,
 }
 
+struct ReversiblePaste {
+    mark: u32,
+    pending: Pending,
+}
+
 enum Prepared {
-    Reversible { mark: u32, pending: Pending },
-    Committed { mark: Option<u32>, target: ChordTarget },
+    Reversible(ReversiblePaste),
+    Committed { mark: Option<u32> },
     Finished(PasteOutcome),
 }
 
@@ -153,6 +158,11 @@ fn checked_chord_target() -> Result<ChordTarget, PasteOutcome> {
     let current = checked_foreground()?;
     let (thread, app) = focus::foreground_info(&current).ok_or(PasteOutcome::NoTarget)?;
     Ok(ChordTarget { thread, app })
+}
+
+fn checked_local_target(look: impl FnOnce() -> Result<ChordTarget, PasteOutcome>) -> Result<ChordTarget, PasteOutcome> {
+    let target = look()?;
+    if is_remote(&target.app) { Err(PasteOutcome::ClipboardUnsafe) } else { Ok(target) }
 }
 
 /// With no original to restore, take the slot before the only clipboard write.
@@ -163,17 +173,14 @@ fn commit_without_restore(
     modifiers_blocked: impl FnOnce() -> bool,
     publish: impl FnOnce() -> Option<u32>,
 ) -> Result<Prepared, PasteOutcome> {
-    let target = look()?;
-    if is_remote(&target.app) {
-        return Err(PasteOutcome::ClipboardUnsafe);
-    }
+    checked_local_target(look)?;
     if modifiers_blocked() {
         return Err(PasteOutcome::ModifiersHeld);
     }
     if let Err(reason) = slot.take() {
         return Ok(Prepared::Finished(reason));
     }
-    Ok(Prepared::Committed { mark: publish(), target })
+    Ok(Prepared::Committed { mark: publish() })
 }
 
 fn prepare(
@@ -243,7 +250,7 @@ fn prepare(
     }
     require_ready(slot)?;
     let (mark, generation) = publish().ok_or(PasteOutcome::Failed)?;
-    Ok(Prepared::Reversible { mark, pending: Pending { generation, delay: Duration::ZERO } })
+    Ok(Prepared::Reversible(ReversiblePaste { mark, pending: Pending { generation, delay: Duration::ZERO } }))
 }
 
 fn is_remote(app: &str) -> bool {
@@ -262,12 +269,25 @@ fn sent_outcome(sent: Sent, mark: u32, sequence: impl FnOnce() -> u32) -> PasteO
 
 fn finish_committed(
     mark: Option<u32>,
-    target: ChordTarget,
+    look: impl FnOnce() -> Result<ChordTarget, PasteOutcome>,
+    modifiers_blocked: impl FnOnce() -> bool,
     sequence: impl Fn() -> u32,
     emit: impl FnOnce(u32, bool) -> Sent,
 ) -> PasteOutcome {
     let Some(mark) = mark else { return PasteOutcome::Failed };
     if mark == 0 || sequence() != mark {
+        return PasteOutcome::ClipboardChanged;
+    }
+    // Clipboard publication can wait on the previous owner. Check the live
+    // destination and modifiers after the clipboard session has closed.
+    if modifiers_blocked() {
+        return PasteOutcome::ModifiersHeld;
+    }
+    let target = match checked_local_target(look) {
+        Ok(target) => target,
+        Err(reason) => return reason,
+    };
+    if sequence() != mark {
         return PasteOutcome::ClipboardChanged;
     }
     let sent = emit(target.thread, chord::terminal(&target.app));
@@ -284,17 +304,29 @@ fn remote_lead_in(slot: &Slot, mut pause: impl FnMut(Duration)) -> Result<(), Pa
 
 fn finish_reversible(
     slot: &Slot,
-    mark: u32,
-    mut pending: Pending,
-    lead_in: impl FnOnce() -> Result<(), PasteOutcome>,
-    checked_chord: impl FnOnce() -> Result<ChordTarget, PasteOutcome>,
+    prepared: ReversiblePaste,
+    mut look: impl FnMut() -> Result<ChordTarget, PasteOutcome>,
+    pause: impl FnMut(Duration),
+    modifiers_blocked: impl FnOnce() -> bool,
     sequence: impl Fn() -> u32,
     emit: impl FnOnce(u32, bool) -> Sent,
 ) -> (PasteOutcome, Option<Pending>) {
-    let target = match lead_in().and_then(|()| checked_chord()) {
+    let ReversiblePaste { mark, mut pending } = prepared;
+    let live_target = look().and_then(|target| {
+        if is_remote(&target.app) {
+            remote_lead_in(slot, pause)?;
+            look()
+        } else {
+            Ok(target)
+        }
+    });
+    let target = match live_target {
         Ok(target) => target,
         Err(reason) => return (slot.settle(reason), Some(pending)),
     };
+    if modifiers_blocked() {
+        return (slot.settle(PasteOutcome::ModifiersHeld), Some(pending));
+    }
     if mark == 0 || sequence() != mark {
         return (slot.settle(PasteOutcome::ClipboardChanged), Some(pending));
     }
@@ -354,28 +386,18 @@ pub(super) fn paste(
         FocusDecision::Elevated => return refuse(PasteOutcome::Elevated),
         FocusDecision::ReadOnly => return refuse(PasteOutcome::ReadOnly),
     }
-    let app = focus::application(now.pid).unwrap_or_default();
     match prepare(slot, text, shortcut, restrictions) {
         Err(reason) => refuse(reason),
         Ok(Prepared::Finished(reason)) => (reason, None),
-        Ok(Prepared::Committed { mark, target }) => (finish_committed(mark, target, clipboard::sequence, send), None),
-        Ok(Prepared::Reversible { mark, pending }) => finish_reversible(
+        Ok(Prepared::Committed { mark }) => {
+            (finish_committed(mark, checked_chord_target, || blocked(shortcut), clipboard::sequence, send), None)
+        }
+        Ok(Prepared::Reversible(prepared)) => finish_reversible(
             slot,
-            mark,
-            pending,
-            || {
-                if is_remote(&app) {
-                    remote_lead_in(slot, std::thread::sleep)?;
-                }
-                Ok(())
-            },
-            || {
-                let target = checked_chord_target()?;
-                if blocked(shortcut) {
-                    return Err(PasteOutcome::ModifiersHeld);
-                }
-                Ok(target)
-            },
+            prepared,
+            checked_chord_target,
+            std::thread::sleep,
+            || blocked(shortcut),
             clipboard::sequence,
             send,
         ),

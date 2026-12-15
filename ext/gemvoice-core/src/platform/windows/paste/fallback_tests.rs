@@ -42,13 +42,14 @@ fn without_snapshot(
     let result = match commit {
         Err(reason) => slot.settle(reason),
         Ok(Prepared::Finished(reason)) => reason,
-        Ok(Prepared::Committed { mark, target }) => {
+        Ok(Prepared::Committed { mark }) => {
             if external_copy {
                 sequence.set(7);
             }
             finish_committed(
                 mark,
-                target,
+                || Ok(chord_target("msedge.exe")),
+                || false,
                 || sequence.get(),
                 |thread, terminal| {
                     assert_eq!(thread, 71);
@@ -59,7 +60,7 @@ fn without_snapshot(
                 },
             )
         }
-        Ok(Prepared::Reversible { .. }) => panic!("a skipped snapshot has no restore"),
+        Ok(Prepared::Reversible(_)) => panic!("a skipped snapshot has no restore"),
     };
     assert_eq!(slot.peek(), Armed::Empty);
     (result, writes.get(), sends.get())
@@ -94,20 +95,22 @@ fn reversible_remote_cancel(cancel_on_tick: usize) {
     let generation = board.publish(5, mark, Some("original"));
     let pending = Pending { generation, delay: Duration::ZERO };
     let mut ticks = 0;
+    let looks = Cell::new(0);
     let (outcome, pending) = finish_reversible(
         &slot,
-        mark,
-        pending,
+        ReversiblePaste { mark, pending },
         || {
-            remote_lead_in(&slot, |delay| {
-                assert_eq!(delay, Duration::from_millis(20));
-                ticks += 1;
-                if ticks == cancel_on_tick {
-                    assert!(slot.cancel());
-                }
-            })
+            assert_eq!(looks.replace(1), 0, "a cancelled lead-in must not recheck the target");
+            Ok(chord_target("mstsc.exe"))
         },
-        || panic!("a cancelled lead-in must not reach the chord checks"),
+        |delay| {
+            assert_eq!(delay, Duration::from_millis(20));
+            ticks += 1;
+            if ticks == cancel_on_tick {
+                assert!(slot.cancel());
+            }
+        },
+        || panic!("a cancelled lead-in must not reach modifier checks"),
         || mark,
         |_, _| panic!("a cancelled lead-in must not send keys"),
     );
@@ -156,4 +159,125 @@ proptest! {
     fn reversible_remote_cancellation_keeps_original_on_any_tick(tick in 1..=20usize) {
         reversible_remote_cancel(tick);
     }
+}
+
+#[test]
+fn reversible_local_to_remote_during_prepare_uses_fresh_pacing_and_destination() {
+    for (after_wait, restore_ms) in [("mstsc.exe", 3000), ("WindowsTerminal.exe", 500)] {
+        let slot = Slot::new();
+        slot.arm(None);
+        let foreground = Cell::new((10, "msedge.exe"));
+        let elapsed = Cell::new(Duration::ZERO);
+        let captures = Cell::new(0);
+        // Delayed rendering switches from Edge to RDP before publication returns.
+        let mut board = ClipboardRestore::new();
+        assert_eq!(foreground.replace((20, "mstsc.exe")), (10, "msedge.exe"));
+        let generation = board.publish(5, 6, Some("original"));
+        let prepared = ReversiblePaste { mark: 6, pending: Pending { generation, delay: Duration::ZERO } };
+        let (outcome, pending) = finish_reversible(
+            &slot,
+            prepared,
+            || {
+                let seen = captures.get();
+                captures.set(seen + 1);
+                assert_eq!(elapsed.get(), Duration::from_millis(400 * seen));
+                let (thread, app) = foreground.get();
+                Ok(ChordTarget { thread, app: app.into() })
+            },
+            |duration| {
+                assert_eq!(duration, Duration::from_millis(20));
+                elapsed.set(elapsed.get() + duration);
+                if elapsed.get() == Duration::from_millis(400) {
+                    foreground.set((30, after_wait));
+                }
+            },
+            || {
+                assert_eq!(captures.get(), 2);
+                false
+            },
+            || 6,
+            |thread, shifted| {
+                assert_eq!(elapsed.get(), Duration::from_millis(400));
+                assert_eq!(captures.get(), 2);
+                assert_eq!(thread, 30);
+                assert_eq!(shifted, after_wait == "WindowsTerminal.exe");
+                Sent::Complete
+            },
+        );
+        assert_eq!(outcome, PasteOutcome::Pasted);
+        assert_eq!(pending.unwrap().delay, Duration::from_millis(restore_ms));
+    }
+}
+
+/// Simulate a foreground/modifier change while the clipboard owner handles publication.
+fn committed_with_changed_target(
+    after_write: Result<ChordTarget, PasteOutcome>,
+    modifiers_after_write: bool,
+) -> (PasteOutcome, Option<(u32, bool)>) {
+    let slot = Slot::new();
+    slot.arm(None);
+    let foreground = Cell::new(Some(Ok(chord_target("msedge.exe"))));
+    let modifiers = Cell::new(false);
+    let Prepared::Committed { mark } = commit_without_restore(
+        &slot,
+        || foreground.take().unwrap(),
+        || modifiers.get(),
+        || {
+            foreground.set(Some(after_write));
+            modifiers.set(modifiers_after_write);
+            Some(6)
+        },
+    )
+    .unwrap() else {
+        panic!("Edge publication should commit");
+    };
+    let chord = Cell::new(None);
+    let outcome = finish_committed(
+        mark,
+        || foreground.take().unwrap(),
+        || modifiers.get(),
+        || 6,
+        |thread, shifted| {
+            assert!(chord.replace(Some((thread, shifted))).is_none());
+            Sent::Complete
+        },
+    );
+    (outcome, chord.get())
+}
+
+#[test]
+fn committed_edge_to_terminal_uses_new_thread_and_shifted_chord() {
+    let target = ChordTarget { thread: 99, app: "WindowsTerminal.exe".into() };
+    assert_eq!(committed_with_changed_target(Ok(target), false), (PasteOutcome::Pasted, Some((99, true))));
+}
+
+#[test]
+fn committed_foreground_or_modifier_refusals_never_send_a_chord() {
+    for reason in [PasteOutcome::Shell, PasteOutcome::Elevated, PasteOutcome::NoTarget, PasteOutcome::ReadOnly] {
+        assert_eq!(committed_with_changed_target(Err(reason), false), (reason, None));
+    }
+    assert_eq!(
+        committed_with_changed_target(Ok(chord_target("mstsc.exe")), false),
+        (PasteOutcome::ClipboardUnsafe, None),
+    );
+    assert_eq!(
+        committed_with_changed_target(Ok(chord_target("msedge.exe")), true),
+        (PasteOutcome::ModifiersHeld, None),
+    );
+}
+
+#[test]
+fn committed_clipboard_change_during_target_checks_never_sends_a_chord() {
+    let sequence = Cell::new(6);
+    let outcome = finish_committed(
+        Some(6),
+        || {
+            sequence.set(7);
+            Ok(chord_target("msedge.exe"))
+        },
+        || false,
+        || sequence.get(),
+        |_, _| panic!("the user's newer clipboard item must not be pasted"),
+    );
+    assert_eq!(outcome, PasteOutcome::ClipboardChanged);
 }
