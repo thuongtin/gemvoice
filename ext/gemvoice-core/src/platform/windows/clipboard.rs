@@ -1,24 +1,62 @@
 //! Windows clipboard access for explicit Copy, transient pastes and snapshots.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows_sys::Win32::Graphics::Gdi::{DeleteEnhMetaFile, GetEnhMetaFileBits, SetEnhMetaFileBits};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW,
+};
 
 use super::clipboard_policy::{self, Save};
 
 /// The most a fixture clipboard may hold before snapshotting is refused.
 const MAX_SAVED_BYTES: usize = 128 * 1024 * 1024;
 
-/// How often and how long opening a busy clipboard is retried.
-const OPEN_ATTEMPTS: u32 = 10;
-const OPEN_RETRY: Duration = Duration::from_millis(20);
+#[derive(Clone, Copy)]
+pub(super) enum OpenPhase {
+    Explicit,
+    SnapshotPublish,
+    Restore,
+}
+
+impl OpenPhase {
+    fn budget(self) -> Duration {
+        Duration::from_millis(match self {
+            Self::Explicit | Self::SnapshotPublish => 180,
+            Self::Restore => 350,
+        })
+    }
+}
+
+/// The first attempt is immediate, then 2, 4, 8, 16 and at most 20 ms
+/// between attempts. No attempts after the deadline (including oversleep).
+fn open_until<T>(
+    phase: OpenPhase,
+    mut cancelled: impl FnMut() -> bool,
+    mut attempt: impl FnMut() -> Option<T>,
+    elapsed: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> Option<T> {
+    let mut backoff = Duration::from_millis(2);
+    while !cancelled() && elapsed() <= phase.budget() {
+        if let Some(session) = attempt() {
+            return (!cancelled()).then_some(session);
+        }
+        let left = phase.budget().saturating_sub(elapsed());
+        if left.is_zero() {
+            break;
+        }
+        pause(left.min(backoff));
+        backoff = (backoff * 2).min(Duration::from_millis(20));
+    }
+    None
+}
 
 /// The clipboard's sequence number now.
 pub fn sequence() -> u32 {
@@ -56,19 +94,66 @@ impl Owner {
 
     /// Opens the clipboard, retrying while another app holds it.
     pub fn open(&self) -> Option<Session<'_>> {
+        self.open_for(OpenPhase::Explicit, || false)
+    }
+
+    pub(super) fn open_for(&self, phase: OpenPhase, cancelled: impl FnMut() -> bool) -> Option<Session<'_>> {
         if self.0.is_null() {
             return None;
         }
-        for attempt in 0..OPEN_ATTEMPTS {
-            if attempt > 0 {
-                std::thread::sleep(OPEN_RETRY);
-            }
-            // SAFETY: our own window.
-            if unsafe { OpenClipboard(self.0) } != 0 {
-                return Some(Session(std::marker::PhantomData));
+        let start = Instant::now();
+        open_until(
+            phase,
+            cancelled,
+            || {
+                // SAFETY: our own live window.
+                if unsafe { OpenClipboard(self.0) } != 0 { Some(Session { owner: self }) } else { None }
+            },
+            || start.elapsed(),
+            |delay| {
+                // Explicit Copy may run on the UI thread. Only a restore
+                // still owns a published clipboard and needs a pump here.
+                if matches!(phase, OpenPhase::Restore) {
+                    self.wait(delay);
+                } else {
+                    std::thread::sleep(delay);
+                }
+            },
+        )
+    }
+
+    pub(super) fn pump(&self) {
+        if !self.0.is_null() {
+            // SAFETY: only dispatch messages for this thread's private
+            // window. PeekMessage also services pending sent messages,
+            // including WM_DESTROYCLIPBOARD from a newer clipboard writer.
+            unsafe {
+                let mut message = MSG::default();
+                for _ in 0..8 {
+                    if PeekMessageW(&mut message, self.0, 0, 0, PM_REMOVE) == 0 {
+                        break;
+                    }
+                    DispatchMessageW(&message);
+                }
             }
         }
-        None
+    }
+
+    pub(super) fn wait(&self, duration: Duration) {
+        let start = Instant::now();
+        loop {
+            self.pump();
+            let left = duration.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(20)));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn inert() -> Self {
+        Self(std::ptr::null_mut())
     }
 }
 
@@ -88,7 +173,9 @@ impl Drop for Owner {
 }
 
 /// An open clipboard; closed when dropped.
-pub struct Session<'a>(std::marker::PhantomData<&'a Owner>);
+pub struct Session<'a> {
+    owner: &'a Owner,
+}
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
@@ -173,9 +260,15 @@ pub enum SaveError {
     Unreadable,
     /// More than [`MAX_SAVED_BYTES`].
     TooLarge,
+    Cancelled,
 }
 
 impl Session<'_> {
+    pub(super) fn owns_clipboard(&self) -> bool {
+        // SAFETY: only queries. The session keeps the window and lock alive.
+        unsafe { GetClipboardOwner() == self.owner.0 }
+    }
+
     /// The formats on the clipboard, in order.
     fn formats(&self) -> Result<Vec<u32>, (SaveError, Option<u32>)> {
         use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
@@ -193,48 +286,30 @@ impl Session<'_> {
         }
     }
 
-    /// Saves every format. Reading a delayed-rendered format asks its owner
-    /// to render it now.
-    pub fn save(&self) -> Result<Snapshot, (SaveError, Option<u32>)> {
-        self.save_bounded(MAX_SAVED_BYTES)
-    }
-
-    pub(super) fn save_bounded(&self, budget: usize) -> Result<Snapshot, (SaveError, Option<u32>)> {
+    /// Saves every format. A delayed owner may block inside GetClipboardData;
+    /// cancellation is checked between formats and before publication.
+    pub(super) fn save_cancellable(
+        &self,
+        tiny: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Snapshot, (SaveError, Option<u32>)> {
+        let budget = if tiny { 1 } else { MAX_SAVED_BYTES };
         let plan = clipboard_policy::plan(&self.formats()?, |f| clipboard_policy::ole_marker(&format_name(f)))
             .map_err(|f| (SaveError::Unsupported, Some(f)))?;
-        let mut saved = Vec::with_capacity(plan.len());
-        let mut total = 0usize;
-        let mut unrendered = 0usize;
-        for (format, how) in plan {
-            let read = match how {
-                Save::Synthesized | Save::OleMarker => continue,
-                // The size is checked before anything is copied, so an
-                // oversized clipboard never costs its size in memory.
-                Save::Global => read_global(format, budget - total).map(Data::Global),
-                Save::EnhMetafile => read_metafile(budget - total).map(Data::EnhMetafile),
-            };
-            let data = match read {
-                Read::Data(data) => data,
-                Read::Nothing => {
-                    unrendered += 1;
-                    continue;
-                }
-                Read::Failed => return Err((SaveError::Unreadable, Some(format))),
-                Read::TooLarge => return Err((SaveError::TooLarge, None)),
-            };
-            total += data.bytes().len();
-            saved.push((format, data));
-        }
-        Ok(Snapshot(saved, unrendered))
+        capture(plan, budget, cancelled, |format, how, left| match how {
+            Save::Global => read_global(format, left).map(Data::Global),
+            Save::EnhMetafile => read_metafile(left).map(Data::EnhMetafile),
+            Save::OleMarker | Save::Synthesized => unreachable!("skipped before reading"),
+        })
     }
 
     /// Empties the clipboard and puts `snapshot` back. Every block is made
     /// before the clipboard is emptied. Whether every format went in.
     pub fn put_back(&self, snapshot: &Snapshot) -> bool {
-        self.publish(snapshot, false)
+        self.publish(snapshot, false, || true)
     }
 
-    fn publish(&self, snapshot: &Snapshot, stop_on_error: bool) -> bool {
+    fn publish(&self, snapshot: &Snapshot, stop_on_error: bool, ready: impl FnOnce() -> bool) -> bool {
         let mut blocks: Vec<(u32, Option<HANDLE>, bool)> = snapshot
             .0
             .iter()
@@ -245,7 +320,7 @@ impl Session<'_> {
             .collect();
         let prepared = blocks.iter().all(|(_, h, _)| h.is_some());
         // SAFETY: the clipboard is open on this thread.
-        if !prepared || unsafe { EmptyClipboard() } == 0 {
+        if !prepared || !ready() || unsafe { EmptyClipboard() } == 0 {
             blocks.drain(..).for_each(|(_, h, metafile)| drop_handle(h, metafile));
             return false;
         }
@@ -268,21 +343,15 @@ impl Session<'_> {
 
     /// Publish exclusion formats first. A refused marker must never leave
     /// an unmarked transcript available to clipboard history or cloud sync.
-    pub(super) fn put_transient(&self, text: &str) -> bool {
+    pub(super) fn put_transient(&self, text: &str, ready: impl FnOnce() -> bool) -> bool {
         use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
-        let mut formats = Vec::new();
-        for name in super::chord::MARKERS {
+        let plan = transient(text, |name| {
             let wide: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
             // SAFETY: the name is NUL-terminated and lives through registration.
             let id = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
-            if id == 0 {
-                return false;
-            }
-            formats.push((id, Data::Global(0u32.to_le_bytes().to_vec())));
-        }
-        let bytes = text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect();
-        formats.push((u32::from(CF_UNICODETEXT), Data::Global(bytes)));
-        self.publish(&Snapshot(formats, 0), true)
+            (id != 0).then_some(id)
+        });
+        plan.is_some_and(|snapshot| self.publish(&snapshot, true, ready))
     }
 
     /// Empties the clipboard and puts `text` there, unmarked (the Copy button).
@@ -298,6 +367,53 @@ impl Session<'_> {
         }
         set(u32::from(CF_UNICODETEXT), block)
     }
+}
+
+fn capture(
+    plan: Vec<(u32, Save)>,
+    budget: usize,
+    cancelled: impl Fn() -> bool,
+    mut read: impl FnMut(u32, Save, usize) -> Read<Data>,
+) -> Result<Snapshot, (SaveError, Option<u32>)> {
+    let mut saved = Vec::with_capacity(plan.len());
+    let mut total = 0usize;
+    let mut unrendered = 0usize;
+    for (format, how) in plan {
+        if cancelled() {
+            return Err((SaveError::Cancelled, None));
+        }
+        if matches!(how, Save::Synthesized | Save::OleMarker) {
+            continue;
+        }
+        let read = read(format, how, budget - total);
+        let data = match read {
+            Read::Data(data) => data,
+            Read::Nothing => {
+                unrendered += 1;
+                continue;
+            }
+            Read::Failed => return Err((SaveError::Unreadable, Some(format))),
+            Read::TooLarge => return Err((SaveError::TooLarge, None)),
+        };
+        total += data.bytes().len();
+        saved.push((format, data));
+    }
+    Ok(Snapshot(saved, unrendered))
+}
+
+fn transient(text: &str, mut register: impl FnMut(&str) -> Option<u32>) -> Option<Snapshot> {
+    let mut formats = Vec::new();
+    for name in super::chord::MARKERS {
+        formats.push((register(name)?, Data::Global(0u32.to_le_bytes().to_vec())));
+    }
+    // Older managers expect presence only. If registration fails, keep
+    // the three mandatory Microsoft exclusions and deliver normally.
+    if let Some(id) = register(super::chord::LEGACY_MARKER) {
+        formats.push((id, Data::Global(0u32.to_le_bytes().to_vec())));
+    }
+    let bytes = text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect();
+    formats.push((u32::from(CF_UNICODETEXT), Data::Global(bytes)));
+    Some(Snapshot(formats, 0))
 }
 
 /// The formats that keep a clipboard entry out of the clipboard history
@@ -448,7 +564,7 @@ pub fn copy(text: &str) -> Result<(), CopyError> {
 pub fn read_snapshot() -> Result<Snapshot, (SaveError, Option<u32>)> {
     let owner = Owner::new();
     let session = owner.open().ok_or((SaveError::Busy, None))?;
-    session.save()
+    session.save_cancellable(false, || false)
 }
 
 #[cfg(feature = "test-hooks")]
@@ -463,3 +579,7 @@ pub fn write_snapshot(snapshot: &Snapshot) -> bool {
 pub fn snapshot_of(formats: Vec<(u32, Vec<u8>)>) -> Snapshot {
     Snapshot(formats.into_iter().map(|(f, b)| (f, Data::Global(b))).collect(), 0)
 }
+
+#[cfg(test)]
+#[path = "paste/clipboard_tests.rs"]
+mod tests;

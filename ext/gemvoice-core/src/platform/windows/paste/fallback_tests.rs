@@ -93,7 +93,7 @@ fn reversible_remote_cancel(cancel_on_tick: usize) {
     let mut board = ClipboardRestore::new();
     let mark = 6;
     let generation = board.publish(5, mark, Some("original"));
-    let pending = Pending { generation, delay: Duration::ZERO };
+    let pending = Pending { owner: Owner::inert(), generation, delay: Duration::ZERO };
     let mut ticks = 0;
     let looks = Cell::new(0);
     let (outcome, pending) = finish_reversible(
@@ -173,7 +173,8 @@ fn reversible_local_to_remote_during_prepare_uses_fresh_pacing_and_destination()
         let mut board = ClipboardRestore::new();
         assert_eq!(foreground.replace((20, "mstsc.exe")), (10, "msedge.exe"));
         let generation = board.publish(5, 6, Some("original"));
-        let prepared = ReversiblePaste { mark: 6, pending: Pending { generation, delay: Duration::ZERO } };
+        let prepared =
+            ReversiblePaste { mark: 6, pending: Pending { owner: Owner::inert(), generation, delay: Duration::ZERO } };
         let (outcome, pending) = finish_reversible(
             &slot,
             prepared,
@@ -280,4 +281,76 @@ fn committed_clipboard_change_during_target_checks_never_sends_a_chord() {
         |_, _| panic!("the user's newer clipboard item must not be pasted"),
     );
     assert_eq!(outcome, PasteOutcome::ClipboardChanged);
+}
+
+proptest! {
+    #[test]
+    fn committed_or_reversible_short_chord_never_retries(
+        reversible: bool, reached_v: bool, newer_copy: bool,
+    ) {
+        let calls = Cell::new(0);
+        let slot = Slot::new();
+        slot.arm(None);
+        let sequence = || if newer_copy && calls.get() > 0 { 7 } else { 6 };
+        let current = || Ok(chord_target("msedge.exe"));
+        let emit = |_, _| {
+            calls.set(calls.get() + 1);
+            if reached_v { Sent::PartialPaste } else { Sent::Refused }
+        };
+        let outcome = if reversible {
+            let prepared = ReversiblePaste {
+                mark: 6,
+                pending: Pending { owner: Owner::inert(), generation: 1, delay: Duration::ZERO },
+            };
+            let (outcome, pending) = finish_reversible(&slot, prepared, current,
+                |_| panic!("local chord"), || false, sequence, emit);
+            prop_assert_eq!(pending.unwrap().delay, Duration::from_millis(if reached_v { 500 } else { 0 }));
+            prop_assert!(slot.take().is_err());
+            outcome
+        } else {
+            finish_committed(Some(6), current, || false, sequence, emit)
+        };
+        prop_assert_eq!(calls.get(), 1);
+        prop_assert_eq!(outcome, if newer_copy && !reached_v { PasteOutcome::ClipboardChanged } else { PasteOutcome::ChordRefused });
+    }
+}
+
+#[test]
+fn overlapping_writer_cannot_block_previous_owner_pump_or_timeout_cleanup() {
+    use std::sync::mpsc::channel;
+    let mut original = ClipboardRestore::new();
+    let generation = original.publish(5, 6, Some("original"));
+    let state = Mutex::new(original);
+    let deadline = Duration::from_secs(3);
+    for timeout in [false, true] {
+        std::thread::scope(|scope| {
+            let (locked, locked_rx) = channel();
+            let (owner_released, owner_released_rx) = channel();
+            let state = &state;
+            let writer = scope.spawn(move || {
+                let mut state = state.lock().unwrap();
+                locked.send(()).unwrap();
+                // EmptyClipboard holds the state lock and waits for the old
+                // owner to pump or disappear before it can publish.
+                if owner_released_rx.recv_timeout(deadline).is_ok() {
+                    if timeout {
+                        state.publish(7, 8, Some("new original"));
+                    }
+                    true
+                } else {
+                    false
+                }
+            });
+            locked_rx.recv_timeout(deadline).unwrap();
+            assert!(!known_superseded(state, generation), "a contended probe must leave the owner responsive");
+            if timeout {
+                assert_eq!(abandon_restore(state, generation, || owner_released.send(()).unwrap()), "superseded");
+            } else {
+                owner_released.send(()).unwrap();
+            }
+            assert!(writer.join().unwrap(), "the owner must stay responsive while RESTORE is held");
+        });
+    }
+    assert!(known_superseded(&state, generation));
+    assert!(state.lock().unwrap().owns(8));
 }

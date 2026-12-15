@@ -6,6 +6,8 @@ pub(super) const MODIFIER_WAIT_LIMIT: Duration = Duration::from_secs(2);
 pub(super) const MARKERS: [&str; 3] =
     ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard", "ExcludeClipboardContentFromMonitorProcessing"];
 
+pub(super) const LEGACY_MARKER: &str = "Clipboard Viewer Ignore";
+
 pub(super) fn terminal(application: &str) -> bool {
     let name = application.to_ascii_lowercase();
     let stem = name.strip_suffix(".exe").unwrap_or(&name);
@@ -82,6 +84,7 @@ mod tests {
             assert!(!terminal(exe));
         }
         assert_eq!(MARKERS.len(), 3);
+        assert!(!MARKERS.contains(&LEGACY_MARKER));
         assert!(MARKERS.iter().all(|s| !s.contains('\0') && !s.is_empty()));
     }
 

@@ -9,6 +9,7 @@ mod promise;
 #[cfg(test)]
 pub(crate) use keys::guarded_chunks;
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -35,6 +36,7 @@ pub enum PasteOutcome {
     Cancelled,
     Interrupted,
     Manual,
+    ModifiersHeld,
 }
 
 pub(crate) fn message(outcome: PasteOutcome, paste_wanted: bool) -> &'static str {
@@ -49,6 +51,7 @@ pub(crate) fn message(outcome: PasteOutcome, paste_wanted: bool) -> &'static str
         PasteOutcome::FilePromise => "Clipboard has a pending file transfer. Your dictation is in History",
         PasteOutcome::Cancelled => "Typing cancelled. Check the field for partial text. Full text is in History",
         PasteOutcome::Interrupted => "Typing stopped. Check the field before copying from History",
+        PasteOutcome::ModifiersHeld => "Release modifier keys to paste. Text is in History",
         PasteOutcome::Manual => "Paste shortcut not sent. Press Command+V to paste manually",
     }
 }
@@ -67,6 +70,8 @@ pub fn copy(text: &str) -> bool {
 
 struct Pending {
     generation: u64,
+    mark: isize,
+    retention: Duration,
     offer: Option<promise::Offer>,
 }
 
@@ -89,9 +94,15 @@ fn after_paste(lazy: bool, read: bool, posted: bool) -> AfterPaste {
 
 impl Pending {
     fn finish(self, board: &NSPasteboard, text: &str, posted: bool) {
-        let read = posted && self.offer.as_ref().is_some_and(promise::Offer::read);
-        let action = after_paste(self.offer.is_some(), read, posted);
-        if action == AfterPaste::Restore {
+        let observation = self
+            .offer
+            .as_ref()
+            .filter(|_| posted)
+            .map_or(promise::Read::None, |offer| offer.read(self.generation, self.mark, board, self.retention));
+        let read = observation == promise::Read::AfterPost;
+        let rendered = read || observation == promise::Read::Ambiguous;
+        let action = after_paste(self.offer.is_some(), rendered, posted);
+        if action == AfterPaste::Restore && observation != promise::Read::Ambiguous {
             // Let AppKit finish the requesting callback before clearing the item.
             std::thread::sleep(Duration::from_millis(if read { 100 } else { 450 }));
         }
@@ -107,7 +118,10 @@ impl Pending {
                 _ => "failed",
             },
         };
-        debug_log::event("paste.restore", json!({"result":result,"read":read}));
+        debug_log::event(
+            "paste.restore",
+            json!({"result":result,"read":read,"ambiguous_read":observation == promise::Read::Ambiguous}),
+        );
     }
 }
 
@@ -161,6 +175,21 @@ fn clipboard_paste(
     let start = Instant::now();
     let code = layout::key_code();
     preparation.layout_us = start.elapsed().as_micros();
+    let identity = focus::TypingTarget::capture(target);
+    let same_focus =
+        || keys::frontmost(target) && focus::TypingTarget::capture(target) == identity && keys::frontmost(target);
+    if !keys::wait_for_release(cancel) {
+        return (
+            if cancel.load(Ordering::Acquire) { PasteOutcome::Cancelled } else { PasteOutcome::ModifiersHeld },
+            None,
+        );
+    }
+    if !same_focus() {
+        return (PasteOutcome::Interrupted, None);
+    }
+    if !keys::modifiers_released() {
+        return (PasteOutcome::ModifiersHeld, None);
+    }
     // Probe likely eager targets before locking. This is only a hint.
     preparation.delivery(restore, promise::available, focus::focused);
     let snapshot = Instant::now();
@@ -181,26 +210,58 @@ fn clipboard_paste(
     preparation.snapshot_us = snapshot.elapsed().as_micros();
     // A menu may have closed or opened while rendering the old board.
     let delivery = preparation.delivery(restore, promise::available, focus::focused);
-    if !keys::frontmost(target) {
-        return (PasteOutcome::Interrupted, None);
-    }
-    // Without a rollback snapshot, this is the commit point. A later
-    // Escape cannot undo the destructive write and must not skip Command+V.
-    if cancel.load(Ordering::Acquire) {
-        return (PasteOutcome::Cancelled, None);
-    }
-    let Some((mark, offer)) = delivery.publish(&board, text, before) else {
-        return (PasteOutcome::Failed, None);
+    let (mark, offer) = match publish_checked(same_focus, cancel, || delivery.publish(&board, text, before)) {
+        Ok(published) => published,
+        Err(outcome) => return (outcome, None),
     };
     let generation = state.publish(before, mark, saved);
+    if let Some(offer) = &offer {
+        offer.bind(generation);
+    }
     std::thread::sleep(gap);
-    let outcome =
-        post_published(&board, &mut state, generation, mark, cancel, |ready| keys::command_v(code, gap, target, ready));
+    let outcome = post_published(&board, &mut state, generation, mark, cancel, same_focus, |ready| {
+        keys::command_v(code, gap, || {
+            if !ready() || !keys::modifiers_released() {
+                return false;
+            }
+            if let Some(offer) = &offer {
+                offer.post_started();
+            }
+            true
+        })
+    });
+    if outcome == PasteOutcome::Pasted
+        && let Some(offer) = &offer
+    {
+        offer.post_completed();
+    }
     if matches!(delivery, Delivery::Eager { temporary: false }) || !state.owns(mark) {
         state.keep(generation);
         return (outcome, None);
     }
-    (outcome, Some(Pending { generation, offer }))
+    (
+        outcome,
+        Some(Pending {
+            generation,
+            mark,
+            retention: Duration::from_millis(if gap.as_millis() > 3 { 2000 } else { 900 }),
+            offer,
+        }),
+    )
+}
+
+fn publish_checked<T>(
+    same_focus: impl FnOnce() -> bool,
+    cancel: &AtomicBool,
+    publish: impl FnOnce() -> Option<T>,
+) -> Result<T, PasteOutcome> {
+    if !same_focus() {
+        return Err(PasteOutcome::Interrupted);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(PasteOutcome::Cancelled);
+    }
+    publish().ok_or(PasteOutcome::Failed)
 }
 
 fn post_published(
@@ -209,21 +270,31 @@ fn post_published(
     generation: u64,
     mark: isize,
     cancel: &AtomicBool,
+    same_focus: impl Fn() -> bool,
     post: impl FnOnce(&dyn Fn() -> bool) -> bool,
 ) -> PasteOutcome {
     // publish can carry over the previous dictation's original even if
     // restore was just turned off. Keep it until the key-down decision.
     let reversible = state.owns(mark);
-    let cancelled = || reversible && cancel.load(Ordering::Acquire);
-    if post(&|| board.changeCount() == mark && !cancelled()) {
+    let cancelled = || cancel.load(Ordering::Acquire);
+    let focus_refused = Cell::new(false);
+    if post(&|| {
+        let changed = !same_focus();
+        focus_refused.set(changed);
+        !changed && board.changeCount() == mark && !cancelled()
+    }) {
         return PasteOutcome::Pasted;
     }
     let current = board.changeCount();
-    if cancelled() {
+    if cancelled() || focus_refused.get() {
+        let outcome = if focus_refused.get() { PasteOutcome::Interrupted } else { PasteOutcome::Cancelled };
+        if !reversible {
+            return outcome;
+        }
         return match state.finish(generation, current) {
             Decision::Restore(saved) => {
                 if board::restore(board, saved, mark) {
-                    PasteOutcome::Cancelled
+                    outcome
                 } else {
                     PasteOutcome::Failed
                 }
@@ -384,7 +455,85 @@ mod tests {
     }
 
     #[test]
-    fn escape_between_publish_and_key_down_requires_a_rollback_snapshot() {
+    fn same_process_focus_change_during_snapshot_never_publishes() {
+        let _guard = private_board_guard();
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        let before = board::write_text(&board, "original", false, board.changeCount()).unwrap();
+        let original = board::snapshot(&board).unwrap();
+        let cancel = AtomicBool::new(false);
+        let captured = (42, 1, 1);
+        for current in [(42, 1, 2), (42, 2, 1)] {
+            let result = publish_checked(
+                || current == captured,
+                &cancel,
+                || Delivery::Eager { temporary: true }.publish(&board, "new", before),
+            );
+            assert!(matches!(result, Err(PasteOutcome::Interrupted)));
+            assert_eq!(board.changeCount(), before);
+        }
+        use objc2_app_kit::NSPasteboardTypeString;
+        // SAFETY: immutable AppKit constant on a private test pasteboard.
+        assert_eq!(board.stringForType(unsafe { NSPasteboardTypeString }).unwrap().to_string(), "original");
+        drop(original);
+        board.clearContents();
+    }
+
+    #[test]
+    fn focus_refusal_after_publish_restores_only_the_current_clipboard_generation() {
+        use objc2_app_kit::NSPasteboardTypeString;
+        let _guard = private_board_guard();
+        for (external_copy, superseded) in [(false, false), (true, false), (false, true)] {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let mut state = ClipboardRestore::new();
+            let before = board::write_text(&board, "original", false, board.changeCount()).unwrap();
+            let saved = board::snapshot(&board).unwrap();
+            let mark = board::write_text(&board, "offer", true, before).unwrap();
+            let generation = state.publish(before, mark, Some(saved));
+
+            if external_copy {
+                board::write_text(&board, "external", false, mark).unwrap();
+            }
+            if superseded {
+                state.publish(mark, mark, None);
+            }
+
+            let captured = (42, 1, 1);
+            let current = Cell::new(captured);
+            let mut sent = true;
+            let outcome = post_published(
+                &board,
+                &mut state,
+                generation,
+                mark,
+                &AtomicBool::new(false),
+                || current.get() == captured,
+                |ready| {
+                    current.set((42, 1, 2));
+                    sent = ready();
+                    sent
+                },
+            );
+            assert!(!sent);
+            assert_eq!(outcome, PasteOutcome::Interrupted);
+            // SAFETY: immutable AppKit constant on a private test pasteboard.
+            let content = board.stringForType(unsafe { NSPasteboardTypeString }).unwrap().to_string();
+            assert_eq!(
+                content,
+                if external_copy {
+                    "external"
+                } else if superseded {
+                    "offer"
+                } else {
+                    "original"
+                }
+            );
+            assert_eq!(state.owns(mark), superseded);
+            board.clearContents();
+        }
+    }
+
+    #[test]
+    fn escape_between_publish_and_key_down_stops_the_chord() {
         use objc2_app_kit::NSPasteboardTypeString;
         let _guard = private_board_guard();
         for (restore, inherited) in [(false, false), (true, false), (false, true)] {
@@ -402,14 +551,22 @@ mod tests {
             let mark = board::write_text(&board, "new", restore, before).unwrap();
             let generation = state.publish(before, mark, saved);
             let mut sent = false;
-            let outcome = post_published(&board, &mut state, generation, mark, &cancel, |ready| {
-                cancel.store(true, Ordering::Release);
-                sent = ready();
-                sent
-            });
+            let outcome = post_published(
+                &board,
+                &mut state,
+                generation,
+                mark,
+                &cancel,
+                || true,
+                |ready| {
+                    cancel.store(true, Ordering::Release);
+                    sent = ready();
+                    sent
+                },
+            );
             let reversible = restore || inherited;
-            assert_eq!(sent, !reversible);
-            assert_eq!(outcome, if reversible { PasteOutcome::Cancelled } else { PasteOutcome::Pasted });
+            assert!(!sent);
+            assert_eq!(outcome, PasteOutcome::Cancelled);
             // SAFETY: immutable AppKit constant on a private test pasteboard.
             let text = board.stringForType(unsafe { NSPasteboardTypeString }).unwrap();
             assert_eq!(text.to_string(), if reversible { "original" } else { "new" });
@@ -430,7 +587,7 @@ mod tests {
         let generation = state.publish(before, mark, Some(saved));
         let external = board::write_text(&board, "external", false, mark).unwrap();
         cancel.store(true, Ordering::Release);
-        let outcome = post_published(&board, &mut state, generation, mark, &cancel, |ready| ready());
+        let outcome = post_published(&board, &mut state, generation, mark, &cancel, || true, |ready| ready());
         assert_eq!(outcome, PasteOutcome::Interrupted);
         assert_eq!(board.changeCount(), external);
         board.clearContents();

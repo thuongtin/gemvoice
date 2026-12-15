@@ -6,7 +6,7 @@ fn field(control: isize) -> Target {
     Target { window: 1, pid: 4, control, pinned: false }
 }
 
-const EDIT: Probe = Probe { alive: true, bound: true, read_only: false, elevated: false };
+const EDIT: Probe = Probe { alive: true, bound: true, read_only: false, integrity: focus::Integrity::Compatible };
 const WEB: Probe = Probe { bound: false, ..EDIT };
 const SHELL_CONTROL: isize = 9;
 
@@ -209,7 +209,7 @@ proptest! {
         }
         let mut recorder = Recorder::default();
         let now = current.map(field);
-        let probe = |_: &Target| Probe { alive, bound, read_only, elevated };
+        let probe = |_: &Target| Probe { alive, bound, read_only, integrity: if elevated { focus::Integrity::Higher } else { focus::Integrity::Compatible } };
         let outcome = run(&slot, now, paste, probe, &mut recorder);
         let allowed = armed && paste && !cancelled && alive && !read_only && !elevated
             && current.is_some_and(|c| c != SHELL_CONTROL);
