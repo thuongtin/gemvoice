@@ -2,7 +2,7 @@
 // live line's tape, the pill's width, the glow's breathing and pulsing, and the frame loop that runs
 // them only while something moves.
 
-import { liveLine } from "./hudLayout";
+import { liveLine, WAVE_BARS } from "./hudLayout";
 import { Spring, SPRING_POP, SPRING_WIDTH } from "./spring";
 
 /** The pill's height, and the circle's diameter before any word arrives. */
@@ -149,6 +149,11 @@ export class LiveMotion {
   velocity = 0;
   /** The drawn tail's width (at least the pill's inner width once the line is long). */
   textWidth = 0;
+  // One layout per transcript revision, shared by measurement, drawing,
+  // edge clipping, the fade and accessibility. No text scans on glow frames.
+  runs: readonly Run[] = [];
+  label = "";
+  rtl = false;
   private last: Transcript = { text: "", committed: 0 };
 
   constructor(
@@ -166,7 +171,10 @@ export class LiveMotion {
     }
     const delta = tailDelta(this.last, next, this.measure);
     this.last = next;
-    this.textWidth = inkRuns(text, next.committed).reduce((sum, run) => sum + this.measure(run.text, run.weight), 0);
+    this.runs = inkRuns(text, next.committed);
+    this.label = this.runs.map((run) => run.text).join("");
+    this.rtl = shownRtl(text, next.committed);
+    this.textWidth = this.runs.reduce((sum, run) => sum + this.measure(run.text, run.weight), 0);
     this.hidden = Math.min(MAX_LAG, Math.max(-MAX_LAG, this.hidden + delta));
     if (this.still) this.settle();
   }
@@ -231,6 +239,9 @@ export class LiveMotion {
 
   reset(): void {
     this.last = { text: "", committed: 0 };
+    this.runs = [];
+    this.label = "";
+    this.rtl = false;
     this.textWidth = 0;
     this.settle();
   }
@@ -472,6 +483,20 @@ export function glowAt(state: {
   const breath = 0.5 + 0.5 * Math.sin((2 * Math.PI * state.nowMs) / 1600);
   const arriving = Math.min(1, Math.abs(state.lag) / 40);
   return Math.min(1, 0.45 + 0.2 * breath + 0.35 * Math.max(voiced, arriving));
+}
+
+/** Indeterminate activity, never an estimate of network progress. The
+ * bright spot travels along the cap and fades at both ends of the arc. */
+export function waitingLight(phase: string, nowMs: number, still: boolean): number | null {
+  if (still || (phase !== "transcribing" && phase !== "pasting")) return null;
+  return (nowMs % 900) / 900;
+}
+
+/** Brightness of a Batch bar as the wave crosses it. */
+export function waitingInk(index: number, nowMs: number, still: boolean): number {
+  if (still) return 0.7;
+  const wave = 0.5 + 0.5 * Math.cos(2 * Math.PI * (nowMs / 900 - index / WAVE_BARS));
+  return 0.3 + 0.7 * wave * wave;
 }
 
 /** The exit's progress (0..1) eased in: the pill folds and fades. */

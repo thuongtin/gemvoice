@@ -41,6 +41,8 @@ import {
   VOICE_RELEASE_MS,
   VoiceEnvelope,
   WidthSpring,
+  waitingInk,
+  waitingLight,
 } from "./hudMotion";
 
 /** A stand-in for the text engine: 7 points a character, 7.5 in the running guess's weight. */
@@ -734,5 +736,44 @@ describe("frame loop", () => {
     expect(frames).toBe(2);
     loop.stop();
     expect(link.pending.size).toBe(0);
+  });
+});
+
+describe("end processing", () => {
+  test("the waiting cue moves during both waits, not on errors, idle or reduced motion", () => {
+    for (const phase of ["transcribing", "pasting"]) {
+      expect(waitingLight(phase, 0, false)).toBe(0);
+      expect(waitingLight(phase, 450, false)).toBe(0.5);
+      expect(waitingLight(phase, 900, false)).toBe(0);
+      expect(waitingLight(phase, 450, true)).toBe(null);
+    }
+    for (const phase of ["recording", "idle", "error"]) expect(waitingLight(phase, 450, false)).toBe(null);
+    expect(waitingInk(0, 0, false)).toBe(1);
+    expect(waitingInk(0, 450, false)).toBe(0.3);
+    expect(waitingInk(10, 450, false)).toBe(1);
+    for (let i = 0; i < 20; i++) expect(waitingInk(i, i * 31, true)).toBe(0.7);
+  });
+
+  test("a long final reuses its layout on frames and repeated meter ticks, never across a reset", () => {
+    const line = new LiveMotion(measure);
+    const text = "word ".repeat(500) + "שלום";
+    line.update(text, 0);
+    const runs = line.runs;
+    runFor(line, 4300, () => {
+      line.update(text, 0);
+      expect(line.runs === runs).toBe(true);
+    });
+    expect(line.label.endsWith("שלום")).toBe(true);
+    expect(line.rtl).toBe(false);
+    line.update("שלום", 0);
+    expect(line.rtl).toBe(true);
+    line.update("hello", 0);
+    expect(line.runs[0].weight).toBe(WEIGHT_NEW);
+    line.update("hello", 5);
+    expect(line.runs[0].weight).toBe(400);
+    line.reset();
+    expect(line.label).toBe("");
+    expect(line.runs.length).toBe(0);
+    expect(line.rtl).toBe(false);
   });
 });

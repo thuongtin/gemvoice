@@ -28,6 +28,21 @@ describe("HudPill", () => {
     await next(() => texts().includes("No microphone input"));
   });
 
+  test("Batch keeps an explicit waiting cue until delivery and stops frames when hidden", async () => {
+    const app = await open("./HudPillPreview.tsx", { platform: "macos", width: 640, height: 240 });
+    for (let i = 0; i < 6; i++) await app.press("text:Next");
+    await app.waitUntil(() => app.texts().includes("0:03"));
+    await app.press("text:Next");
+    await app.waitUntil(() => app.texts().includes("No microphone input"));
+    await app.press("text:Next");
+    await app.waitUntil(() => app.texts().includes("Transcribing"));
+    await app.press("text:Next");
+    await app.waitUntil(() => app.texts().includes("Pasting"));
+    await app.press("text:Paste");
+    await app.waitUntil(() => app.texts().includes("Show"), { timeout: 4000 });
+    await app.waitUntil(() => app.texts().includes("0 fps"), { timeout: 3000 });
+  });
+
   test("the paste confirms, hides the pill and leaves no frame; the next dictation stays shown", async () => {
     const app = await open("./HudPillPreview.tsx", { platform: "macos", width: 640, height: 240 });
     const words = () => app.accessibility("id:hud-words")?.label ?? null;

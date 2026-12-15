@@ -39,6 +39,9 @@ export const STEPS: HudPillProps[] = [
   { ...BASE, phase: "pasting", liveText: LONG, liveCommitted: chars(LONG) },
   { ...BASE, live: false },
   { ...BASE, phase: "error", error: "No microphone input" },
+  // Hold both waits for deterministic checks even on a busy headless host.
+  { ...BASE, live: false, phase: "transcribing" },
+  { ...BASE, live: false, phase: "pasting" },
 ];
 
 /** The streamed dictation, in the chunks the live model sends. */
