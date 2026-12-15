@@ -1,16 +1,26 @@
 import { describe, expect, test } from "nsh/test";
 import {
   CATCH_UP_MS,
+  DONE_EXIT_MS,
+  DONE_HOLD_MS,
+  DONE_MS,
+  donePose,
+  EXIT_MS,
   exitEase,
   FADE_LEN,
   FrameLoop,
   GLOW_WAITING,
   glowAt,
   hasRtl,
+  HudPresence,
   inkRuns,
   LiveMotion,
   LoadingArc,
+  LOGO_DIM,
+  LOGO_GONE_SCALE,
+  LOGO_OUT_MS,
   type Measure,
+  pasteConfirmed,
   PILL_HEIGHT,
   PILL_MAX,
   PILL_PAD,
@@ -382,6 +392,187 @@ describe("loading arc", () => {
     arc.reset();
     expect(arc.pose(t, true).cap).toBe(0);
     expect(new LoadingArc().pose(10, false)).toEqual({ angle: 0, span: Math.PI, cap: 1 });
+  });
+});
+
+describe("loading logo", () => {
+  test("breathes with the arc while waiting, at full size and never below its dim alpha", () => {
+    const arc = new LoadingArc();
+    let low = 1;
+    let high = 0;
+    for (let t = 0; t < 1800; t += FRAME) {
+      arc.pose(t, true);
+      const logo = arc.logo(t, true);
+      expect(logo.scale).toBe(1);
+      expect(logo.alpha >= LOGO_DIM - 1e-9 && logo.alpha <= 1 + 1e-9).toBe(true);
+      low = Math.min(low, logo.alpha);
+      high = Math.max(high, logo.alpha);
+    }
+    // It breathes once per turn of the arc.
+    expect(high - low > 0.25).toBe(true);
+    // Reduced motion: the mark stands still at full strength.
+    expect(arc.logo(500, true, true)).toEqual({ alpha: 1, scale: 1 });
+  });
+
+  test("shrinks and fades out within LOGO_OUT_MS of the first words, never coming back", () => {
+    const arc = new LoadingArc();
+    for (let t = 0; t <= 900; t += FRAME) arc.pose(t, true);
+    let alpha = 1;
+    let scale = 1;
+    const start = 900;
+    for (let t = start; t <= start + LOGO_OUT_MS + 3 * FRAME; t += FRAME / 2) {
+      arc.pose(t, false);
+      const logo = arc.logo(t, false);
+      expect(logo.alpha <= alpha + 1e-9 && logo.scale <= scale + 1e-9).toBe(true);
+      expect(logo.scale >= LOGO_GONE_SCALE - 1e-9).toBe(true);
+      alpha = logo.alpha;
+      scale = logo.scale;
+      if (t >= start + LOGO_OUT_MS) expect(logo.alpha).toBe(0);
+    }
+    // Halfway it is clearly fading, so the change is seen rather than cut.
+    arc.reset();
+    for (let t = 0; t <= 900; t += FRAME) arc.pose(t, true);
+    arc.pose(900, false);
+    const half = arc.logo(900 + LOGO_OUT_MS / 2, false);
+    expect(half.alpha > 0.1 && half.alpha < 0.5).toBe(true);
+    // A HUD that never loaded, or reduced motion, shows no mark once words come.
+    expect(new LoadingArc().logo(10, false).alpha).toBe(0);
+    expect(arc.logo(901, false, true).alpha).toBe(0);
+  });
+});
+
+describe("paste confirmation", () => {
+  test("folds, draws the check and flashes the ring, holds it in view, then shrinks and fades", () => {
+    let last = donePose(0);
+    expect(last.fold).toBe(0);
+    expect(last.check).toBe(0);
+    expect(last.exit).toBe(0);
+    let peak = 0;
+    for (let t = 0; t <= DONE_MS + 40; t += FRAME / 4) {
+      const pose = donePose(t);
+      for (const v of [pose.fold, pose.check, pose.flash, pose.exit]) expect(v >= 0 && v <= 1).toBe(true);
+      expect(pose.fold >= last.fold && pose.check >= last.check && pose.exit >= last.exit).toBe(true);
+      peak = Math.max(peak, pose.flash);
+      last = pose;
+    }
+    expect(peak > 0.95).toBe(true);
+    // The check is whole, the ring closed and nothing fades for at least 280 ms of the hold.
+    const whole = 260;
+    expect(donePose(whole).check > 0.99 && donePose(whole).fold > 0.99).toBe(true);
+    expect(donePose(DONE_HOLD_MS).exit).toBe(0);
+    expect(DONE_HOLD_MS >= 280 && DONE_HOLD_MS <= 360).toBe(true);
+    expect(DONE_EXIT_MS >= 160 && DONE_EXIT_MS <= 200).toBe(true);
+    // The flash is over before the exit begins; the exit ends at DONE_MS.
+    expect(donePose(DONE_HOLD_MS).flash).toBe(0);
+    expect(donePose(DONE_MS).exit).toBe(1);
+    // Reduced motion: the check at once, gone after the hold.
+    expect(donePose(0, true)).toEqual({ fold: 1, check: 1, flash: 0, exit: 0 });
+    expect(donePose(DONE_MS, true).exit).toBe(1);
+  });
+
+  test("confirms only a delivered text", () => {
+    for (const message of ["Pasted", "Inserted into the app", "Copied to the clipboard"]) {
+      expect(pasteConfirmed({ phase: "idle", message })).toBe(true);
+    }
+    for (const message of [
+      "Cancelled",
+      "Copied to the clipboard; allow Accessibility to paste automatically",
+      "Could not use the clipboard",
+      "Saved to History",
+      "",
+    ]) {
+      expect(pasteConfirmed({ phase: "idle", message })).toBe(false);
+    }
+    expect(pasteConfirmed({ phase: "pasting", message: "Pasted" })).toBe(false);
+    expect(pasteConfirmed({ phase: "idle", message: null })).toBe(false);
+  });
+});
+
+describe("hud presence", () => {
+  /** A fake clock with real ordering: `advance` runs what falls due. */
+  function clock() {
+    let now = 0;
+    let id = 0;
+    const due = new Map<number, { at: number; cb: () => void }>();
+    return {
+      due,
+      timers: {
+        set: (cb: () => void, ms: number) => {
+          due.set(++id, { at: now + ms, cb });
+          return id;
+        },
+        clear: (handle: unknown) => {
+          due.delete(handle as number);
+        },
+      },
+      advance(ms: number) {
+        now += ms;
+        for (const [key, t] of [...due.entries()].sort((a, b) => a[1].at - b[1].at)) {
+          if (t.at <= now && due.delete(key)) t.cb();
+        }
+      },
+    };
+  }
+
+  test("finalizing, then the paste confirmation, then hidden with no timer left", () => {
+    const c = clock();
+    let orderedOut = 0;
+    const presence = new HudPresence(c.timers, () => orderedOut++);
+    presence.show();
+    expect(presence.stage).toBe("on");
+    presence.leave(true, false);
+    expect(presence.stage).toBe("leaving");
+    expect(presence.done).toBe(true);
+    c.advance(DONE_MS);
+    expect(orderedOut).toBe(0);
+    c.advance(40);
+    expect(orderedOut).toBe(1);
+    expect(presence.stage).toBe("rest");
+    expect(presence.pending()).toBe(false);
+    expect(c.due.size).toBe(0);
+    // A second leave without a show does nothing.
+    presence.leave(true, false);
+    expect(c.due.size).toBe(0);
+  });
+
+  test("a new press during the confirmation cuts it, and the old timer never hides the new HUD", () => {
+    for (const at of [0, 1, DONE_HOLD_MS / 2, DONE_HOLD_MS, DONE_MS - 1, DONE_MS + 39]) {
+      const c = clock();
+      let orderedOut = 0;
+      const presence = new HudPresence(c.timers, () => orderedOut++);
+      presence.show();
+      presence.leave(true, false);
+      c.advance(at);
+      presence.show();
+      expect(presence.stage).toBe("on");
+      expect(presence.done).toBe(false);
+      expect(presence.pending()).toBe(false);
+      c.advance(10 * DONE_MS);
+      expect(orderedOut).toBe(0);
+      expect(presence.stage).toBe("on");
+      // The new dictation still leaves on its own schedule.
+      presence.leave(false, false);
+      c.advance(EXIT_MS + 40);
+      expect(orderedOut).toBe(1);
+      expect(c.due.size).toBe(0);
+    }
+  });
+
+  test("a cancel folds quickly; reduced motion without a paste goes at once; cancel leaves no timer", () => {
+    const c = clock();
+    let orderedOut = 0;
+    const presence = new HudPresence(c.timers, () => orderedOut++);
+    presence.show();
+    presence.leave(false, true);
+    expect(orderedOut).toBe(1);
+    expect(c.due.size).toBe(0);
+    presence.show();
+    presence.leave(false, false);
+    expect(presence.done).toBe(false);
+    presence.cancel();
+    expect(c.due.size).toBe(0);
+    c.advance(DONE_MS * 2);
+    expect(orderedOut).toBe(1);
   });
 });
 

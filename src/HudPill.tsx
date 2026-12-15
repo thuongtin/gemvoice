@@ -20,6 +20,10 @@ import {
 import { clock } from "./format";
 import { barHeight, barOpacity, HUD_SIZE, processingHeight, WAVE_BARS } from "./hudLayout";
 import {
+  type DonePose,
+  DONE_MS,
+  DONE_SHRINK,
+  donePose,
   EXIT_MS,
   exitEase,
   FrameLoop,
@@ -31,6 +35,7 @@ import {
   inkRuns,
   LiveMotion,
   LoadingArc,
+  type LogoPose,
   type Measure,
   PILL_HEIGHT,
   PILL_PAD,
@@ -60,6 +65,8 @@ export interface HudPillProps {
   /** `on` while shown, `leaving` while it folds away, `rest` while ordered out (drawn still, ready for
    * the next press). */
   stage: "on" | "leaving" | "rest";
+  /** While leaving: the text was delivered, so the pill confirms with a check before it goes. */
+  done?: boolean;
   /** Slows the motion down (previews only, to look at it frame by frame). */
   timeScale?: number;
   /** Called on each animation frame (previews only, to count them). */
@@ -142,7 +149,8 @@ export function HudPill(props: HudPillProps) {
     let folding = false;
     if (followsLine()) shell.jump(line.width());
     else folding = shell.step(restingWidth(), dt);
-    const leaving = props.stage === "leaving" && exitFrom !== undefined && now - exitFrom < EXIT_MS;
+    const leaving =
+      props.stage === "leaving" && exitFrom !== undefined && now - exitFrom < (props.done ? DONE_MS : EXIT_MS);
     frame.set(time);
     props.onFrame?.();
     const breathing =
@@ -173,6 +181,12 @@ export function HudPill(props: HudPillProps) {
       if (stage === "leaving") {
         if (exitFrom === undefined) exitFrom = now;
       } else {
+        if (exitFrom !== undefined) {
+          // A new dictation cuts the last one's way out: it starts from the empty circle at once.
+          line.reset();
+          arc.reset();
+          shell.jump(PILL_HEIGHT);
+        }
         exitFrom = undefined;
         line.update(text, committed);
       }
@@ -185,18 +199,32 @@ export function HudPill(props: HudPillProps) {
     });
   });
 
+  /** The paste confirmation, while it plays. */
+  const confirming = (): DonePose | null => {
+    frame();
+    if (props.stage !== "leaving" || !props.done || exitFrom === undefined) return null;
+    return donePose(now - exitFrom, still());
+  };
+  /** How far the words and labels have faded as the pill folds into the check. */
+  const contentFade = () => Math.min(1, (confirming()?.fold ?? 0) * 1.8);
+
   /** 0 while shown, rising to 1 as it folds away. */
   const exit = () => {
     frame();
+    const done = confirming();
+    if (done) return done.exit;
     if (props.stage !== "leaving" || exitFrom === undefined || still()) return 0;
     return exitEase(now - exitFrom);
   };
   const width = () => {
     frame();
+    const done = confirming();
+    if (done) return mix(shell.value, PILL_HEIGHT, done.fold);
     return mix(shell.value, PILL_HEIGHT, exit());
   };
   const glow = () => {
     frame();
+    if (confirming()) return 1;
     return glowAt({
       phase: props.phase,
       level: props.wave[props.wave.length - 1] ?? 0,
@@ -210,11 +238,62 @@ export function HudPill(props: HudPillProps) {
   /** The light ring: the loading arc, then the lit right cap it lands on. */
   const pose = () => {
     frame();
+    // Confirming: the cap's half ring closes into the whole ring round the check.
+    const done = confirming();
+    // It closes over the last circle's width of the fold, so it never shows as a ring inside the pill.
+    if (done) {
+      const round = Math.min(1, Math.max(0, 1 - (width() - PILL_HEIGHT) / PILL_HEIGHT));
+      return { angle: 0, span: Math.PI * (1 + round * round), cap: 1 };
+    }
     if (still() && !loading()) return { angle: 0, span: Math.PI, cap: 1 };
     return arc.pose(now, loading());
   };
 
+  /** The GemVoice mark while waiting for words (Live only), fading as they come. */
+  const logo = (): LogoPose => {
+    frame();
+    if (props.phase === "error" || !props.live) return { alpha: 0, scale: 1 };
+    return arc.logo(now, loading(), still());
+  };
+
+  /** Where the drawn words begin (left) or, on a right-to-left line, end: the mark never shows past it. */
+  const wordsEdge = (w: number): { left: number; right: number } => {
+    const x0 = CX - w / 2;
+    if (line.empty()) return { left: x0, right: x0 + w };
+    if (shownRtl(props.liveText, props.liveCommitted)) {
+      return { left: x0 + PILL_PAD - line.hidden + line.textWidth + 3, right: x0 + w };
+    }
+    return { left: x0, right: CX + w / 2 - PILL_PAD + line.hidden - line.textWidth - 3 };
+  };
+
   const drawShell = (cx: CanvasRenderingContext2D) => {
+    const done = confirming();
+    const shrink = 1 - DONE_SHRINK * (done?.exit ?? 0);
+    cx.save();
+    if (shrink < 1) {
+      cx.translate(CX, CY);
+      cx.scale(shrink, shrink);
+      cx.translate(-CX, -CY);
+    }
+    drawBody(cx, done?.flash ?? 0);
+    const mark = logo();
+    const edge = wordsEdge(width());
+    // The mark fades as the first letters come near its middle, and is clipped where they are.
+    const room = Math.min(1, Math.max(0, Math.min(edge.right - CX, CX - edge.left) / 10));
+    if (mark.alpha * room > 0.01) {
+      cx.save();
+      cx.beginPath();
+      cx.rect(edge.left, 0, edge.right - edge.left, HUD_SIZE.height);
+      cx.clip();
+      drawMark(cx, CX, CY, { alpha: mark.alpha * room, scale: mark.scale });
+      cx.restore();
+    }
+    // The check sits in the closing ring, which is the cap until the pill is round.
+    if (done && done.check > 0) drawCheck(cx, CX + width() / 2 - RADIUS, CY, done.check);
+    cx.restore();
+  };
+
+  const drawBody = (cx: CanvasRenderingContext2D, flash: number) => {
     const w = width();
     const g = glow();
     const { angle, span, cap } = pose();
@@ -233,10 +312,10 @@ export function HudPill(props: HudPillProps) {
     const k = RADIUS * 0.55 * (1 - cap) + 6 * cap;
     const bx = capX + Math.cos(angle) * k;
     const by = CY + Math.sin(angle) * k * (1 - cap);
-    const br = mix(30, 44, cap);
+    const br = mix(30, 44, cap) + 6 * flash;
     const bloom = cx.createRadialGradient(bx, by, 0, bx, by, br);
-    bloom.addColorStop(0, rgba(accent, mix(0.2, 0.34, cap) * lit));
-    bloom.addColorStop(0.5, rgba(accent, mix(0.07, 0.12, cap) * lit));
+    bloom.addColorStop(0, rgba(accent, mix(0.2, 0.34, cap) * lit * (1 + 0.8 * flash)));
+    bloom.addColorStop(0.5, rgba(accent, mix(0.07, 0.12, cap) * lit * (1 + 0.8 * flash)));
     bloom.addColorStop(1, rgba(accent, 0));
     cx.fillStyle = bloom;
     cx.fillRect(bx - br, by - br, 2 * br, 2 * br);
@@ -296,7 +375,7 @@ export function HudPill(props: HudPillProps) {
     const from = angle - span / 2;
     cx.lineCap = "butt";
     for (const [width, strength] of [
-      [7, 0.16],
+      [7, 0.16 * (1 + 1.2 * flash)],
       [1.75, 1],
     ]) {
       const light = cx.createConicGradient(from, capX, CY);
@@ -307,11 +386,14 @@ export function HudPill(props: HudPillProps) {
         const hi = mix(u, 1 - Math.abs(2 * u - 1), cap);
         light.addColorStop((u * span) / (2 * Math.PI), mixRgba(accent, a, accentHi, a, hi));
       }
-      light.addColorStop(Math.min(1, span / (2 * Math.PI) + 0.001), rgba(accent, 0));
+      // A closed ring has no tail to fade.
+      if (span < 2 * Math.PI - 0.01) light.addColorStop(Math.min(1, span / (2 * Math.PI) + 0.001), rgba(accent, 0));
       cx.strokeStyle = light;
       cx.lineWidth = width;
       cx.beginPath();
-      cx.arc(capX, CY, r, from, from + span);
+      // A closed ring is one round path, so no seam shows where its ends would meet.
+      if (span < 2 * Math.PI - 0.01) cx.arc(capX, CY, r, from, from + span);
+      else cx.arc(capX, CY, r, 0, 2 * Math.PI);
       cx.stroke();
     }
     // The cap runs on a little along the top and bottom edges, fading to the left, glow and line alike
@@ -422,11 +504,11 @@ export function HudPill(props: HudPillProps) {
           class="absolute inset-0"
           testID="hud-words"
           accessibilityLabel={label()}
-          style={{ maskImage: wordsMask() }}
+          style={{ maskImage: wordsMask(), opacity: 1 - contentFade() }}
           draw={drawWords}
         />
       ) : null}
-      <View class="absolute inset-0 flex-row items-center justify-center gap-2">
+      <View class="absolute inset-0 flex-row items-center justify-center gap-2" style={{ opacity: 1 - contentFade() }}>
         {props.phase === "error" ? (
           <Failure text={props.error ?? ""} />
         ) : leadsLine() ? null : props.phase === "pasting" ? (
@@ -450,6 +532,96 @@ export function HudPill(props: HudPillProps) {
       </View>
     </View>
   );
+}
+
+/** The GemVoice mark (`src/icons/logo.svg`: a cut gem outline holding a sound wave), drawn as vectors
+ * centered at `x`, `y`, so it stays sharp at any scale. */
+function drawMark(cx: CanvasRenderingContext2D, x: number, y: number, pose: LogoPose) {
+  const a = pose.alpha;
+  cx.save();
+  cx.translate(x, y);
+  cx.scale(0.9 * pose.scale, 0.9 * pose.scale);
+  cx.lineJoin = "round";
+  cx.lineCap = "round";
+  const outline = () => {
+    cx.beginPath();
+    cx.moveTo(-6, -7);
+    cx.lineTo(6, -7);
+    cx.lineTo(10, -3);
+    cx.lineTo(10, 3);
+    cx.lineTo(6, 7);
+    cx.lineTo(-6, 7);
+    cx.lineTo(-10, 3);
+    cx.lineTo(-10, -3);
+    cx.closePath();
+  };
+  const wave = () => {
+    cx.beginPath();
+    for (const [bx, half] of [
+      [-2.5, 2],
+      [0, 4],
+      [2.5, 2],
+    ]) {
+      cx.moveTo(bx, -half);
+      cx.lineTo(bx, half);
+    }
+  };
+  // A soft glow under the mark, then the mark itself.
+  cx.strokeStyle = rgba(TEAL, 0.14 * a);
+  cx.lineWidth = 4.5;
+  outline();
+  cx.stroke();
+  cx.strokeStyle = rgba(TEAL, a);
+  cx.lineWidth = 1.5;
+  outline();
+  cx.stroke();
+  cx.strokeStyle = rgba(TEAL_HI, a);
+  cx.lineWidth = 1.8;
+  wave();
+  cx.stroke();
+  cx.fillStyle = rgba(TEAL_HI, a);
+  for (const dx of [-5, 5]) {
+    cx.beginPath();
+    cx.arc(dx, 0, 0.9, 0, 2 * Math.PI);
+    cx.fill();
+  }
+  cx.restore();
+}
+
+/** The paste check, drawn in up to `progress` (0..1) of its length, centered at `x`, `y`. */
+function drawCheck(cx: CanvasRenderingContext2D, x: number, y: number, progress: number) {
+  const points: [number, number][] = [
+    [-5.5, 0.5],
+    [-1.75, 4.25],
+    [6, -4.25],
+  ];
+  const lengths = points.slice(1).map(([px, py], i) => Math.hypot(px - points[i][0], py - points[i][1]));
+  const left = (lengths[0] + lengths[1]) * Math.min(1, Math.max(0, progress));
+  cx.save();
+  cx.translate(x, y);
+  cx.lineJoin = "round";
+  cx.lineCap = "round";
+  const path = () => {
+    cx.beginPath();
+    cx.moveTo(points[0][0], points[0][1]);
+    let remaining = left;
+    for (let i = 1; i < points.length && remaining > 0; i++) {
+      const [ax, ay] = points[i - 1];
+      const [px, py] = points[i];
+      const t = Math.min(1, remaining / lengths[i - 1]);
+      cx.lineTo(ax + (px - ax) * t, ay + (py - ay) * t);
+      remaining -= lengths[i - 1];
+    }
+  };
+  cx.strokeStyle = rgba(TEAL, 0.2);
+  cx.lineWidth = 6;
+  path();
+  cx.stroke();
+  cx.strokeStyle = rgba(TEAL_HI, 1);
+  cx.lineWidth = 2.25;
+  path();
+  cx.stroke();
+  cx.restore();
 }
 
 /** The live waveform: the newest level on the right; dim until the stream starts. */

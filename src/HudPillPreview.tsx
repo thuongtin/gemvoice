@@ -2,12 +2,15 @@
 // of "Next" ("Slow" plays the motion ten times slower): for HudPill.test.tsx and for screenshots in the
 // `work` VM (`nsh run src/HudPillPreview.tsx`). "Stream" plays a Live dictation as the live model sends
 // it (a short wait, then 2 to 5 words every 200 to 350 ms) and "Hide" orders the pill out; the counter
-// shows the pill's animation frames per second, to measure them.
+// shows the pill's animation frames per second, to measure them. "Paste" releases the key on what shows:
+// the last words arrive (Finalizing), the text is pasted and the pill confirms with a check on its way
+// out, timed by `HudPresence` as in Hud.tsx; "Stream" during that starts a new dictation at once.
 
 import { cleanup, mount, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { HudPill, type HudPillProps } from "./HudPill";
 import { HUD_SIZE, silentWave } from "./hudLayout";
+import { HudPresence } from "./hudMotion";
 
 const FIRST = "Xin chào cả nhà, ";
 const MID = `${FIRST}hôm nay mình review`;
@@ -52,6 +55,9 @@ const CHUNKS = [
 ];
 /** The wait for the stream before the first words, in milliseconds. */
 const FIRST_WORDS_MS = 1200;
+/** How long the last words take after the release, then the paste, in milliseconds. */
+const FINALIZE_MS = 700;
+const PASTE_MS = 30;
 
 function Preview() {
   const step = signal(0);
@@ -59,6 +65,9 @@ function Preview() {
   const streamed = signal<HudPillProps | null>(null);
   const hidden = signal(false);
   const fps = signal(0);
+  /** The released dictation, on its way out. */
+  const ending = signal<HudPillProps | null>(null);
+  const done = signal(false);
   let frames = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const counter = setInterval(() => {
@@ -70,6 +79,44 @@ function Preview() {
     if (timer !== undefined) clearTimeout(timer);
   });
   const scale = () => (slow() ? 10 : 1);
+  const presence = new HudPresence(
+    {
+      set: (callback, ms) => setTimeout(callback, ms * scale()),
+      clear: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
+    },
+    () => {
+      ending.set(null);
+      done.set(false);
+      hidden.set(true);
+    },
+  );
+  cleanup(() => presence.cancel());
+  /** Drops any way out still playing: a new dictation starts. */
+  const cut = () => {
+    presence.show();
+    done.set(false);
+    ending.set(null);
+  };
+
+  /** Releases the key on what shows: Finalizing, the paste, then the confirmation and hidden. */
+  const paste = () => {
+    if (hidden() || ending()) return;
+    if (timer !== undefined) clearTimeout(timer);
+    const shown = now();
+    const last: HudPillProps = { ...shown, phase: "transcribing", liveCommitted: chars(shown.liveText) };
+    streamed.set(null);
+    presence.show();
+    ending.set(last);
+    timer = setTimeout(() => {
+      ending.set({ ...last, phase: "pasting" });
+      timer = setTimeout(() => {
+        timer = undefined;
+        done.set(true);
+        ending.set({ ...last, phase: "pasting", stage: "leaving" });
+        presence.leave(true, false);
+      }, PASTE_MS * scale());
+    }, FINALIZE_MS * scale());
+  };
 
   /** Plays the dictation chunk by chunk, each committing the one before, at the live model's pace. */
   const stream = () => {
@@ -79,6 +126,7 @@ function Preview() {
       streamed.set(null);
       return;
     }
+    cut();
     hidden.set(false);
     streamed.set({ ...BASE, ready: false });
     let index = 0;
@@ -94,7 +142,7 @@ function Preview() {
     timer = setTimeout(send, FIRST_WORDS_MS * scale());
   };
   const now = (): HudPillProps => {
-    const shown = streamed() ?? STEPS[step()];
+    const shown = ending() ?? streamed() ?? STEPS[step()];
     return hidden() ? { ...shown, stage: "rest" } : shown;
   };
   return (
@@ -110,6 +158,7 @@ function Preview() {
           liveText={now().liveText}
           liveCommitted={now().liveCommitted}
           stage={now().stage}
+          done={done()}
           timeScale={slow() ? 0.1 : 1}
           onFrame={() => frames++}
         />
@@ -125,7 +174,16 @@ function Preview() {
         <Button onPress={stream} class="rounded-lg bg-pick px-4 py-2">
           <Text class="text-sm text-ink">{streamed() ? "Stop" : "Stream"}</Text>
         </Button>
-        <Button onPress={() => hidden.set(!hidden())} class="rounded-lg bg-pick px-4 py-2">
+        <Button onPress={paste} class="rounded-lg bg-pick px-4 py-2">
+          <Text class="text-sm text-ink">Paste</Text>
+        </Button>
+        <Button
+          onPress={() => {
+            cut();
+            hidden.set(!hidden());
+          }}
+          class="rounded-lg bg-pick px-4 py-2"
+        >
           <Text class="text-sm text-ink">{hidden() ? "Show" : "Hide"}</Text>
         </Button>
       </View>

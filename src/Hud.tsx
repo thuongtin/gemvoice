@@ -1,7 +1,7 @@
 // The floating HUD window: placed at the top or bottom of the display under the pointer, or following
 // the pointer itself; it shows `HudPill` and keeps the rolling waveform the pill draws while recording.
 
-import { computed, effect, reduceMotion, signal, untracked, View } from "nsh";
+import { cleanup, computed, effect, reduceMotion, signal, untracked, View } from "nsh";
 import { displays, Window, type WindowRef } from "nsh/desktop";
 import { GemVoice } from "gemvoice-native";
 import { HudPill, type HudPillProps } from "./HudPill";
@@ -20,7 +20,7 @@ import {
   silentWave,
   WAVE_BARS,
 } from "./hudLayout";
-import { EXIT_MS } from "./hudMotion";
+import { HudPresence, pasteConfirmed } from "./hudMotion";
 import { prefs, status } from "./state";
 
 /** How often the pill catches up with the pointer, in milliseconds (about 30 frames a second). */
@@ -89,11 +89,21 @@ export function Hud() {
   const win = signal<WindowRef | null>(null);
   // Windows: the shell must not take the topmost pill for a full-screen app.
   let markedNonRude = false;
-  // The last view shown, kept on the pill while it folds away after the paste (or an error); the
-  // panel is ordered out once it has, and the pill rests.
+  // The last view shown, kept on the pill while it plays its way out after the dictation (the paste
+  // confirmation, or the fold); the panel is ordered out once it has, and the pill rests.
   let lastView: PillView | null = null;
   let wasShown = false;
   const leaving = signal<PillView | null>(null);
+  const done = signal(false);
+  const presence = new HudPresence(
+    { set: (callback, ms) => setTimeout(callback, ms), clear: (id) => clearTimeout(id as ReturnType<typeof setTimeout>) },
+    () => {
+      win()?.hide();
+      leaving.set(null);
+      done.set(false);
+    },
+  );
+  cleanup(() => presence.cancel());
   effect(() => {
     if (shown()) lastView = currentView();
   });
@@ -105,18 +115,19 @@ export function Hud() {
     if (!shown()) {
       const from = wasShown ? lastView : null;
       wasShown = false;
-      if (!from || untracked(reduceMotion)) {
-        leaving.set(null);
-        ref.hide();
+      if (!from) {
+        presence.rest();
         return;
       }
+      const confirmed = pasteConfirmed(untracked(status));
+      done.set(confirmed);
       leaving.set(from);
-      const timer = setTimeout(() => {
-        ref.hide();
-        leaving.set(null);
-      }, EXIT_MS + 40);
-      return () => clearTimeout(timer);
+      presence.leave(confirmed, untracked(reduceMotion));
+      return;
     }
+    // A new dictation cuts the last one's way out, timer and all.
+    presence.show();
+    done.set(false);
     leaving.set(null);
     wasShown = true;
     const screens = displays();
@@ -177,6 +188,7 @@ export function Hud() {
           liveText={view().liveText}
           liveCommitted={view().liveCommitted}
           stage={leaving() ? "leaving" : shown() ? "on" : "rest"}
+          done={done()}
         />
       </View>
     </Window>

@@ -338,6 +338,19 @@ export class LoadingArc {
     return { angle: from + (to - from) * out, span: SPIN_SPAN + (Math.PI - SPIN_SPAN) * out, cap: out };
   }
 
+  /** The GemVoice mark in the loading circle at `nowMs` (call after `pose`): breathing with the spin
+   * while waiting, then shrinking and fading out over `LOGO_OUT_MS` as the first words arrive. */
+  logo(nowMs: number, loading: boolean, still = false): LogoPose {
+    if (loading) {
+      if (still) return { alpha: 1, scale: 1 };
+      return { alpha: LOGO_DIM + (1 - LOGO_DIM) * (0.5 + 0.5 * Math.cos(spinAngle(nowMs))), scale: 1 };
+    }
+    if (still || !this.spun || this.landing === undefined) return { alpha: 0, scale: LOGO_GONE_SCALE };
+    const t = Math.min(1, Math.max(0, (nowMs - this.landing.at) / LOGO_OUT_MS));
+    const out = 1 - (1 - t) * (1 - t);
+    return { alpha: (1 - t) * (1 - t), scale: 1 - (1 - LOGO_GONE_SCALE) * out };
+  }
+
   /** The arc is still landing on the cap (the frame loop runs meanwhile). */
   landingAt(nowMs: number): boolean {
     return this.landing !== undefined && nowMs - this.landing.at < this.landing.ms;
@@ -348,6 +361,19 @@ export class LoadingArc {
     this.landing = undefined;
     this.spun = false;
   }
+}
+
+/** How long the GemVoice mark takes to shrink and fade out once the first words arrive, in milliseconds. */
+export const LOGO_OUT_MS = 120;
+/** The mark's faintest point while it breathes with the spin. */
+export const LOGO_DIM = 0.7;
+/** The mark's size as it disappears, against its size in the circle. */
+export const LOGO_GONE_SCALE = 0.6;
+
+/** The GemVoice mark's alpha (0..1) and scale. */
+export interface LogoPose {
+  alpha: number;
+  scale: number;
 }
 
 /** The ring's dim light while the microphone starts: the press is seen, speaking can wait. */
@@ -378,6 +404,119 @@ export function glowAt(state: {
 export function exitEase(elapsedMs: number): number {
   const t = Math.min(1, Math.max(0, elapsedMs / EXIT_MS));
   return t * t;
+}
+
+/** The paste confirmation: the pill folds into the circle while its ring closes and flashes, a check
+ * draws in, it stays in view until `DONE_HOLD_MS`, then shrinks and fades over `DONE_EXIT_MS`. The text
+ * is already pasted when it starts: the confirmation never holds the paste back. */
+export const DONE_FOLD_MS = 200;
+export const DONE_HOLD_MS = 340;
+export const DONE_EXIT_MS = 180;
+export const DONE_MS = DONE_HOLD_MS + DONE_EXIT_MS;
+/** How much smaller the check circle gets as it fades out. */
+export const DONE_SHRINK = 0.14;
+
+/** Where the paste confirmation stands, each 0..1: `fold` (pill to circle, the ring closing), `check`
+ * (how much of the check is drawn), `flash` (the ring's extra light) and `exit` (shrink and fade). */
+export interface DonePose {
+  fold: number;
+  check: number;
+  flash: number;
+  exit: number;
+}
+
+const unit = (x: number) => Math.min(1, Math.max(0, x));
+const easeOut = (t: number) => 1 - (1 - t) ** 3;
+
+/** The paste confirmation `elapsedMs` after the paste. Reduced motion shows the check at once and hides
+ * it after the hold. */
+export function donePose(elapsedMs: number, still = false): DonePose {
+  const exitT = unit((elapsedMs - DONE_HOLD_MS) / DONE_EXIT_MS);
+  if (still) return { fold: 1, check: 1, flash: 0, exit: exitT >= 1 ? 1 : 0 };
+  const rise = 70;
+  const flash = elapsedMs < rise ? unit(elapsedMs / rise) : unit(1 - (elapsedMs - rise) / (DONE_HOLD_MS - rise));
+  return {
+    fold: easeOut(unit(elapsedMs / DONE_FOLD_MS)),
+    check: easeOut(unit((elapsedMs - 90) / 170)),
+    flash: flash * flash * (3 - 2 * flash),
+    exit: exitT * exitT,
+  };
+}
+
+/** The engine's closing messages for a delivered text (runner.rs on macOS, `paste::message` on Windows). */
+const DELIVERED = ["Pasted", "Inserted into the app", "Copied to the clipboard"];
+
+/** Whether the engine's closing message says the text reached the user (pasted, typed, or copied when
+ * no field had focus): the HUD then confirms with a check. A cancel, an error, a copy that needs
+ * Accessibility or a text kept only in History just folds. */
+export function pasteConfirmed(s: { phase: string; message?: string | null }): boolean {
+  if (s.phase !== "idle" || !s.message) return false;
+  return DELIVERED.includes(s.message);
+}
+
+/** Timers, injectable so tests run on a fake clock. */
+export interface Timers {
+  set(callback: () => void, ms: number): unknown;
+  clear(id: unknown): void;
+}
+
+/**
+ * When the HUD's panel goes: it shows while a dictation runs, then plays its way out (the fold, or the
+ * paste confirmation) and only then is ordered out. A new dictation during that cuts it at once and
+ * cancels its timer, so the old dictation can never order out the new one's HUD.
+ */
+export class HudPresence {
+  stage: "on" | "leaving" | "rest" = "rest";
+  /** The way out is the paste confirmation. */
+  done = false;
+  private timer: unknown;
+
+  constructor(
+    private readonly timers: Timers,
+    private readonly orderOut: () => void,
+  ) {}
+
+  /** A dictation shows: any way out still playing stops here. */
+  show(): void {
+    this.cancel();
+    this.stage = "on";
+    this.done = false;
+  }
+
+  /** The dictation ended; `done` when its text was delivered. */
+  leave(done: boolean, still: boolean): void {
+    if (this.stage !== "on") return;
+    const ms = done ? DONE_MS : still ? 0 : EXIT_MS;
+    if (ms === 0) {
+      this.rest();
+      return;
+    }
+    this.stage = "leaving";
+    this.done = done;
+    this.timer = this.timers.set(() => {
+      this.timer = undefined;
+      this.rest();
+    }, ms + 40);
+  }
+
+  /** Ordered out at once. */
+  rest(): void {
+    this.cancel();
+    this.stage = "rest";
+    this.done = false;
+    this.orderOut();
+  }
+
+  /** A way out is still timed. */
+  pending(): boolean {
+    return this.timer !== undefined;
+  }
+
+  /** Drops a timed way out without ordering anything out (the HUD is going away). */
+  cancel(): void {
+    if (this.timer !== undefined) this.timers.clear(this.timer);
+    this.timer = undefined;
+  }
 }
 
 /** A `requestAnimationFrame` loop that runs while its frame callback says it moves, and not at all
