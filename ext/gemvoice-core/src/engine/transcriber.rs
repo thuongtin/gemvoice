@@ -42,6 +42,7 @@ pub(super) fn batch(
     recording: Recording,
     cancel: &AtomicBool,
 ) -> Result<Outcome, GeminiError> {
+    let preparing = Instant::now();
     let settings = shared.settings();
     let corrections = shared.corrections();
     let duration = duration_ms(recording.mono.len(), recording.sample_rate);
@@ -53,18 +54,22 @@ pub(super) fn batch(
         language_codes: settings.language_codes.clone(),
         smart: settings.smart_formatting,
     };
-    debug_log::event(
-        "dictation.request",
-        json!({
-            "session": session,
-            "wav_bytes": wav.len(),
-            "audio_ms": duration,
-            "vocabulary_terms": options.vocabulary.len(),
-            "languages": options.language_codes,
-            "smart": options.smart,
-        }),
-    );
+    let prepared = Instant::now();
     shared.with_client(|client| {
+        let acquired = Instant::now();
+        debug_log::event(
+            "dictation.request",
+            json!({
+                "session": session,
+                "prepare_us": prepared.duration_since(preparing).as_micros(),
+                "client_us": acquired.duration_since(prepared).as_micros(),
+                "wav_bytes": wav.len(),
+                "audio_ms": duration,
+                "vocabulary_terms": options.vocabulary.len(),
+                "languages": options.language_codes,
+                "smart": options.smart,
+            }),
+        );
         let started = Instant::now();
         let transcript = client.transcribe_inline("audio/wav", &wav, &options, cancel)?;
         let latency = started.elapsed().as_millis() as u64;

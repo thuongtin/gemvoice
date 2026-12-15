@@ -454,15 +454,23 @@ fn exchange(
 ) -> Result<String, GeminiError> {
     let started = Instant::now();
     let response = send().map_err(transport_error);
+    // Includes resolution, any new connection, upload and server wait.
+    // A failed send has no response headers and no body timing.
+    let headers = Instant::now();
+    let version = response.as_ref().ok().map(|r| format!("{:?}", r.version()));
     let status = response.as_ref().ok().map(|r| r.status().as_u16());
     let body = response.and_then(read_body);
+    let finished = Instant::now();
     debug_log::event(
         "gemini.http",
         json!({
             "endpoint": endpoint,
             "attempt": attempt,
             "status": status,
-            "ms": started.elapsed().as_millis() as u64,
+            "ms": finished.duration_since(started).as_millis() as u64,
+            "http_version": version,
+            "headers_us": status.map(|_| headers.duration_since(started).as_micros()),
+            "body_us": status.map(|_| finished.duration_since(headers).as_micros()),
             "request_bytes": request_bytes,
             "response_bytes": body.as_ref().ok().map(String::len),
             "error": body.as_ref().err().map(GeminiError::code),

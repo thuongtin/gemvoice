@@ -255,7 +255,7 @@ pub(crate) struct Opened {
 enum Command {
     Start(Open),
     Discard,
-    Stop { reply: Sender<Option<Recording>> },
+    Stop { requested: Instant, reply: Sender<Option<Recording>> },
     Shutdown,
 }
 
@@ -322,7 +322,7 @@ impl Recorder {
     /// Stops and closes the device; the recording when one was collected.
     pub fn stop(&self) -> Option<Recording> {
         let (reply, rx) = mpsc::channel();
-        self.commands.send(Command::Stop { reply }).ok()?;
+        self.commands.send(Command::Stop { requested: Instant::now(), reply }).ok()?;
         rx.recv_timeout(Duration::from_secs(10)).ok().flatten()
     }
 }
@@ -421,6 +421,7 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 Err(RecvTimeoutError::Disconnected) => Some(Command::Shutdown),
             }
         };
+        let received = Instant::now();
         if let Some(current) = active.as_mut() {
             current.drain();
             if levels.check_stall(current.last_chunk.elapsed()) {
@@ -493,12 +494,19 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                     }
                 }
             }
-            Some(Command::Stop { reply }) => {
+            Some(Command::Stop { requested, reply }) => {
+                let mut pause = Duration::ZERO;
+                let mut drain = Duration::ZERO;
+                let mut mix = Duration::ZERO;
                 let mut failed = levels.failed();
                 let mut closing = None;
                 let recording = active.take().map(|mut a| {
+                    let start = Instant::now();
                     a.stream.pause();
+                    pause = start.elapsed();
+                    let start = Instant::now();
                     a.drain();
+                    drain = start.elapsed();
                     failed |= levels.failed();
                     let Active { stream, buffer, sample_rate, channels, device, collect, .. } = a;
                     closing = Some(stream);
@@ -507,27 +515,38 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                         reopen = true;
                         debug_log::event("audio.digital_silence", json!({ "samples": buffer.len() }));
                     }
-                    (collect && !failed).then(|| Recording {
-                        mono: downmix_owned(buffer, usize::from(channels)),
-                        sample_rate,
-                        channels,
-                        device,
-                        dropped_chunks: levels.dropped.load(Ordering::Relaxed),
+                    (collect && !failed).then(|| {
+                        let start = Instant::now();
+                        let mono = downmix_owned(buffer, usize::from(channels));
+                        mix = start.elapsed();
+                        Recording {
+                            mono,
+                            sample_rate,
+                            channels,
+                            device,
+                            dropped_chunks: levels.dropped.load(Ordering::Relaxed),
+                        }
                     })
                 });
+                let recording = recording.flatten();
+                let collected = recording.is_some();
+                let glitches = levels.glitches();
+                levels.reset();
+                // Neither device teardown nor diagnostic I/O gates transcription.
+                let ready = Instant::now();
+                let _ = reply.send(recording);
+                let teardown = Instant::now();
+                drop(closing);
                 debug_log::event(
                     "audio.close",
                     json!({
-                        "collected": recording.as_ref().is_some_and(Option::is_some),
-                        "stream_error": failed,
-                        "glitches": levels.glitches(),
+                        "collected": collected, "stream_error": failed, "glitches": glitches,
+                        "queue_us": received.duration_since(requested).as_micros(),
+                        "pause_us": pause.as_micros(), "final_drain_us": drain.as_micros(),
+                        "downmix_us": mix.as_micros(), "stop_to_ready_us": ready.duration_since(requested).as_micros(),
+                        "teardown_us": teardown.elapsed().as_micros(),
                     }),
                 );
-                levels.reset();
-                let _ = reply.send(recording.flatten());
-                // Tearing the stream down is the slow part; the transcription
-                // already has its audio, so do it after replying.
-                drop(closing);
             }
             Some(Command::Shutdown) => {
                 drop(active.take());

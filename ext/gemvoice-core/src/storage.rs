@@ -107,7 +107,21 @@ impl Store {
     }
 
     pub fn save_history(&self, history: &History) -> std::io::Result<()> {
-        write_json(&self.path("history.json"), history)
+        // This full rewrite precedes delivery. Keep both syncs and the atomic
+        // replacement, but do not indent hundreds of entries on each save.
+        let started = std::time::Instant::now();
+        let bytes = serde_json::to_vec(history).map_err(std::io::Error::other)?;
+        let encoded = std::time::Instant::now();
+        let result = write_atomic(&self.path("history.json"), &bytes);
+        crate::debug_log::event(
+            "history.save",
+            serde_json::json!({
+                "encode_us": encoded.duration_since(started).as_micros(),
+                "write_sync_us": encoded.elapsed().as_micros(),
+                "bytes": bytes.len(), "ok": result.is_ok(),
+            }),
+        );
+        result
     }
 
     pub fn load_vocabulary(&self) -> Vocabulary {
@@ -172,6 +186,21 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn compact_history_roundtrips_old_and_new_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let path = dir.path().join("history.json");
+        let mut history = History::default();
+        history.push(crate::history::HistoryEntry { transcript: "a\nb".into(), ..Default::default() }, 5);
+        write_json(&path, &history).unwrap();
+        let old_size = fs::metadata(&path).unwrap().len();
+        assert_eq!(store.load_history(), history);
+        store.save_history(&history).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() < old_size);
+        assert_eq!(store.load_history(), history);
     }
 
     #[test]
