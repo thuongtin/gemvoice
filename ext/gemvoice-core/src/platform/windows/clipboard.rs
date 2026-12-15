@@ -110,7 +110,15 @@ impl Owner {
                 if unsafe { OpenClipboard(self.0) } != 0 { Some(Session { owner: self }) } else { None }
             },
             || start.elapsed(),
-            |delay| self.wait(delay),
+            |delay| {
+                // Explicit Copy may run on the UI thread. Only a restore
+                // still owns a published clipboard and needs a pump here.
+                if matches!(phase, OpenPhase::Restore) {
+                    self.wait(delay);
+                } else {
+                    std::thread::sleep(delay);
+                }
+            },
         )
     }
 
