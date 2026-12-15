@@ -57,9 +57,13 @@ function fakes(calls: Calls) {
     "gemvoice-native": {
       // Never resolves: the UI keeps its empty status, so tests do not depend on the engine.
       "GemVoice.status": () => new Promise(() => undefined),
+      "GemVoice.meterSample": () => new Promise(() => undefined),
       "GemVoice.prefs": PREFS,
       "GemVoice.savePrefs": record("savePrefs", PREFS),
       "GemVoice.history": [ENTRY],
+      "GemVoice.historyPage": [ENTRY],
+      "GemVoice.historyHealth": { revision: 0, failed: false },
+      "GemVoice.hudFeedback": () => new Promise(() => undefined),
       "GemVoice.earlierEntries": [{ ...ENTRY, id: "h0", transcript: "Earlier fixture" }],
       "GemVoice.vocabulary": [
         { id: "t1", term: "Kubernetes", enabled: true, source: "manual", createdMs: 1, soundsLike: [] },
@@ -82,6 +86,8 @@ function fakes(calls: Calls) {
       "GemVoice.keyInfo": async () => ({ source: "environment", masked: "AIza...wxyz" }),
       "GemVoice.launchAtLogin": async () => false,
       "GemVoice.launchAtLoginBlocked": async () => false,
+      "GemVoice.hideHud": false,
+      "GemVoice.placeHud": false,
       "GemVoice.hudReady": record("hudReady"),
       "GemVoice.launchedAtLogin": false,
       "GemVoice.setDockIconVisible": record("setDockIconVisible"),
@@ -134,6 +140,21 @@ describe("GemVoice", () => {
     }
   });
 
+  test("meter clock updates do not cross into a newer recording revision", async () => {
+    const app = await open("./App.replay.fixture.tsx", {
+      platform: "macos", width: 1100, height: 800, modules: fakes({}), host: {},
+    });
+    await app.host.send("recording", 50);
+    await app.host.send("sample", { version: 50, elapsedMs: 4_000 });
+    await app.waitFor("text:Recording 0:04");
+    await app.host.send("recording", 51);
+    await app.waitFor("text:Recording 0:00");
+    await app.host.send("sample", { version: 50, elapsedMs: 9_000 });
+    expect(app.texts()).not.toContain("Recording 0:09");
+    await app.host.send("sample", { version: 51, elapsedMs: 5_000 });
+    await app.waitFor("text:Recording 0:05");
+  });
+
   test("home shows the dictation controls, missing permissions and recent transcripts", async () => {
     const calls: Calls = {};
     const app = await launch(calls);
@@ -160,6 +181,18 @@ describe("GemVoice", () => {
     await app.press("role:button[Copy]");
     await app.waitUntil(() => (calls.copy ?? []).length === 1);
     expect(calls.copy[0]).toEqual(["Deploy the Kubernetes cluster tomorrow"]);
+  });
+
+  test("history initially renders one page and expands on demand", async () => {
+    const rows = Array.from({ length: 63 }, (_, index) => ({
+      ...ENTRY, id: `fixture-${index}`, transcript: `History pagination row ${index + 1}`,
+    }));
+    const app = await launch({}, { "GemVoice.historyPage": rows });
+    await app.press("id:nav-history");
+    await app.waitFor("text:History pagination row 50");
+    expect(app.texts()).not.toContain("History pagination row 51");
+    await app.press("role:button[Load more]");
+    await app.waitFor("text:History pagination row 63");
   });
 
   test("Windows History lists transcripts and copies only on request", async () => {

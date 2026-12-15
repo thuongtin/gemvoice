@@ -320,19 +320,32 @@ fn monitor_failure_stops_the_meter_and_late_loss_cannot_close_a_new_stream() {
 }
 
 #[test]
-fn history_save_does_not_block_settings_and_failure_preserves_the_previous_state() {
+fn history_accepts_edits_and_keeps_settings_readable_while_the_writer_waits() {
+    use crate::history::{History, HistoryEntry};
+    use crate::history_worker::HistoryWorker;
+
     let mut f = Fixture::new();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("not-a-directory");
-    std::fs::write(&path, "fixture").unwrap();
     let shared = Arc::get_mut(&mut f.runner.shared).unwrap();
-    shared.store = Store::new(path);
-    let result = shared.change_history(|history, _| {
-        assert!(shared.data.try_lock().is_ok());
-        history.next_id = 42;
-    });
-    assert!(result.is_err());
-    assert_eq!(lock(&shared.data).history.next_id, 0);
+    let (entered, writing) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    shared.history = HistoryWorker::spawn(
+        History::default(),
+        move |snapshot| {
+            if snapshot.next_id == 1 {
+                entered.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(())
+        },
+        || {},
+    );
+    shared.append_history(HistoryEntry::default()).unwrap();
+    writing.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(shared.data.try_lock().is_ok());
+    shared.append_history(HistoryEntry::default()).unwrap();
+    assert_eq!(shared.history.read(|entries, revision, _| (entries.len(), revision)), (2, 2));
+    release.send(()).unwrap();
+    assert!(shared.history.shutdown(Instant::now() + Duration::from_secs(5)));
 }
 
 #[test]
@@ -515,6 +528,7 @@ fn history_only_persists_the_transcript_without_insertion() {
     let dir = tempfile::tempdir().unwrap();
     let shared = Arc::get_mut(&mut f.runner.shared).unwrap();
     shared.store = Store::new(dir.path());
+    shared.history = crate::history_worker::HistoryWorker::start(&shared.store, Default::default(), || {});
     lock(&shared.data).settings.paste_method = PasteMethod::CopyOnly;
 
     f.runner.machine.apply(Event::Start).unwrap();
@@ -542,6 +556,7 @@ fn history_only_persists_the_transcript_without_insertion() {
     assert!(matches!(command, Command::Pasted { outcome: PasteOutcome::Kept, .. }));
     f.runner.handle(command);
     assert_eq!(f.view().phase, Phase::Idle);
+    assert!(f.runner.shared.history.shutdown(Instant::now() + Duration::from_secs(5)));
     let saved = Store::new(dir.path()).load_history();
     assert_eq!(saved.entries.len(), 1);
     assert_eq!(saved.entries[0].transcript, transcript);
@@ -794,4 +809,51 @@ fn queued_preferences_save_preserves_a_just_captured_hotkey() {
     assert_eq!(saved.hotkey, crate::hotkey::Hotkey::f18());
     assert_eq!(saved.hotkey_mode, HotkeyMode::Toggle);
     assert_eq!(f.runner.shared.store.load_settings(), saved);
+}
+
+mod client_cache {
+    use crate::engine::*;
+
+    fn fresh(slot: &mut Option<CachedClient>, now: Instant, key: &str) -> Arc<Client> {
+        refresh_client(slot, now, || Ok(Some(key.to_string()))).unwrap()
+    }
+
+    #[test]
+    fn a_fresh_client_is_reused_without_reading_the_key() {
+        let mut slot = None;
+        let start = Instant::now();
+        let first = fresh(&mut slot, start, "k1");
+        let again = refresh_client(&mut slot, start + Duration::from_secs(1), || panic!("no read")).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+    }
+
+    #[test]
+    fn an_unchanged_key_keeps_the_connection_after_the_recheck() {
+        let mut slot = None;
+        let start = Instant::now();
+        let first = fresh(&mut slot, start, "k1");
+        let later = fresh(&mut slot, start + KEY_RECHECK + Duration::from_secs(1), "k1");
+        assert!(Arc::ptr_eq(&first, &later));
+    }
+
+    #[test]
+    fn a_rotated_key_builds_a_new_client_and_an_unreadable_key_keeps_it() {
+        let mut slot = None;
+        let start = Instant::now();
+        let first = fresh(&mut slot, start, "k1");
+        let due = start + KEY_RECHECK + Duration::from_secs(1);
+        let second = fresh(&mut slot, due, "k2");
+        assert!(!Arc::ptr_eq(&first, &second));
+        let unreadable =
+            refresh_client(&mut slot, due + KEY_RECHECK + Duration::from_secs(1), || Err(keychain::KeyError::Empty))
+                .unwrap();
+        assert!(Arc::ptr_eq(&second, &unreadable), "an unreadable key keeps the client");
+        assert!(matches!(refresh_client(&mut slot, due + KEY_RECHECK * 3, || Ok(None)), Err(GeminiError::MissingKey)));
+        assert!(slot.is_none());
+        let mut empty = None;
+        assert!(matches!(
+            refresh_client(&mut empty, due, || Err(keychain::KeyError::Empty)),
+            Err(GeminiError::MissingKey)
+        ));
+    }
 }

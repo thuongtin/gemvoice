@@ -64,9 +64,9 @@ export function hudOrigin(
 ): Point {
   if (!screen) return { x: 0, y: 0 };
   const area = screen.visibleBounds;
-  const x = Math.round(area.origin.x + (area.size.width - size.width) / 2);
-  if (edge === "top") return { x, y: Math.round(area.origin.y + gap) };
-  return { x, y: Math.round(area.origin.y + area.size.height - size.height - gap) };
+  const x = area.origin.x + (area.size.width - size.width) / 2;
+  const y = edge === "top" ? area.origin.y + gap : area.origin.y + area.size.height - size.height - gap;
+  return clampOrigin({ x, y }, area, size);
 }
 
 /** The HUD window: larger than the pill (40 points tall, at most 500 wide) so its bloom and shadow
@@ -93,12 +93,25 @@ export function pointerOrigin(
 ): Point {
   if (!screen || !pointer) return hudOrigin(screen, size, gap, "bottom");
   const area = screen.visibleBounds;
-  const clamp = (value: number, low: number, high: number) => Math.min(Math.max(value, low), Math.max(low, high));
-  const x = clamp(pointer.x - size.width / 2, area.origin.x, area.origin.x + area.size.width - size.width);
+  const x = pointer.x - size.width / 2;
   const bottom = area.origin.y + area.size.height;
   const below = pointer.y + POINTER_BELOW;
   const y = below + size.height <= bottom ? below : pointer.y - POINTER_ABOVE - size.height;
-  return { x: Math.round(x), y: Math.round(clamp(y, area.origin.y, bottom - size.height)) };
+  return clampOrigin({ x, y }, area, size);
+}
+
+function clampOrigin(point: Point, area: Rect, size: Rect["size"]): Point {
+  const axis = (value: number, low: number, high: number) => {
+    const wholeLow = Math.ceil(low);
+    const wholeHigh = Math.floor(high);
+    return wholeLow <= wholeHigh
+      ? Math.min(wholeHigh, Math.max(wholeLow, Math.round(value)))
+      : Math.min(Math.max(low, high), Math.max(low, value));
+  };
+  return {
+    x: axis(point.x, area.origin.x, area.origin.x + area.size.width - size.width),
+    y: axis(point.y, area.origin.y, area.origin.y + area.size.height - size.height),
+  };
 }
 
 /** A silent waveform. */

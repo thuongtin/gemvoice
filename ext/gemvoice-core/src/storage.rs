@@ -22,12 +22,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("data");
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    {
+    let commit = || {
         let mut file = File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-    }
-    if let Err(error) = fs::rename(&tmp, path) {
+        drop(file);
+        fs::rename(&tmp, path)
+    };
+    if let Err(error) = commit() {
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
@@ -107,8 +109,7 @@ impl Store {
     }
 
     pub fn save_history(&self, history: &History) -> std::io::Result<()> {
-        // This full rewrite precedes delivery. Keep both syncs and the atomic
-        // replacement, but do not indent hundreds of entries on each save.
+        // Keep both syncs and the atomic replacement without indenting every entry.
         let started = std::time::Instant::now();
         let bytes = serde_json::to_vec(history).map_err(std::io::Error::other)?;
         let encoded = std::time::Instant::now();

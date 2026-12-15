@@ -1,7 +1,7 @@
 // App-wide reactive state: the engine's status signal, the prefs and a transient notice line.
 
 import { computed, signal } from "nsh";
-import { GemVoice, type Prefs, type Status } from "gemvoice-native";
+import { GemVoice, type MeterSample, type Prefs, type Status } from "gemvoice-native";
 import { errorText } from "./format";
 import { DEFAULT_HOTKEY } from "./platformText";
 
@@ -34,12 +34,20 @@ export const EMPTY_STATUS: Status = {
 };
 
 const live = signal<{ read: () => Status } | null>(null);
+const liveMeter = signal<{ read: () => MeterSample } | null>(null);
+const snapshot = computed(() => live()?.read() ?? EMPTY_STATUS);
 
-/** The engine's live status (reactive). */
-export const status = computed(() => live()?.read() ?? EMPTY_STATUS);
+/** Join numeric samples to the matching snapshot without crossing the native bridge again. */
+export const status = computed((): Status => {
+  const base = snapshot();
+  const meter = liveMeter()?.read();
+  if (!meter || meter.version !== base.version) return base;
+  const { elapsedMs, rmsDbfs, peakDbfs, level } = meter;
+  return { ...base, elapsedMs, rmsDbfs, peakDbfs, level };
+});
 
-/** The engine's change counter: lists and prefs reload when it moves, not on every meter tick. */
-export const version = computed(() => status().version);
+/** The engine's change counter, independent of the 50 ms meter. */
+export const version = computed(() => snapshot().version);
 
 /** The pages of the sidebar. */
 export type Page = "home" | "history" | "vocabulary" | "file" | "settings";
@@ -79,6 +87,9 @@ export function attempt<T>(call: () => T): T | undefined {
 /** Connects to the engine's status signal once. */
 export function connect(): void {
   if (live() !== null) return;
+  GemVoice.meterSample()
+    .then((read) => liveMeter.set({ read }))
+    .catch(fail);
   GemVoice.status()
     .then((read) => live.set({ read }))
     .catch(fail);

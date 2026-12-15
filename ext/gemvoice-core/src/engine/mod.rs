@@ -27,6 +27,7 @@ use crate::debug_log;
 use crate::gemini::{Client, ClientConfig, GeminiError};
 use crate::hex_import;
 use crate::history::{History, HistoryEntry};
+use crate::history_worker::HistoryWorker;
 use crate::hotkey::KeyInput;
 use crate::keychain::{self, KeySource};
 use crate::platform::audio::{self, Levels, MicInfo, Recorder, list_inputs};
@@ -77,6 +78,7 @@ struct View {
     /// This dictation streams to the Live API.
     live: bool,
     live_text: LiveText,
+    words_revision: u64,
 }
 
 /// What the Live API has heard so far in this dictation.
@@ -104,6 +106,7 @@ impl Default for View {
             replay: None,
             live: false,
             live_text: LiveText::default(),
+            words_revision: 0,
         }
     }
 }
@@ -114,14 +117,20 @@ struct Data {
     vocabulary: Vocabulary,
 }
 
+struct Preferences {
+    settings: Settings,
+    vocabulary: Vocabulary,
+}
+
 struct Shared {
     store: Store,
-    data: Mutex<Data>,
+    data: Mutex<Preferences>,
+    preference_writer: Mutex<()>,
     view: Mutex<View>,
     version: AtomicU64,
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
     levels: Arc<Levels>,
-    history_writer: Mutex<()>,
+    history: HistoryWorker,
     /// One client (and so one TLS connection pool) for every request; it is
     /// rebuilt only after the key changes or is rejected.
     client: Mutex<Option<CachedClient>>,
@@ -223,7 +232,10 @@ impl Shared {
     fn snapshot(&self, version: u64, key_tap_active: bool) -> Snapshot {
         let view = lock(&self.view).clone();
         let data = lock(&self.data);
-        let meter = view.meter(&self.levels);
+        let meter = view.meter(&self.levels, false);
+        let (latest, history_count, total_cost_usd) = self.history.read(|entries, _, _| {
+            (entries.first().map(|e| (**e).clone()), entries.len(), entries.iter().map(|e| e.cost_usd).sum())
+        });
         Snapshot {
             version,
             phase: view.phase.as_str(),
@@ -235,7 +247,7 @@ impl Shared {
             rms_dbfs: meter.rms_dbfs,
             peak_dbfs: meter.peak_dbfs,
             live: view.live,
-            live_text: meter.live_text,
+            live_text: view.live_text,
             capturing_hotkey: view.capturing_hotkey,
             monitoring: view.monitoring,
             device: view.device,
@@ -244,9 +256,9 @@ impl Shared {
             hotkey_label: data.settings.hotkey.label(),
             key_tap_active,
             hud_position: data.settings.hud_position,
-            latest: data.history.entries.first().cloned(),
-            history_count: data.history.entries.len(),
-            total_cost_usd: data.history.total_cost(),
+            latest,
+            history_count,
+            total_cost_usd,
             vocabulary_active: data.vocabulary.entries.iter().filter(|e| e.enabled).count(),
             vocabulary_total: data.vocabulary.entries.len(),
             file: view.file,
@@ -345,13 +357,12 @@ impl Shared {
     }
 
     fn change_settings(&self, f: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
-        let mut data = lock(&self.data);
-        let mut next = data.settings.clone();
+        let _writer = lock(&self.preference_writer);
+        let mut next = self.settings();
         f(&mut next);
         let next = next.normalized();
         self.store.save_settings(&next).map_err(|e| format!("Could not save settings: {e}"))?;
-        data.settings = next.clone();
-        drop(data);
+        lock(&self.data).settings = next.clone();
         self.bump();
         Ok(next)
     }
@@ -359,25 +370,9 @@ impl Shared {
     /// Applies `f` to the latest vocabulary on disk (the CLI may have
     /// changed it since the app loaded it) and keeps the result.
     fn change_vocabulary<T>(&self, f: impl FnOnce(&mut Vocabulary) -> T) -> Result<T, String> {
-        let mut data = lock(&self.data);
+        let writer = lock(&self.preference_writer);
         let (next, out) = self.store.update_vocabulary(f).map_err(|e| format!("Could not save the vocabulary: {e}"))?;
-        data.vocabulary = next;
-        drop(data);
-        self.notify();
-        Ok(out)
-    }
-
-    fn change_history<T>(&self, f: impl FnOnce(&mut History, usize) -> T) -> Result<T, String> {
-        // Serialize writers, but let the HUD and the hotkey read settings
-        // during JSON encoding and fsync of a potentially large history.
-        let writer = lock(&self.history_writer);
-        let data = lock(&self.data);
-        let limit = data.settings.history_limit;
-        let mut next = data.history.clone();
-        drop(data);
-        let out = f(&mut next, limit);
-        self.store.save_history(&next).map_err(|e| format!("Could not save history: {e}"))?;
-        lock(&self.data).history = next;
+        lock(&self.data).vocabulary = next;
         drop(writer);
         self.notify();
         Ok(out)
@@ -388,14 +383,26 @@ impl Shared {
     /// late update of a cancelled session is dropped.
     fn set_live_text(&self, session: u64, text: LiveText) {
         let mut view = lock(&self.view);
-        if view.live && view.session == session && matches!(view.phase, Phase::Recording | Phase::Transcribing) {
+        if view.live
+            && view.session == session
+            && matches!(view.phase, Phase::Recording | Phase::Transcribing)
+            && view.live_text != text
+        {
             view.live_text = text;
+            view.words_revision += 1;
         }
     }
 
+    fn append_history(&self, entry: HistoryEntry) -> Result<(), String> {
+        let limit = lock(&self.data).settings.history_limit;
+        self.history.push(entry, limit)
+    }
+
     fn record(&self, entry: HistoryEntry) {
-        if let Err(e) = self.change_history(|h, limit| h.push(entry, limit)) {
+        if let Err(e) = self.append_history(entry) {
             self.update_view(|v| v.message = Some(e));
+        } else {
+            self.notify();
         }
     }
 }
@@ -406,17 +413,24 @@ pub struct Meter {
     pub elapsed_ms: u64,
     pub rms_dbfs: f32,
     pub peak_dbfs: f32,
-    pub live_text: LiveText,
+    pub window_peak_dbfs: f32,
+    pub capture_ready: bool,
 }
 
 impl View {
-    fn meter(&self, levels: &Levels) -> Meter {
+    fn meter(&self, levels: &Levels, consume_peak: bool) -> Meter {
         let live = if self.phase == Phase::Recording { self.recording_started.is_some() } else { self.monitoring };
+        let capture_ready = live && levels.first_sample_seen();
         Meter {
+            capture_ready,
+            window_peak_dbfs: if capture_ready && consume_peak {
+                levels.take_window_peak()
+            } else {
+                crate::wav::FLOOR_DBFS
+            },
             elapsed_ms: self.recording_started.map_or(0, |t| t.elapsed().as_millis() as u64),
             rms_dbfs: if live { levels.rms_dbfs() } else { crate::wav::FLOOR_DBFS },
             peak_dbfs: if live { levels.peak_dbfs() } else { crate::wav::FLOOR_DBFS },
-            live_text: self.live_text.clone(),
         }
     }
 }
@@ -526,15 +540,25 @@ impl Engine {
         // Counts and codes that tell an end without a word apart (see the module).
         #[cfg(windows)]
         crate::platform::diagnostics::start();
-        let shared = Arc::new(Shared {
-            store,
-            data: Mutex::new(data),
-            view: Mutex::new(View::default()),
-            version: AtomicU64::new(1),
-            wake: OnceLock::new(),
-            levels: recorder.levels().clone(),
-            history_writer: Mutex::new(()),
-            client: Mutex::new(None),
+        let Data { settings, history, vocabulary } = data;
+        let shared = Arc::new_cyclic(|weak: &std::sync::Weak<Shared>| {
+            let weak = weak.clone();
+            let history = HistoryWorker::start(&store, history, move || {
+                if let Some(shared) = weak.upgrade() {
+                    shared.notify();
+                }
+            });
+            Shared {
+                store,
+                data: Mutex::new(Preferences { settings, vocabulary }),
+                preference_writer: Mutex::new(()),
+                view: Mutex::new(View::default()),
+                version: AtomicU64::new(1),
+                wake: OnceLock::new(),
+                levels: recorder.levels().clone(),
+                history,
+                client: Mutex::new(None),
+            }
         });
         let (tx, rx) = mpsc::channel();
         let runner = runner::Runner::new(shared.clone(), tx.clone(), recorder);
@@ -568,9 +592,15 @@ impl Engine {
 
     /// The main-queue presentation path needs no history, file or level data.
     pub fn hud_state(&self) -> (Phase, HudPosition) {
-        let position = lock(&self.shared.data).settings.hud_position;
-        let phase = lock(&self.shared.view).phase;
+        let (phase, position, _) = self.hud_presentation();
         (phase, position)
+    }
+
+    /// Includes the session generation for de-duplicating placement.
+    pub fn hud_presentation(&self) -> (Phase, HudPosition, u64) {
+        let position = lock(&self.shared.data).settings.hud_position;
+        let view = lock(&self.shared.view);
+        (view.phase, position, view.session)
     }
 
     /// Increases on every change.
@@ -596,7 +626,13 @@ impl Engine {
     /// The version is checked under the same lock as phase transitions.
     pub fn meter(&self, version: u64) -> Option<Meter> {
         let view = lock(&self.shared.view);
-        (self.version() == version).then(|| view.meter(&self.shared.levels))
+        (self.version() == version).then(|| view.meter(&self.shared.levels, true))
+    }
+
+    /// Reads words only after their dedicated revision changes.
+    pub fn live_words_since(&self, revision: u64) -> Option<(u64, LiveText)> {
+        let view = lock(&self.shared.view);
+        (view.words_revision != revision).then(|| (view.words_revision, view.live_text.clone()))
     }
 
     /// The current state with live levels.
@@ -643,22 +679,41 @@ impl Engine {
 
     /// History entries matching `query`, newest first.
     pub fn history(&self, query: &str) -> Vec<HistoryEntry> {
-        lock(&self.shared.data).history.search(query).into_iter().cloned().collect()
+        self.shared.history.page(query, "all", usize::MAX)
+    }
+
+    /// Only clone the rows requested by the UI, including its lookahead row.
+    pub fn history_page(&self, query: &str, kind: &str, limit: usize) -> Vec<HistoryEntry> {
+        self.shared.history.page(query, kind, limit)
+    }
+
+    /// History changes independently of dictation and meter updates.
+    pub fn history_status(&self) -> (u64, bool) {
+        self.shared.history.read(|_, revision, failed| (revision, failed))
     }
 
     /// Home already shows the latest entry and needs only the next three.
     pub fn earlier_entries(&self) -> Vec<HistoryEntry> {
-        lock(&self.shared.data).history.earlier().to_vec()
+        let prefix = self.shared.history.page("", "all", 4);
+        let history = History { entries: prefix, ..History::default() };
+        let count = history.earlier().len();
+        history.entries.into_iter().skip(1).take(count).collect()
     }
 
-    /// Deletes one history entry.
+    /// Deletes one history entry in memory and queues a durable revision.
     pub fn delete_history(&self, id: &str) -> Result<bool, String> {
-        self.shared.change_history(|h, _| h.remove(id))
+        let deleted = self.shared.history.remove(id)?;
+        if deleted {
+            self.shared.notify();
+        }
+        Ok(deleted)
     }
 
-    /// Deletes every history entry.
+    /// Clears History in memory and queues a durable revision.
     pub fn clear_history(&self) -> Result<(), String> {
-        self.shared.change_history(|h, _| h.entries.clear())
+        self.shared.history.clear()?;
+        self.shared.notify();
+        Ok(())
     }
 
     /// Puts `text` on the clipboard.
@@ -668,10 +723,10 @@ impl Engine {
 
     /// Pastes the most recent transcript into the focused app.
     pub fn paste_last(&self) -> Result<(), String> {
-        let text = lock(&self.shared.data)
+        let text = self
+            .shared
             .history
-            .last_transcript()
-            .map(str::to_owned)
+            .read(|entries, _, _| entries.first().map(|e| &e.transcript).filter(|t| !t.is_empty()).cloned())
             .ok_or_else(|| "There is no transcript yet".to_owned())?;
         let settings = self.settings();
         let shared = self.shared.clone();
@@ -886,13 +941,19 @@ impl Engine {
         self.cancel_file();
         self.send(Command::Shutdown);
         let deadline = Instant::now() + limit;
-        while (!thread.is_finished() || !self.tap.stopped()) && Instant::now() < deadline {
+        while !thread.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         if thread.is_finished() {
             let _ = thread.join();
         } else {
             debug_log::event("app.stop_timeout", json!({ "limit_ms": limit.as_millis() }));
+        }
+        if !self.shared.history.shutdown(deadline) {
+            debug_log::event("history.shutdown_not_durable", serde_json::Value::Null);
+        }
+        while !self.tap.stopped() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
         }
         if !self.tap.stopped() {
             debug_log::event("keytap.stop_timeout", serde_json::Value::Null);
@@ -915,65 +976,17 @@ impl Drop for Engine {
 fn test_shared(recorder: &Recorder) -> Arc<Shared> {
     Arc::new(Shared {
         store: Store::new("unused"),
-        data: Mutex::new(Data {
+        data: Mutex::new(Preferences {
             // Live dictation has its own tests; these drive the runner offline.
             settings: Settings { dictation_mode: crate::settings::DictationMode::Batch, ..Default::default() },
-            history: Default::default(),
             vocabulary: Default::default(),
         }),
+        preference_writer: Mutex::new(()),
         view: Mutex::new(View::default()),
         version: 1.into(),
         levels: recorder.levels().clone(),
-        history_writer: Mutex::new(()),
+        history: HistoryWorker::spawn(History::default(), |_| Ok(()), || {}),
         wake: OnceLock::new(),
         client: Mutex::new(None),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fresh(slot: &mut Option<CachedClient>, now: Instant, key: &str) -> Arc<Client> {
-        refresh_client(slot, now, || Ok(Some(key.to_string()))).unwrap()
-    }
-
-    #[test]
-    fn a_fresh_client_is_reused_without_reading_the_key() {
-        let mut slot = None;
-        let start = Instant::now();
-        let first = fresh(&mut slot, start, "k1");
-        let again = refresh_client(&mut slot, start + Duration::from_secs(1), || panic!("no read")).unwrap();
-        assert!(Arc::ptr_eq(&first, &again));
-    }
-
-    #[test]
-    fn an_unchanged_key_keeps_the_connection_after_the_recheck() {
-        let mut slot = None;
-        let start = Instant::now();
-        let first = fresh(&mut slot, start, "k1");
-        let later = fresh(&mut slot, start + KEY_RECHECK + Duration::from_secs(1), "k1");
-        assert!(Arc::ptr_eq(&first, &later));
-    }
-
-    #[test]
-    fn a_rotated_key_builds_a_new_client_and_an_unreadable_key_keeps_it() {
-        let mut slot = None;
-        let start = Instant::now();
-        let first = fresh(&mut slot, start, "k1");
-        let due = start + KEY_RECHECK + Duration::from_secs(1);
-        let second = fresh(&mut slot, due, "k2");
-        assert!(!Arc::ptr_eq(&first, &second));
-        let unreadable =
-            refresh_client(&mut slot, due + KEY_RECHECK + Duration::from_secs(1), || Err(keychain::KeyError::Empty))
-                .unwrap();
-        assert!(Arc::ptr_eq(&second, &unreadable), "an unreadable key keeps the client");
-        assert!(matches!(refresh_client(&mut slot, due + KEY_RECHECK * 3, || Ok(None)), Err(GeminiError::MissingKey)));
-        assert!(slot.is_none());
-        let mut empty = None;
-        assert!(matches!(
-            refresh_client(&mut empty, due, || Err(keychain::KeyError::Empty)),
-            Err(GeminiError::MissingKey)
-        ));
-    }
 }

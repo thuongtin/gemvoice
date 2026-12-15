@@ -10,7 +10,9 @@ use gemvoice_core::{settings::HudPosition, state_machine::Phase};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2_app_kit::{NSApplication, NSEvent, NSPanel, NSScreen, NSWindowAnimationBehavior, NSWindowCollectionBehavior};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSPanel, NSScreen, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+};
 use objc2_foundation::{NSActivityOptions, NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
 
 static PENDING: AtomicBool = AtomicBool::new(false);
@@ -31,6 +33,8 @@ thread_local! {
     static ACTIVITY: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>> = const { RefCell::new(None) };
     /// Bumped on every change, so a release scheduled for an older change does nothing.
     static GENERATION: Cell<u64> = const { Cell::new(0) };
+    static REQUEST: Cell<Option<(Phase, HudPosition, u64)>> = const { Cell::new(None) };
+    static PLACED: Cell<Option<(HudPosition, u64)>> = const { Cell::new(None) };
 }
 
 /// How long the frames stay fast after the paste: the pill confirms with a
@@ -114,50 +118,102 @@ fn keep_frames(on: bool) {
     });
 }
 
-fn present(mtm: MainThreadMarker) {
-    // Read current state here, not in the notifier: the user can cancel
-    // or hide the HUD while this block waits for the main queue.
-    let (phase, position) = super::engine().hud_state();
-    follow(frames(phase, position));
-    let windows = NSApplication::sharedApplication(mtm).windows();
-    let Some(panel) = windows.iter().find(|w| {
+fn panel(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
+    NSApplication::sharedApplication(mtm).windows().iter().find(|w| {
         w.downcast_ref::<NSPanel>().is_some() && w.ignoresMouseEvents() && w.title().to_string() == "GemVoice HUD"
-    }) else {
-        // Early app startup: Hud.tsx will also reconcile when its ref arrives.
+    })
+}
+
+pub(super) fn hide() -> bool {
+    let (phase, position, _) = super::engine().hud_presentation();
+    if frames(phase, position) == Frames::Keep {
+        return true;
+    }
+    let Some(panel) = MainThreadMarker::new().and_then(panel) else { return false };
+    if panel.isVisible() {
+        panel.orderOut(None);
+    }
+    PLACED.with(|placed| placed.set(None));
+    follow(Frames::Release);
+    true
+}
+
+fn present(mtm: MainThreadMarker) {
+    let state = super::engine().hud_presentation();
+    if REQUEST.with(|last| last.replace(Some(state))) == Some(state) {
         return;
-    };
-    // Idle is left to Hud.tsx, which folds the pill away before ordering
-    // the panel out; a cancel or a hidden HUD goes at once.
-    if position == HudPosition::Hidden || phase == Phase::Cancelling {
-        if panel.isVisible() {
-            panel.orderOut(None);
+    }
+    let (phase, position, _) = state;
+    match frames(phase, position) {
+        Frames::Release => {
+            hide();
         }
-    } else if phase == Phase::Recording && !panel.isVisible() {
-        let pointer = NSEvent::mouseLocation();
-        let screens = NSScreen::screens(mtm);
-        let screen = screens
-            .iter()
-            .find(|s| {
-                let r = s.frame();
-                pointer.x >= r.origin.x
-                    && pointer.x < r.origin.x + r.size.width
-                    && pointer.y >= r.origin.y
-                    && pointer.y < r.origin.y + r.size.height
-            })
-            .or_else(|| screens.firstObject());
-        if let Some(screen) = screen {
-            panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
-            // Re-home on every show: the panel joins whichever Space is active, a full screen one
-            // included, without ever activating the app that owns it.
-            let current = panel.collectionBehavior();
-            let wanted = hud_behavior(current);
-            if wanted != current {
-                panel.setCollectionBehavior(wanted);
-            }
-            panel.setFrameOrigin(origin(position, screen.visibleFrame(), pointer, panel.frame().size));
-            panel.orderFrontRegardless();
+        Frames::ReleaseAfterFold => follow(Frames::ReleaseAfterFold),
+        Frames::Keep => {
+            place(mtm, false);
         }
     }
+}
+
+/// One macOS placement path for the native first frame and JS reconciliation.
+pub(super) fn place(mtm: MainThreadMarker, pointer_tick: bool) -> bool {
+    let (phase, position, session) = super::engine().hud_presentation();
+    if frames(phase, position) != Frames::Keep || (pointer_tick && position != HudPosition::Pointer) {
+        return true;
+    }
+    let Some(panel) = panel(mtm) else { return false };
+    let visible = panel.isVisible();
+    if !pointer_tick && visible && PLACED.with(Cell::get) == Some((position, session)) {
+        return true;
+    }
+    if pointer_tick && !visible {
+        return true;
+    }
+    let pointer = NSEvent::mouseLocation();
+    let screens = NSScreen::screens(mtm);
+    let screen = screens
+        .iter()
+        .find(|s| {
+            let r = s.frame();
+            pointer.x >= r.origin.x
+                && pointer.x < r.origin.x + r.size.width
+                && pointer.y >= r.origin.y
+                && pointer.y < r.origin.y + r.size.height
+        })
+        .or_else(|| screens.firstObject());
+    let Some(screen) = screen else { return false };
+    let frame = panel.frame();
+    let next = origin(position, usable_frame(&screen), pointer, frame.size);
+    if frame.origin != next {
+        panel.setFrameOrigin(next);
+    }
+    if !visible {
+        panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
+        let current = panel.collectionBehavior();
+        let wanted = hud_behavior(current);
+        if wanted != current {
+            panel.setCollectionBehavior(wanted);
+        }
+        panel.orderFrontRegardless();
+    }
+    if !pointer_tick {
+        // A new generation can reuse the still-visible folding panel.
+        // Invalidate the previous fold watchdog even without orderFront.
+        follow(Frames::Keep);
+    }
+    PLACED.with(|last| last.set(Some((position, session))));
+    true
+}
+
+fn usable_frame(screen: &NSScreen) -> NSRect {
+    let r = screen.frame();
+    let v = screen.visibleFrame();
+    let insets = screen.safeAreaInsets();
+    let left = v.origin.x.max(r.origin.x + insets.left);
+    let bottom = v.origin.y.max(r.origin.y + insets.bottom);
+    let right = (v.origin.x + v.size.width).min(r.origin.x + r.size.width - insets.right);
+    let top = (v.origin.y + v.size.height).min(r.origin.y + r.size.height - insets.top);
+    NSRect::new(NSPoint::new(left, bottom), NSSize::new((right - left).max(0.0), (top - bottom).max(0.0)))
 }
 
 /// The collection behavior the HUD panel needs. `CanJoinAllSpaces` and
@@ -196,7 +252,11 @@ fn origin(position: HudPosition, r: NSRect, p: NSPoint, size: NSSize) -> NSPoint
         HudPosition::Top => (center, top - GAP),
         _ => (center, r.origin.y + GAP),
     };
-    NSPoint::new(x.round(), y.round())
+    let bounded = |p: f64, low: f64, high: f64| {
+        let (whole_low, whole_high) = (low.ceil(), high.floor());
+        if whole_low <= whole_high { p.round().clamp(whole_low, whole_high) } else { p.clamp(low, high.max(low)) }
+    };
+    NSPoint::new(bounded(x, r.origin.x, r.origin.x + r.size.width - size.width), bounded(y, r.origin.y, top))
 }
 
 #[cfg(test)]

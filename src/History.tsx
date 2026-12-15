@@ -9,17 +9,25 @@ import { IS_WINDOWS } from "./platformText";
 import { attempt, copyText, inform, status, version } from "./state";
 import { Badge, Btn, Field, Heading, IconBtn, Segmented } from "./ui";
 
+const PAGE_SIZE = 50;
+
 type Kind = "all" | "dictation" | "file";
 
 export function History() {
   const query = signal("");
   const kind = signal<Kind>("all");
   const confirming = signal(false);
-  const entries = computed<Entry[]>(() => {
+  const limit = signal(PAGE_SIZE);
+  const health = computed(() => {
     version();
-    const found = attempt(() => GemVoice.history(query())) ?? [];
-    return kind() === "all" ? found : found.filter((entry) => (entry.kind === "file") === (kind() === "file"));
+    return GemVoice.historyHealth();
   });
+  const revision = computed(() => health().revision);
+  const found = computed(() => {
+    revision();
+    return attempt(() => GemVoice.historyPage(query(), kind(), limit() + 1)) ?? [];
+  });
+  const entries = computed<Entry[]>(() => found().slice(0, limit()));
   const days = computed(() => groupBy(entries(), (entry) => dayKey(entry.timestampMs)));
   return (
     <View class="flex-1 gap-5 px-10 pt-2">
@@ -37,9 +45,11 @@ export function History() {
                 label="Delete all"
                 tone="danger"
                 onPress={() => {
-                  GemVoice.clearHistory();
-                  confirming.set(false);
-                  inform("History cleared");
+                  const accepted = attempt(() => { GemVoice.clearHistory(); return true; });
+                  if (accepted) {
+                    confirming.set(false);
+                    inform("History cleared");
+                  }
                 }}
               />
               <Btn label="Keep" tone="quiet" onPress={() => confirming.set(false)} />
@@ -54,13 +64,14 @@ export function History() {
           )}
         </View>
       </Heading>
+      {health().failed ? <Text class="text-sm text-ink-2">Could not save History to disk. Unsaved changes are only available in this session until saving recovers.</Text> : null}
       <View class="flex-row items-center gap-3">
         <Field
           testID="history-search"
           icon={ICONS.search}
           value={query()}
           placeholder="Search transcripts"
-          onChange={query.set}
+          onChange={(value) => { limit.set(PAGE_SIZE); query.set(value); }}
         />
         <Segmented
           options={[
@@ -69,7 +80,7 @@ export function History() {
             { value: "file", label: "File" },
           ]}
           value={kind()}
-          onChange={kind.set}
+          onChange={(value) => { limit.set(PAGE_SIZE); kind.set(value); }}
         />
       </View>
       <Scroll class="flex-1" contentClass="gap-5 pb-10">
@@ -90,6 +101,9 @@ export function History() {
             </View>
           )}
         </Each>
+        {found().length > limit() ? (
+          <Btn label="Load more" onPress={() => limit.set(limit() + PAGE_SIZE)} />
+        ) : null}
       </Scroll>
     </View>
   );

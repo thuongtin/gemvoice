@@ -2,14 +2,16 @@
 // JS context: the test bridge cannot pass functions between engines.
 import { host, signal } from "nsh";
 import { Tray } from "nsh/desktop";
-import { GemVoice } from "gemvoice-native";
+import { GemVoice, type MeterSample } from "gemvoice-native";
 import { DEFAULT_HOTKEY, RIGHT_OPTION } from "./src/platformText";
 import { connect, EMPTY_STATUS } from "./src/state";
 import "./App";
 
 // The original status stub never resolves. Connect a local reactive source instead.
 const read = signal(EMPTY_STATUS);
+const readMeter = signal<MeterSample>({ version: -2, elapsedMs: 0, rmsDbfs: -100, peakDbfs: -100, level: 0 });
 GemVoice.status = async () => read;
+GemVoice.meterSample = async () => readMeter;
 connect();
 
 let cancel: (() => void) | undefined;
@@ -44,3 +46,10 @@ GemVoice.resetHotkey = () => {
   reset();
   updateHotkeyStatus(false, DEFAULT_HOTKEY);
 };
+
+host.on<number>("recording", (version) => {
+  read.set({ ...EMPTY_STATUS, version, phase: "recording", device: "Fixture" });
+});
+host.on<{ version: number; elapsedMs: number }>("sample", (sample) => {
+  readMeter.set({ ...readMeter(), ...sample });
+});
