@@ -1,6 +1,5 @@
 import { describe, expect, test } from "nsh/test";
 import {
-  CATCH_UP_MS,
   DONE_EXIT_MS,
   DONE_HOLD_MS,
   DONE_MS,
@@ -28,7 +27,6 @@ import {
   shownRtl,
   SPIN_SPAN,
   spinAngle,
-  springStep,
   stablePrefix,
   TAPE_ACCEL,
   TAPE_LAG,
@@ -36,6 +34,12 @@ import {
   tailDelta,
   tapeSpeed,
   WEIGHT_NEW,
+  POP_FROM,
+  PopScale,
+  VOICE_ATTACK_MS,
+  VOICE_KICK,
+  VOICE_RELEASE_MS,
+  VoiceEnvelope,
   WidthSpring,
 } from "./hudMotion";
 
@@ -59,30 +63,102 @@ function runFor(motion: LiveMotion, ms: number, each?: () => void) {
 }
 
 describe("spring", () => {
-  test("a critically damped step settles in the catch-up time without overshooting", () => {
-    let [x, v] = [120, 0];
-    const omega = 6.64 / (CATCH_UP_MS / 1000);
-    let previous = x;
-    for (let t = 0; t < CATCH_UP_MS; t += FRAME) {
-      [x, v] = springStep(x, v, omega, FRAME / 1000);
-      expect(x >= 0).toBe(true);
-      expect(x <= previous).toBe(true);
-      previous = x;
-    }
-    expect(x < 120 * 0.02).toBe(true);
-  });
-
-  test("a long frame stays stable", () => {
-    const [x] = springStep(100, 0, 40, 5);
-    expect(Math.abs(x) < 1e-6).toBe(true);
-  });
-
   test("the pill's width spring reaches its target and stops", () => {
     const spring = new WidthSpring(PILL_HEIGHT);
     let frames = 0;
     while (spring.step(146, FRAME)) frames++;
     expect(spring.value).toBe(146);
     expect(frames < 30).toBe(true);
+  });
+});
+
+describe("width spring and pop scale", () => {
+  test("a retarget mid-flight keeps the width and its speed", () => {
+    const spring = new WidthSpring(PILL_HEIGHT);
+    for (let i = 0; i < 4; i++) spring.step(200, FRAME);
+    const [value, velocity] = [spring.value, spring.velocity];
+    expect(value > PILL_HEIGHT && value < 200).toBe(true);
+    spring.step(PILL_HEIGHT, 0);
+    expect(spring.value).toBe(value);
+    expect(spring.velocity).toBe(velocity);
+  });
+
+  test("the pop starts small, overshoots a little, lands on 1 and stops; reduced motion starts at 1", () => {
+    const pop = new PopScale();
+    pop.enter(false);
+    expect(pop.value).toBe(POP_FROM);
+    let top = 0;
+    let frames = 0;
+    while (pop.step(FRAME) && frames < 200) {
+      top = Math.max(top, pop.value);
+      frames++;
+    }
+    expect(top > 1).toBe(true);
+    expect(top < 1.05).toBe(true);
+    expect(pop.value).toBe(1);
+    expect(frames < 60).toBe(true);
+    pop.enter(true);
+    expect(pop.value).toBe(1);
+    expect(pop.step(FRAME)).toBe(false);
+  });
+
+  test("a restart in mid-pop does not jump the scale", () => {
+    const pop = new PopScale();
+    pop.enter(false);
+    for (let i = 0; i < 5; i++) pop.step(FRAME);
+    const before = pop.value;
+    pop.enter(false);
+    expect(pop.value).toBe(Math.min(before, POP_FROM));
+  });
+});
+
+describe("voice envelope", () => {
+  test("it attacks faster than it releases", () => {
+    const rise = new VoiceEnvelope();
+    rise.step(1, VOICE_ATTACK_MS);
+    const attack = rise.value;
+    const fall = new VoiceEnvelope();
+    fall.value = 1;
+    fall.step(0, VOICE_ATTACK_MS);
+    expect(attack > 0.6).toBe(true);
+    expect(fall.value > 0.6).toBe(true);
+    const slow = new VoiceEnvelope();
+    slow.value = 1;
+    slow.step(0, VOICE_RELEASE_MS);
+    expect(Math.abs(slow.value - Math.exp(-1)) < 1e-9).toBe(true);
+    expect(Math.abs(attack - (1 - Math.exp(-1))) < 1e-9).toBe(true);
+    expect(attack < 1 - slow.value + 1e-9).toBe(true);
+  });
+
+  test("the same time passes the same at any frame rate", () => {
+    const at = (hz: number) => {
+      const e = new VoiceEnvelope();
+      for (let i = 0; i < hz / 10; i++) e.step(0.8, 1000 / hz);
+      return e.value;
+    };
+    expect(Math.abs(at(60) - at(240)) < 1e-9).toBe(true);
+  });
+
+  test("a sudden rise kicks and the kick fades; the output stays in 0..1", () => {
+    const e = new VoiceEnvelope();
+    const first = e.step(1, FRAME);
+    expect(Math.abs(e.kick - VOICE_KICK) < 1e-6).toBe(true);
+    expect(first <= 1).toBe(true);
+    for (let i = 0; i < 30; i++) e.step(1, FRAME);
+    expect(e.kick < 1e-3).toBe(true);
+    for (const level of [-5, 7, Number.NaN, 0.5]) {
+      const out = e.step(level, FRAME);
+      expect(out >= 0 && out <= 1).toBe(true);
+    }
+  });
+
+  test("reduced motion passes the raw level, and reset clears it", () => {
+    const e = new VoiceEnvelope();
+    expect(e.step(0.7, FRAME, true)).toBe(0.7);
+    expect(e.step(0.1, FRAME, true)).toBe(0.1);
+    e.step(1, FRAME);
+    e.reset();
+    expect([e.value, e.kick]).toEqual([0, 0]);
   });
 });
 

@@ -3,6 +3,7 @@
 // them only while something moves.
 
 import { liveLine } from "./hudLayout";
+import { Spring, SPRING_POP, SPRING_WIDTH } from "./spring";
 
 /** The pill's height, and the circle's diameter before any word arrives. */
 export const PILL_HEIGHT = 40;
@@ -14,8 +15,6 @@ export const PILL_MAX = 500;
 export const FADE_LEN = 56;
 /** Live words, in points. */
 export const TEXT_SIZE = 14;
-/** The pill's spring between states that are not live words, in milliseconds (about 99 % of the way). */
-export const CATCH_UP_MS = 180;
 /** The tape's cruising speed, in points per second: a chunk of words glides in over many frames. */
 export const TAPE_SPEED = 260;
 /** The most the tape lags behind the words it has, in seconds: past `TAPE_SPEED * TAPE_LAG` points
@@ -37,19 +36,8 @@ export const INK_OLD = "#8E94A0";
 /** Lag past this many points jumps instead of sliding: the line never falls far behind. */
 export const MAX_LAG = PILL_MAX;
 
-/** A critically damped spring's stiffness for `CATCH_UP_MS`: e^{-wt}(1 + wt) falls under 1 % at wt = 6.64. */
-const OMEGA = 6.64 / (CATCH_UP_MS / 1000);
-
 /** Measures `text` in points in the system font at `weight` and `size`. */
 export type Measure = (text: string, weight: number, size?: number) => number;
-
-/** One exact step of a critically damped spring toward 0: stable for any `dt` (seconds), never overshoots
- * from rest. Returns the new position and velocity. */
-export function springStep(x: number, v: number, omega: number, dt: number): [number, number] {
-  const decay = Math.exp(-omega * dt);
-  const b = v + omega * x;
-  return [(x + b * dt) * decay, (v - omega * b * dt) * decay];
-}
 
 /** The speed the tape aims for with `backlog` points still to come in, in points per second:
  * `TAPE_SPEED`, faster as the backlog grows so it is all in within about `TAPE_LAG`. */
@@ -253,27 +241,113 @@ export class LiveMotion {
   }
 }
 
-/** A width that springs to its target (the pill between states that are not live words). */
+/** A width that springs to its target (the pill between states that are not live words). Analytical, so
+ * a retarget in mid-flight (press, release, press) keeps the pill's position and speed. */
 export class WidthSpring {
-  velocity = 0;
-  constructor(public value: number) {}
+  private readonly spring: Spring;
+
+  constructor(value: number) {
+    this.spring = new Spring(value, SPRING_WIDTH);
+  }
+
+  get value(): number {
+    return this.spring.value;
+  }
+
+  get velocity(): number {
+    return this.spring.velocity;
+  }
 
   /** Moves toward `target`; true while it still moves. */
   step(target: number, dtMs: number): boolean {
-    const dt = Math.min(Math.max(dtMs, 0), 64) / 1000;
-    const [x, v] = springStep(this.value - target, this.velocity, OMEGA * 0.8, dt);
-    if (Math.abs(x) < 0.2 && Math.abs(v) < 2) {
-      this.jump(target);
+    this.spring.retarget(target);
+    this.spring.step(Math.min(Math.max(dtMs, 0), 64) / 1000);
+    if (this.spring.settled(0.2, 2)) {
+      this.spring.jump(target);
       return false;
     }
-    this.value = target + x;
-    this.velocity = v;
     return true;
   }
 
   jump(value: number): void {
-    this.value = value;
-    this.velocity = 0;
+    this.spring.jump(value);
+  }
+}
+
+/** The pill's scale as a dictation starts or restarts: it pops in from `POP_FROM` with a touch of bounce.
+ * A press during the way out retargets from the current scale, so nothing jumps. */
+export const POP_FROM = 0.9;
+
+export class PopScale {
+  private readonly spring = new Spring(1, SPRING_POP);
+
+  get value(): number {
+    return this.spring.value;
+  }
+
+  /** A dictation shows: starts small unless reduced motion asks for no motion. */
+  enter(still: boolean): void {
+    if (still) {
+      this.spring.jump(1);
+      return;
+    }
+    this.spring.value = Math.min(this.spring.value, POP_FROM);
+    this.spring.retarget(1);
+  }
+
+  /** Moves on; true while it still moves. */
+  step(dtMs: number): boolean {
+    this.spring.step(Math.min(Math.max(dtMs, 0), 64) / 1000);
+    if (this.spring.settled(0.002, 0.05)) {
+      this.spring.jump(1);
+      return false;
+    }
+    return true;
+  }
+
+  jump(): void {
+    this.spring.jump(1);
+  }
+}
+
+/** How fast the voice level rises to a louder sound, and falls back from it, in milliseconds. */
+export const VOICE_ATTACK_MS = 35;
+export const VOICE_RELEASE_MS = 95;
+/** The extra push on a sudden rise (per unit of rise) and how long it takes to fade, in milliseconds. */
+export const VOICE_KICK = 0.25;
+export const VOICE_KICK_MS = 60;
+
+/**
+ * The voice level the pill's indicators draw: a fast attack and a smooth release, plus a short kick on a
+ * sudden rise so a syllable lands. Exact in time (exponential smoothing), so frame rate does not change
+ * it. Reduced motion shows the raw level.
+ */
+export class VoiceEnvelope {
+  value = 0;
+  kick = 0;
+  private raw = 0;
+
+  /** Takes the newest level (0..1) `dtMs` after the last; returns the level to draw (0..1). */
+  step(level: number, dtMs: number, still = false): number {
+    const input = Math.min(1, Math.max(0, Number.isFinite(level) ? level : 0));
+    const dt = Math.min(Math.max(dtMs, 0), 1000);
+    if (still) {
+      this.value = input;
+      this.kick = 0;
+      this.raw = input;
+      return input;
+    }
+    const tau = input > this.value ? VOICE_ATTACK_MS : VOICE_RELEASE_MS;
+    this.value += (input - this.value) * (1 - Math.exp(-dt / tau));
+    this.kick = Math.max(this.kick * Math.exp(-dt / VOICE_KICK_MS), VOICE_KICK * Math.max(0, input - this.raw));
+    this.raw = input;
+    return Math.min(1, this.value + this.kick);
+  }
+
+  reset(): void {
+    this.value = 0;
+    this.kick = 0;
+    this.raw = 0;
   }
 }
 

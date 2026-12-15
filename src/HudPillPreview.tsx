@@ -62,6 +62,7 @@ const PASTE_MS = 30;
 function Preview() {
   const step = signal(0);
   const slow = signal(false);
+  const light = signal(false);
   const streamed = signal<HudPillProps | null>(null);
   const hidden = signal(false);
   const fps = signal(0);
@@ -146,7 +147,10 @@ function Preview() {
     return hidden() ? { ...shown, stage: "rest" } : shown;
   };
   return (
-    <View class="flex-1 items-center justify-center gap-6 bg-ground">
+    <View
+      class="flex-1 items-center justify-center gap-6 bg-ground"
+      style={light() ? { backgroundColor: "#F2F2F4" } : undefined}
+    >
       <View style={{ width: HUD_SIZE.width, height: HUD_SIZE.height }}>
         <HudPill
           phase={now().phase}
@@ -176,6 +180,9 @@ function Preview() {
         </Button>
         <Button onPress={paste} class="rounded-lg bg-pick px-4 py-2">
           <Text class="text-sm text-ink">Paste</Text>
+        </Button>
+        <Button onPress={() => light.set(!light())} class="rounded-lg bg-pick px-4 py-2">
+          <Text class="text-sm text-ink">{light() ? "Dark" : "Light"}</Text>
         </Button>
         <Button
           onPress={() => {
