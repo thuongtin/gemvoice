@@ -323,7 +323,7 @@ impl GemVoice {
         engine.update_settings(settings).map(|_| ())
     }
 
-    /// Sets a ready-made hotkey: `ctrl_space`, `alt`, `f18` or `default`.
+    /// Sets a ready-made hotkey, including `right_option` on macOS.
     pub fn set_hotkey_preset(id: String) -> Result<(), String> {
         let hotkey = Hotkey::preset(&id).ok_or_else(|| format!("Unknown shortcut {id}"))?;
         let engine = engine();

@@ -182,6 +182,21 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn right_option_round_trips_without_changing_legacy_option() {
+        let right = Hotkey::preset("right_option").unwrap();
+        let old = r#"{"hotkey":{"key_code":null,"modifiers":{"option":true}},"hotkey_mode":"toggle"}"#;
+        let loaded: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(loaded.clone().normalized().hotkey, Hotkey::option());
+        let saved = serde_json::to_string(&Settings { hotkey: right, ..loaded }).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        let loaded = loaded.normalized();
+        assert_eq!(loaded.hotkey, right);
+        assert_eq!(loaded.hotkey.label(), "Right Option");
+        assert_eq!(loaded.hotkey_mode, HotkeyMode::Toggle);
+    }
+
     #[test]
     fn saved_hotkey_survives_the_new_default() {
         let json = serde_json::to_string(&Settings { hotkey: Hotkey::f18(), ..Settings::default() }).unwrap();

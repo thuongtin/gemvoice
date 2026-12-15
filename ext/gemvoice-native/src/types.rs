@@ -545,6 +545,19 @@ mod tests {
         assert!(out.duck_percent <= 100);
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn prefs_round_trip_keeps_right_option() {
+        let hotkey = gemvoice_core::hotkey::Hotkey::right_option();
+        let base = Settings { hotkey, ..Settings::default() };
+        let mut prefs = Prefs::from(&base);
+        prefs.hotkey_mode = "toggle".into();
+        let saved = prefs.apply(&base).unwrap();
+        assert_eq!(saved.hotkey, hotkey);
+        assert_eq!(saved.hotkey.label(), "Right Option");
+        assert_eq!(Prefs::from(&saved).hotkey_mode, "toggle");
+    }
+
     #[test]
     fn prefs_reject_unknown_modes() {
         let base = Settings::default();

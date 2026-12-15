@@ -684,3 +684,31 @@ fn replay_publishes_both_edges_while_idle_without_a_key_tap() {
         assert_eq!(after.message.as_deref(), outcome);
     }
 }
+
+#[cfg(not(windows))]
+#[test]
+fn right_option_hold_cancels_on_click_and_toggle_acts_on_release() {
+    let option = Modifiers { option: true, ..Modifiers::NONE };
+    let down = KeyInput::MacFlags { code: 61, flags: 0x0008_0040 };
+    let up = KeyInput::MacFlags { code: 61, flags: 0 };
+    for mode in [HotkeyMode::Hold, HotkeyMode::Toggle] {
+        let mut f = Fixture::new();
+        lock(&f.runner.shared.data).settings.hotkey_mode = mode;
+        f.runner.matcher = Matcher::new(crate::hotkey::Hotkey::right_option());
+        f.key(down);
+        assert_eq!(f.view().phase, if mode == HotkeyMode::Hold { Phase::Recording } else { Phase::Idle });
+        f.key(KeyInput::Mouse { modifiers: option, drag: false });
+        f.key(up);
+        assert_eq!(f.view().phase, Phase::Idle);
+
+        f.key(down);
+        if mode == HotkeyMode::Toggle {
+            f.key(up);
+            assert_eq!(f.view().phase, Phase::Recording);
+            f.key(down);
+        }
+        assert_eq!(f.view().phase, Phase::Recording);
+        f.key(up);
+        assert_ne!(f.view().phase, Phase::Recording);
+    }
+}

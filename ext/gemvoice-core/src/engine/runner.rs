@@ -260,9 +260,11 @@ impl Runner {
         let mode = self.shared.settings().hotkey_mode;
         // Clicking into the target field while this Hold press is recording
         // must not throw the dictation away. A drag (Option-drag in Finder)
-        // still cancels it, and a click still disarms a press that did not
+        // still cancels it. The Right Option preset also cancels on clicks.
+        // For other shortcuts a click still disarms a press that did not
         // start the recording (menu bar start) so its release stops nothing.
-        if matches!(input, KeyInput::Mouse { drag: false, .. })
+        if !self.matcher.hotkey().is_right_option()
+            && matches!(input, KeyInput::Mouse { drag: false, .. })
             && mode == HotkeyMode::Hold
             && phase == Phase::Recording
             && self.held_session == Some(self.machine.session())
@@ -272,7 +274,7 @@ impl Runner {
         let Some(event) = self.matcher.feed(input) else {
             return;
         };
-        let modifier_only = self.matcher.hotkey().key_code.is_none();
+        let modifier_only = self.matcher.hotkey().is_modifier_only();
         let action = action_for(mode, phase, event, modifier_only);
         match action {
             Some(Action::Start) => {

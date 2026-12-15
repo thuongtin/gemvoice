@@ -146,7 +146,8 @@ fn to_input(kind: CGEventType, event: &CGEvent) -> Option<KeyInput> {
     if event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) == SYNTHETIC_EVENT_MARK {
         return None;
     }
-    let modifiers = Modifiers::from_cg_flags(event.get_flags().bits());
+    let flags = event.get_flags().bits();
+    let modifiers = Modifiers::from_cg_flags(flags);
     let code = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
     match kind {
         CGEventType::KeyDown => {
@@ -154,7 +155,7 @@ fn to_input(kind: CGEventType, event: &CGEvent) -> Option<KeyInput> {
             Some(KeyInput::Down { code, modifiers, repeat })
         }
         CGEventType::KeyUp => Some(KeyInput::Up { code, modifiers }),
-        CGEventType::FlagsChanged => Some(KeyInput::Flags { modifiers }),
+        CGEventType::FlagsChanged => Some(KeyInput::MacFlags { code, flags }),
         CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown => {
             // Only a modified mouse gesture can spoil a modifier-only shortcut.
             if modifiers.is_empty() { None } else { Some(KeyInput::Mouse { modifiers, drag: false }) }
@@ -290,6 +291,28 @@ fn run(sink: &KeySink, changed: &ChangeSink, interrupted: &GapSink, control: &Co
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flags_changed_preserves_option_key_code_and_device_bits() {
+        use core_graphics::event::CGEventFlags;
+        use core_graphics::event_source::CGEventSource;
+
+        let mut matcher = crate::hotkey::Matcher::new(crate::hotkey::Hotkey::right_option());
+        for (code, flags, edge) in [
+            (58, 0x0008_0020, None),
+            (61, 0x0008_0060, Some(crate::hotkey::HotkeyEvent::Pressed)),
+            (61, 0x0008_0020, Some(crate::hotkey::HotkeyEvent::Released)),
+            (58, 0, None),
+        ] {
+            let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+            let event = CGEvent::new_keyboard_event(source, code, true).unwrap();
+            event.set_flags(CGEventFlags::from_bits_retain(flags));
+            assert_ne!(event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA), SYNTHETIC_EVENT_MARK);
+            let input = to_input(CGEventType::FlagsChanged, &event).unwrap();
+            assert_eq!(input, KeyInput::MacFlags { code, flags });
+            assert_eq!(matcher.feed(input), edge);
+        }
+    }
 
     #[test]
     fn retries_back_off_to_a_cap() {

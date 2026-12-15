@@ -5,6 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(windows))]
+mod right_option;
+
 /// `kVK_F18`, the key a Stream Deck Neo button sends by default here.
 pub const KEY_F18: u16 = 79;
 /// `kVK_Escape`.
@@ -114,6 +117,23 @@ impl Hotkey {
         Hotkey { key_code: None, modifiers: Modifiers { option: true, ..Modifiers::NONE } }
     }
 
+    /// Right Option alone on macOS. The existing JSON shape needs no migration.
+    #[cfg(not(windows))]
+    pub fn right_option() -> Hotkey {
+        Hotkey { key_code: Some(right_option::KEY_RIGHT_OPTION), modifiers: Modifiers::NONE }
+    }
+
+    pub fn is_right_option(self) -> bool {
+        #[cfg(not(windows))]
+        return self == Self::right_option();
+        #[cfg(windows)]
+        return false;
+    }
+
+    pub fn is_modifier_only(self) -> bool {
+        self.key_code.is_none() || self.is_right_option()
+    }
+
     /// Control and Command (the Windows key) held together.
     pub fn control_windows() -> Hotkey {
         Hotkey { key_code: None, modifiers: Modifiers { control: true, command: true, ..Modifiers::NONE } }
@@ -124,7 +144,7 @@ impl Hotkey {
         Hotkey { key_code: Some(KEY_F18), modifiers: Modifiers::NONE }
     }
 
-    /// A ready-made hotkey by name: `default`, `ctrl_space`, `alt`, `f18`.
+    /// A ready-made hotkey by name.
     pub fn preset(name: &str) -> Option<Hotkey> {
         match name {
             "default" => Some(Hotkey::default()),
@@ -132,6 +152,8 @@ impl Hotkey {
                 Some(Hotkey { key_code: Some(49), modifiers: Modifiers { control: true, ..Modifiers::NONE } })
             }
             "alt" => Some(Hotkey::option()),
+            #[cfg(not(windows))]
+            "right_option" => Some(Hotkey::right_option()),
             "f18" => Some(Hotkey::f18()),
             _ => None,
         }
@@ -139,6 +161,9 @@ impl Hotkey {
 
     /// Whether it can ever match.
     pub fn is_valid(&self) -> bool {
+        if self.is_right_option() {
+            return true;
+        }
         match self.key_code {
             Some(code) => !is_modifier_key(code) && code != KEY_ESCAPE && code != KEY_ANONYMOUS,
             None => !self.modifiers.is_empty(),
@@ -147,6 +172,9 @@ impl Hotkey {
 
     /// Human-readable label, such as `Option+Space` or `F18`.
     pub fn label(&self) -> String {
+        if self.is_right_option() {
+            return "Right Option".to_owned();
+        }
         let mut parts: Vec<String> = self.modifiers.labels().into_iter().map(str::to_owned).collect();
         if let Some(code) = self.key_code {
             parts.push(key_name(code));
@@ -277,6 +305,12 @@ pub enum KeyInput {
     Flags {
         modifiers: Modifiers,
     },
+    /// FlagsChanged preserves the physical key and side flags on macOS.
+    #[cfg(not(windows))]
+    MacFlags {
+        code: u16,
+        flags: u64,
+    },
     /// A mouse button went down or the mouse dragged while modifiers were held
     /// (Option-drag in Finder): the modifier is part of another gesture.
     /// `drag` is true while a button is held and the pointer moves.
@@ -284,6 +318,16 @@ pub enum KeyInput {
         modifiers: Modifiers,
         drag: bool,
     },
+}
+
+impl KeyInput {
+    fn aggregate_flags(self) -> Self {
+        #[cfg(not(windows))]
+        if let Self::MacFlags { flags, .. } = self {
+            return Self::Flags { modifiers: Modifiers::from_cg_flags(flags) };
+        }
+        self
+    }
 }
 
 /// What the hotkey did.
@@ -303,11 +347,19 @@ pub struct Matcher {
     /// A modifiers-only hotkey became part of a chord (Cmd+Tab,
     /// Cmd+Shift): nothing counts until its modifiers are all released.
     spoiled: bool,
+    #[cfg(not(windows))]
+    right_option: right_option::RightOptionState,
 }
 
 impl Matcher {
     pub fn new(hotkey: Hotkey) -> Matcher {
-        Matcher { hotkey, held: false, spoiled: false }
+        Matcher {
+            hotkey,
+            held: false,
+            spoiled: false,
+            #[cfg(not(windows))]
+            right_option: right_option::RightOptionState::Up,
+        }
     }
 
     pub fn hotkey(&self) -> Hotkey {
@@ -323,12 +375,25 @@ impl Matcher {
     pub fn interrupt(&mut self, current: Modifiers) {
         self.held = false;
         self.spoiled = self.hotkey.key_code.is_none() && current.intersects(self.hotkey.modifiers);
+        #[cfg(not(windows))]
+        if self.hotkey.is_right_option() {
+            self.right_option = if current.option {
+                right_option::RightOptionState::Unknown
+            } else {
+                right_option::RightOptionState::Up
+            };
+            self.spoiled = current.option;
+        }
     }
 
     /// Changes the hotkey; a held one is released first.
     pub fn set_hotkey(&mut self, hotkey: Hotkey) -> Option<HotkeyEvent> {
         self.hotkey = hotkey;
         self.spoiled = false;
+        #[cfg(not(windows))]
+        {
+            self.right_option = right_option::RightOptionState::Up;
+        }
         self.release()
     }
 
@@ -353,6 +418,11 @@ impl Matcher {
         if !self.hotkey.is_valid() {
             return self.release();
         }
+        #[cfg(not(windows))]
+        if self.hotkey.is_right_option() {
+            return self.feed_right_option(input);
+        }
+        let input = input.aggregate_flags();
         let required = self.hotkey.modifiers;
         match (self.hotkey.key_code, input) {
             (Some(key), KeyInput::Down { code, modifiers, repeat }) if code == key => {
@@ -420,7 +490,7 @@ pub struct Capture {
 
 impl Capture {
     pub fn feed(&mut self, input: KeyInput) -> CaptureStep {
-        match input {
+        match input.aggregate_flags() {
             KeyInput::Down { code: KEY_ESCAPE, .. } => CaptureStep::Cancelled,
             KeyInput::Down { code, modifiers, .. } if !is_modifier_key(code) => {
                 CaptureStep::Done(Hotkey { key_code: Some(code), modifiers })
