@@ -135,7 +135,10 @@ impl AliasIndex {
 
 impl Inbox {
     fn offer(&mut self, c: Correction, vocabulary: &Vocabulary) {
-        if !AliasIndex::new(vocabulary).usable(&c) {
+        let index = AliasIndex::new(vocabulary);
+        // Hidden cards must not reserve a target or a slot after a vocabulary edit.
+        self.pending.retain(|pending| index.usable(pending));
+        if !index.usable(&c) {
             return;
         }
         let key = term_key(&c.to);
@@ -305,6 +308,40 @@ mod tests {
         v.set_enabled(&id, false).unwrap();
         inbox.offer(Correction { from: "Gem Voice".into(), to: "Gem Sound".into() }, &v);
         assert_eq!(inbox.pending.len(), 1);
+    }
+
+    #[test]
+    fn hidden_suggestion_yields_to_fresh_spelling_for_same_term() {
+        let mut v = Vocabulary::default();
+        let id = v.add("Gem", VocabSource::Manual, 0).unwrap();
+        let mut inbox = Inbox::default();
+        let card = |from: &str| Correction { from: from.into(), to: "GemVoice".into() };
+        inbox.offer(card("gem voice"), &v);
+        assert_eq!(inbox.pending.len(), 1);
+        v.set_sounds_like(&id, &["Gem Voice"]).unwrap();
+        assert!(!AliasIndex::new(&v).usable(&inbox.pending[0]));
+
+        inbox.offer(card("jem voice"), &v);
+        assert_eq!(inbox.pending.len(), 1);
+        assert_eq!(inbox.pending[0].from, "jem voice");
+        assert!(AliasIndex::new(&v).usable(&inbox.pending[0]));
+    }
+
+    #[test]
+    fn hidden_suggestion_releases_capacity_in_a_full_inbox() {
+        let mut v = Vocabulary::default();
+        let mut inbox = Inbox::default();
+        let card = |i| Correction { from: format!("alias {i}"), to: format!("Term {i}") };
+        for i in 0..=50 {
+            inbox.offer(card(i), &v);
+        }
+        assert_eq!(inbox.pending.len(), 50);
+        assert_eq!(inbox.pending[49].to, "Term 49");
+        v.add("Term 0", VocabSource::Manual, 0).unwrap();
+        inbox.offer(card(50), &v);
+        assert_eq!(inbox.pending.len(), 50);
+        assert_eq!(inbox.pending[0].to, "Term 1");
+        assert_eq!(inbox.pending[49].to, "Term 50");
     }
 
     #[test]
