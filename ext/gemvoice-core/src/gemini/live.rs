@@ -34,7 +34,9 @@ thread_local! {
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
-pub(crate) fn with_setup<T>(instruction: Option<String>, run: impl FnOnce() -> T) -> T {
+pub(crate) fn with_setup<T>(category: Option<crate::app_context::AppCategory>, run: impl FnOnce() -> T) -> T {
+    // This boundary cannot accept text from the field, even for a hot mic.
+    let instruction = super::prompt::instruction(category, None);
     struct Restore(Option<String>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -341,12 +343,13 @@ mod tests {
 
     #[test]
     fn one_shot_setup_is_scoped_even_if_connect_fails() {
-        with_setup(Some("ref".into()), || {
+        with_setup(Some(crate::app_context::AppCategory::Code), || {
             let frame: Value = serde_json::from_str(&setup_frame(&[], true)).unwrap();
-            assert_eq!(frame["setup"]["systemInstruction"]["parts"][0]["text"], "ref");
+            let hint = frame["setup"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+            assert!(hint.contains("identifiers") && !hint.contains("field_text"));
             assert!(!setup_frame(&[], true).contains("systemInstruction"));
         });
-        with_setup(Some("unused".into()), || {});
+        with_setup(Some(crate::app_context::AppCategory::Chat), || {});
         assert!(!setup_frame(&[], false).contains("systemInstruction"));
     }
     #[test]

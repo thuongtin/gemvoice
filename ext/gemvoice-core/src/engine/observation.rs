@@ -1,10 +1,10 @@
 //! Per-dictation observation, never a global cache of focused field values.
 use super::{Engine, Shared, lock};
+use crate::app_context;
 use crate::ax_observe::{self, Context, Correction, Generation};
 use crate::settings::Settings;
 use crate::storage::now_ms;
-use crate::vocab::{VocabSource, term_key};
-use crate::{app_context, gemini::prompt};
+use crate::vocab::{VocabSource, Vocabulary, clean_sounds_like, normalize_term, term_key};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -29,6 +29,22 @@ impl Pending {
         let (app_tx, app) = mpsc::channel();
         (Self { deadline, rx, app }, Reader { deadline, tx, app: app_tx })
     }
+    #[cfg(test)]
+    pub(super) fn ready(context: Context) -> Self {
+        let (pending, reader) = Self::channel();
+        if let Some(id) = &context.app {
+            reader.app.send(id.clone()).unwrap();
+        }
+        reader.tx.send(context).unwrap();
+        pending
+    }
+
+    // Live setup needs only the app identity. Do not wait for AX/UIA to read
+    // a field that can be used only by an accepted batch fallback.
+    pub(super) fn live_app(&self) -> Option<String> {
+        self.app.recv_timeout(self.deadline.saturating_duration_since(Instant::now())).ok()
+    }
+
     // Only the request worker may wait. A timely result remains usable after
     // a long recording; a provider returning after the deadline is discarded.
     pub(super) fn resolve(self) -> Context {
@@ -62,14 +78,16 @@ impl Reader {
     }
 }
 
-pub(super) fn prepare(shared: &Shared, settings: &Settings, context: &Context) -> (bool, Option<String>) {
-    let id = context.app.as_deref();
+pub(super) fn formatting(
+    shared: &Shared,
+    settings: &Settings,
+    id: Option<&str>,
+) -> (bool, Option<app_context::AppCategory>) {
     let (smart, kind) = app_context::resolve(id, &settings.smart_rules, settings.smart_formatting);
     if let Some(app) = id {
         *lock(&shared.observation.recent) = Some(app.to_owned());
     }
-    let field = context.field.as_deref().filter(|_| settings.field_context_enabled);
-    (smart, prompt::instruction(kind, field))
+    (smart, kind)
 }
 
 #[derive(Default)]
@@ -85,8 +103,41 @@ struct Inbox {
     pending: Vec<Correction>,
     dismissed: std::collections::HashSet<String>,
 }
+// The UI promises a replacement, not a term-only addition. Keep the exact
+// displayed pair, and reject aliases shadowed by protection or an earlier rule.
+#[derive(Default)]
+struct AliasIndex {
+    terms: std::collections::HashSet<String>,
+    reserved: std::collections::HashSet<String>,
+}
+impl AliasIndex {
+    fn new(vocabulary: &Vocabulary) -> Self {
+        let mut index = Self::default();
+        for entry in &vocabulary.entries {
+            let key = term_key(&entry.term);
+            if entry.enabled {
+                index.reserved.insert(key.clone());
+                index.reserved.extend(entry.sounds_like.iter().map(|s| term_key(s)));
+            }
+            index.terms.insert(key);
+        }
+        index
+    }
+    fn usable(&self, c: &Correction) -> bool {
+        if normalize_term(&c.to).as_ref() != Some(&c.to)
+            || clean_sounds_like(&c.to, std::slice::from_ref(&c.from)).as_slice() != std::slice::from_ref(&c.from)
+        {
+            return false;
+        }
+        !self.terms.contains(&term_key(&c.to)) && !self.reserved.contains(&term_key(&c.from))
+    }
+}
+
 impl Inbox {
-    fn offer(&mut self, c: Correction) {
+    fn offer(&mut self, c: Correction, vocabulary: &Vocabulary) {
+        if !AliasIndex::new(vocabulary).usable(&c) {
+            return;
+        }
         let key = term_key(&c.to);
         if self.pending.len() < 50
             && !self.dismissed.contains(&key)
@@ -152,7 +203,7 @@ impl Shared {
                 if !active() {
                     return;
                 }
-                inbox.offer(c);
+                inbox.offer(c, &lock(&shared.data).vocabulary);
                 drop(inbox);
                 shared.notify();
             }
@@ -168,8 +219,10 @@ impl Engine {
     }
     pub fn suggestions(&self) -> Vec<Correction> {
         let mut items = lock(&self.shared.observation.inbox).pending.clone();
-        let data = lock(&self.shared.data);
-        items.retain(|c| !data.vocabulary.entries.iter().any(|t| term_key(&t.term) == term_key(&c.to)));
+        if !items.is_empty() {
+            let index = AliasIndex::new(&lock(&self.shared.data).vocabulary);
+            items.retain(|c| index.usable(c));
+        }
         items
     }
     pub fn resolve_suggestion(&self, to: &str, accept: bool) -> Result<(), String> {
@@ -182,11 +235,23 @@ impl Shared {
         let inbox = &self.observation.inbox;
         let c = lock(inbox).pending.iter().find(|c| c.to == to).cloned().ok_or("Suggestion is no longer available")?;
         if accept {
+            // The transaction reloads the CLI's latest changes. Store writes
+            // even on a domain error, so publish only a fully validated copy.
             self.change_vocabulary(|v| {
-                let id = v.add(&c.to, VocabSource::Manual, now_ms())?;
-                v.set_sounds_like(&id, &[c.from]).map(|_| ())
-            })?
-            .map_err(|e| e.to_string())?;
+                let unavailable = "This spelling can no longer be used as a replacement.";
+                if !AliasIndex::new(v).usable(&c) {
+                    return Err(unavailable.to_owned());
+                }
+                let mut next = v.clone();
+                let id = next.add(&c.to, VocabSource::Manual, now_ms()).map_err(|e| e.to_string())?;
+                let alias = std::slice::from_ref(&c.from);
+                let kept = next.set_sounds_like(&id, alias).map_err(|e| e.to_string())?;
+                if kept.as_slice() != alias {
+                    return Err(unavailable.to_owned());
+                }
+                *v = next;
+                Ok(())
+            })??;
         }
         lock(inbox).dismiss(to);
         self.notify();
@@ -204,7 +269,8 @@ mod tests {
         let mut shared = super::super::test_shared(&recorder);
         Arc::get_mut(&mut shared).unwrap().store = crate::storage::Store::new(temp.path());
         let offer = |from: &str, to: &str| {
-            lock(&shared.observation.inbox).offer(Correction { from: from.into(), to: to.into() })
+            lock(&shared.observation.inbox)
+                .offer(Correction { from: from.into(), to: to.into() }, &Vocabulary::default())
         };
         offer("sample", "Example");
         shared.resolve_edit("Example", false).unwrap();
@@ -221,14 +287,53 @@ mod tests {
         assert!(lock(&shared.observation.inbox).pending.is_empty());
     }
     #[test]
+    fn no_suggestion_for_protected_or_discarded_aliases() {
+        let mut v = Vocabulary::default();
+        let id = v.add("Gem Voice", VocabSource::Manual, 0).unwrap();
+        v.set_sounds_like(&id, &["jem voice"]).unwrap();
+        let mut inbox = Inbox::default();
+        for (from, to) in [
+            ("gEM voice", "Gem Sound"),
+            ("Jem Voice", "Gem Sound"),
+            ("kubernetes", "Kubernetes"),
+            ("x", "Example"),
+            ("or  ka", "Orca"),
+        ] {
+            inbox.offer(Correction { from: from.into(), to: to.into() }, &v);
+        }
+        assert!(inbox.pending.is_empty());
+        v.set_enabled(&id, false).unwrap();
+        inbox.offer(Correction { from: "Gem Voice".into(), to: "Gem Sound".into() }, &v);
+        assert_eq!(inbox.pending.len(), 1);
+    }
+
+    #[test]
+    fn stale_add_rechecks_protection_and_keeps_disk_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let (recorder, _) = crate::platform::audio::Recorder::deferred();
+        let mut shared = super::super::test_shared(&recorder);
+        Arc::get_mut(&mut shared).unwrap().store = crate::storage::Store::new(temp.path());
+        lock(&shared.observation.inbox)
+            .offer(Correction { from: "gem voice".into(), to: "Gem Sound".into() }, &Vocabulary::default());
+        let (before, _) =
+            shared.store.update_vocabulary(|v| v.add("Gem Voice", VocabSource::Manual, 0).unwrap()).unwrap();
+        assert!(shared.resolve_edit("Gem Sound", true).is_err());
+        assert_eq!(shared.store.load_vocabulary(), before);
+        // Simulate a stale card produced by an earlier version.
+        lock(&shared.observation.inbox).pending.push(Correction { from: "kubernetes".into(), to: "Kubernetes".into() });
+        assert!(shared.resolve_edit("Kubernetes", true).is_err());
+        assert_eq!(shared.store.load_vocabulary(), before);
+    }
+
+    #[test]
     fn dismissal_and_pending_deduplicate_for_session() {
         let mut inbox = Inbox::default();
         let offer = |name: &str| Correction { from: "mispelling".into(), to: name.into() };
-        inbox.offer(offer("Spelling"));
-        inbox.offer(offer("spelling"));
+        inbox.offer(offer("Spelling"), &Vocabulary::default());
+        inbox.offer(offer("spelling"), &Vocabulary::default());
         assert_eq!(inbox.pending.len(), 1);
         inbox.dismiss("Spelling");
-        inbox.offer(offer("SPELLING"));
+        inbox.offer(offer("SPELLING"), &Vocabulary::default());
         assert!(inbox.pending.is_empty());
     }
 
@@ -253,6 +358,14 @@ mod tests {
         assert_eq!(result.app.as_deref(), Some("code.exe"));
         assert!(start.elapsed() < Duration::from_secs(1));
         release.send(()).unwrap();
+    }
+    #[test]
+    fn live_app_precedes_field_and_only_fallback_consumes_it() {
+        let (pending, reader) = Pending::channel();
+        reader.app.send("code.exe".into()).unwrap();
+        assert_eq!(pending.live_app().as_deref(), Some("code.exe"));
+        reader.tx.send(Context { field: Some("for fallback".into()), app: Some("code.exe".into()) }).unwrap();
+        assert_eq!(pending.resolve().field.as_deref(), Some("for fallback"));
     }
     #[test]
     fn a_long_recording_keeps_only_timely_results() {

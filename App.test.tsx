@@ -325,6 +325,7 @@ describe("GemVoice", () => {
     expect(app.texts()).toContain("2");
     await app.press("id:nav-vocabulary");
     await app.waitFor("text:or ka → Orca");
+    expect(app.texts()).toContain("From your edits. Add saves the term and its sounds-like spelling.");
     await app.press("id:dismiss-1");
     await app.press("id:accept-0");
     await app.waitUntil(() => calls.resolveSuggestion?.length === 2);
@@ -363,6 +364,7 @@ describe("GemVoice", () => {
     const app = await launch(calls);
     await app.press("id:nav-vocabulary");
     await app.waitFor("text:Kubernetes");
+    expect(app.texts()).not.toContain("From your edits. Add saves the term and its sounds-like spelling.");
     expect(app.texts()).toContain("0/1000");
     expect(app.texts()).toContain("Hex");
     await app.type("id:vocab-new", "Gemini Live");

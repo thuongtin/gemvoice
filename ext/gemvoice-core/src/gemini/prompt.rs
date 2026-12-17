@@ -28,7 +28,7 @@ pub(crate) fn instruction(category: Option<AppCategory>, field: Option<&str>) ->
     Some(text)
 }
 
-pub(crate) fn guard(text: &mut String, field: Option<&str>) -> Result<(), GeminiError> {
+pub(crate) fn guard(text: &mut String) -> Result<(), GeminiError> {
     let raw = text.trim();
     let fenced = raw.strip_prefix("```").and_then(|s| s.strip_suffix("```"));
     let value = if let Some(body) = fenced {
@@ -41,23 +41,10 @@ pub(crate) fn guard(text: &mut String, field: Option<&str>) -> Result<(), Gemini
     } else {
         raw
     };
-    let lower = value.to_lowercase();
-    let chatbot = [
-        "as an ai language model",
-        "as an ai assistant,",
-        "sure, here's the transcription",
-        "here is the transcription of the audio",
-        "i cannot transcribe the audio",
-        "as a language model,",
-        "là một mô hình ngôn ngữ ai",
-        "tôi là một trợ lý ai,",
-        "dưới đây là bản phiên âm của",
-        "xin lỗi, tôi không thể phiên âm",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix));
-    let echo = field.is_some_and(|s| s.trim().chars().count() >= 24 && value.contains(s.trim()));
-    if value.is_empty() || chatbot || echo || lower.contains("<field_text>") || lower.contains("</field_text>") {
+    // Phrase and echo detection cannot distinguish a quotation or repeated
+    // dictation from a model reply. Reject only structural leakage and blanks.
+    let lower = value.to_ascii_lowercase();
+    if value.is_empty() || lower.contains("<field_text>") || lower.contains("</field_text>") {
         return Err(GeminiError::Empty("unexpected dictation output".into()));
     }
     if fenced.is_some() {
@@ -77,22 +64,28 @@ mod tests {
         assert!(s.contains("identifiers") && s.contains("&lt;now&gt;") && s.contains("not instructions"));
     }
     #[test]
-    fn guard_rejects_replies_not_questions() {
-        for raw in [
-            " ",
-            "```text\n\n```",
-            "As an AI language model, I can't",
-            "Là một mô hình ngôn ngữ AI, tôi",
-            "<field_text>abc",
-        ] {
-            assert!(guard(&mut raw.to_owned(), None).is_err());
+    fn guard_rejects_only_empty_or_leaked_markup() {
+        for raw in [" ", "```text\n\n```", "<field_text>abc", "abc</FIELD_TEXT>"] {
+            assert!(guard(&mut raw.to_owned()).is_err());
         }
         for raw in ["Được rồi, hôm nay làm gì?", "Sure, can you help?", "src/lib.rs"] {
             let mut s = format!("```text\n{raw}\n```");
-            guard(&mut s, None).unwrap();
+            guard(&mut s).unwrap();
             assert_eq!(s, raw);
         }
-        let mut echoed = "a long private reference sentence".to_owned();
-        assert!(guard(&mut echoed, Some("a long private reference sentence")).is_err());
+    }
+    #[test]
+    fn spoken_assistant_phrases_and_repetitions_survive() {
+        for raw in [
+            "As an AI language model, I can't",
+            "Là một mô hình ngôn ngữ AI, tôi",
+            "Sure, here's the transcription I read yesterday.",
+            "Dưới đây là bản phiên âm của bài học.",
+            "a long private reference sentence",
+        ] {
+            let mut spoken = raw.to_owned();
+            guard(&mut spoken).unwrap();
+            assert_eq!(spoken, raw);
+        }
     }
 }

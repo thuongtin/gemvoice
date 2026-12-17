@@ -51,7 +51,9 @@ pub(super) fn batch(
     let duration = duration_ms(recording.mono.len(), recording.sample_rate);
     let wav = dictation_wav(&recording.mono, recording.sample_rate);
     drop(recording);
-    let (smart, instruction) = observation::prepare(shared, &settings, context);
+    let (smart, kind) = observation::formatting(shared, &settings, context.app.as_deref());
+    let field = context.field.as_deref().filter(|_| settings.field_context_enabled);
+    let instruction = prompt::instruction(kind, field);
     let options = TranscribeOptions {
         mode: Mode::Vocabulary,
         vocabulary: shared.active_terms(),
@@ -79,7 +81,7 @@ pub(super) fn batch(
         let latency = started.elapsed().as_millis() as u64;
         let mut outcome = Outcome::new(transcript, Mode::Vocabulary, Some(duration), latency);
         log_corrections(session, outcome.correct(&corrections));
-        prompt::guard(&mut outcome.text, context.field.as_deref())?;
+        prompt::guard(&mut outcome.text)?;
         Ok(outcome)
     })
 }
@@ -178,7 +180,7 @@ impl Worker {
     pub(super) fn run(&mut self) -> Result<Outcome, GeminiError> {
         let reason = match self.live() {
             Ok(mut outcome) => {
-                prompt::guard(&mut outcome.text, self.context.field.as_deref())?;
+                prompt::guard(&mut outcome.text)?;
                 return Ok(outcome);
             }
             Err(Stop::Cancelled) => return Err(GeminiError::Cancelled),
@@ -194,6 +196,11 @@ impl Worker {
                 "interims": self.stream.interims,
             }),
         );
+        if let Some(pending) = self.pending.take() {
+            let context = pending.resolve();
+            self.context.field = context.field;
+            self.context.app = self.context.app.take().or(context.app);
+        }
         batch(&self.shared, self.session, *recording, &self.cancel, &self.context)
     }
 
@@ -206,15 +213,18 @@ impl Worker {
             });
         };
         let terms = self.shared.active_terms();
-        if let Some(pending) = self.pending.take() {
-            self.context = pending.resolve();
+        if let Some(pending) = &self.pending {
+            self.context.app = pending.live_app();
         }
         if self.cancel.load(Ordering::Acquire) {
             return Err(Stop::Cancelled);
         }
-        let (smart, instruction) = observation::prepare(&self.shared, &self.shared.settings(), &self.context);
+        // Setup precedes the speech gate. Only an accepted recording can reach
+        // batch fallback with a field reference; never pass it to Live.
+        let (smart, category) =
+            observation::formatting(&self.shared, &self.shared.settings(), self.context.app.as_deref());
         let (session, shared) = (self.session, self.shared.clone());
-        let done = crate::gemini::live::with_setup(instruction, || {
+        let done = crate::gemini::live::with_setup(category, || {
             self.stream.run(&client, &terms, smart, &self.cancel, |transcript| {
                 let text = LiveText { text: transcript.display(), committed_chars: transcript.committed_chars() };
                 shared.set_live_text(session, text);

@@ -139,7 +139,7 @@ fn start_with_context(base: String, final_timeout: Duration, context: Context) -
         lock(&shared.data).settings.smart_rules =
             vec![crate::app_context::Rule { target: "category:code".into(), enabled: true }];
     }
-    worker.context = context;
+    worker.pending = Some(observation::Pending::ready(context));
     worker.stream.final_timeout = final_timeout;
     let worker = std::thread::spawn(move || worker.run());
     Run { shared, cancel, input, worker }
@@ -195,7 +195,7 @@ fn falls_back(script: Script, final_timeout: Duration) {
 }
 
 #[test]
-fn live_and_fallback_share_one_reference_and_effective_formatting() {
+fn live_uses_category_and_accepted_batch_fallback_keeps_field() {
     let (sent, received) = mpsc::channel();
     let (base, server) = serve(
         Box::new(move |ws| {
@@ -204,9 +204,10 @@ fn live_and_fallback_share_one_reference_and_effective_formatting() {
             send(ws, json!({"error":{"code":500,"message":"fixture"}}));
             linger(ws)
         }),
-        Some("Batch result"),
+        Some("This is the sentence I have already dictated."),
     );
-    let context = Context { app: Some("code.exe".into()), field: Some("fixture token".into()) };
+    let context =
+        Context { app: Some("code.exe".into()), field: Some("This is the sentence I have already dictated.".into()) };
     let run = start_with_context(base, FINAL_TIMEOUT, context);
     speak(&run);
     let result = run.worker.join().unwrap().unwrap();
@@ -216,9 +217,12 @@ fn live_and_fallback_share_one_reference_and_effective_formatting() {
     let live = &frame["setup"];
     assert_eq!(live["inputAudioTranscription"]["mode"], "SMART");
     assert_eq!(batch["generationConfig"]["audioTranscriptionConfig"]["mode"], "SMART");
-    assert_eq!(batch["systemInstruction"], live["systemInstruction"]);
+    assert_eq!(result.text, "This is the sentence I have already dictated.");
+    let reference = batch["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+    assert!(reference.contains("<field_text>This is the sentence I have already dictated.</field_text>"));
+    assert!(reference.contains("identifiers") && !reference.contains("code.exe"));
     let instruction = live["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
-    assert!(instruction.contains("<field_text>fixture token</field_text>"));
+    assert!(!instruction.contains("field_text") && !instruction.contains("already dictated"));
     assert!(instruction.contains("identifiers") && !instruction.contains("code.exe"));
 }
 
@@ -288,14 +292,22 @@ fn cancel_closes_the_socket_without_a_result_or_batch() {
 }
 
 #[test]
-fn silence_is_never_sent() {
+fn silence_sends_neither_field_text_nor_audio() {
     let (tx, rx) = mpsc::channel();
     let script: Script = Box::new(move |ws| {
-        let _ = ws.read();
+        let clean = |message: &Message| {
+            for marker in [b"field_text".as_slice(), b"private-fixture-phrase"] {
+                assert!(!message.clone().into_data().windows(marker.len()).any(|bytes| bytes == marker));
+            }
+        };
+        let setup = ws.read().unwrap();
+        clean(&setup);
+        assert!(setup.to_text().unwrap().contains("identifiers"));
         send(ws, json!({ "setupComplete": {} }));
         tx.send(()).unwrap();
         let mut frames = Vec::new();
         while let Ok(message) = ws.read() {
+            clean(&message);
             if let Ok(text) = message.to_text() {
                 frames.extend(text.contains("realtimeInput").then_some(0));
             }
@@ -303,8 +315,12 @@ fn silence_is_never_sent() {
         frames
     });
     let (base, server) = serve(script, None);
-    let run = start(base, FINAL_TIMEOUT);
-    rx.recv().unwrap();
+    let run = start_with_context(
+        base,
+        FINAL_TIMEOUT,
+        Context { app: Some("code.exe".into()), field: Some("private-fixture-phrase".into()) },
+    );
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
     // Two seconds of a microphone in a quiet room, then the gate rejects it.
     for piece in vec![3i16; 32_000].chunks(1600) {
         run.input.send(Input::Pcm(piece.to_vec())).unwrap();

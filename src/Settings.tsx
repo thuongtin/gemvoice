@@ -283,7 +283,7 @@ function ContextCard() {
     <Card title="Dictation context">
       <Toggle
         label="Use surrounding text context"
-        hint="Send up to 1,000 characters before the cursor to Gemini with your dictation. GemVoice keeps this text in memory only and never logs it."
+        hint="Send up to 1,000 characters before the cursor to Gemini in Batch, including when Live falls back to Batch. GemVoice never streams or logs this text."
         checked={prefs()?.fieldContextEnabled ?? true}
         onChange={(on) => updatePrefs({ fieldContextEnabled: on })}
       />
