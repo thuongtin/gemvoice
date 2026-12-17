@@ -37,21 +37,57 @@ fn password_metadata_allows(current: Option<bool>, explicit: Option<i16>) -> boo
 #[cfg(any(windows, test))]
 fn sensitive_label(label: &str) -> bool {
     let compact: String = label.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
-    [
-        "password",
-        "passcode",
-        "secret",
-        "pin",
-        "otp",
-        "token",
-        "mậtkhẩu",
-        "matkhau",
-        "passphrase",
-        "passwd",
-        "securetext",
-    ]
-    .iter()
-    .any(|word| compact.contains(word))
+    ["password", "passcode", "secret", "token", "mậtkhẩu", "matkhau", "passphrase", "passwd", "securetext"]
+        .iter()
+        .any(|word| compact.contains(word))
+        || has_auth_token(label)
+}
+
+// Keep separators and identifier boundaries for short markers: "Shipping"
+// and "Hot path" are ordinary labels, but "loginPin" and "OTPField" are not.
+#[cfg(any(windows, test))]
+fn has_auth_token(label: &str) -> bool {
+    fn is_marker(s: &str) -> bool {
+        ["pin", "otp", "pincode", "otpcode", "pininput", "otpinput", "pinfield", "otpfield"]
+            .iter()
+            .any(|marker| s.eq_ignore_ascii_case(marker))
+    }
+
+    let mut initials = [0; 3];
+    for word in label.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()) {
+        if word.len() == 1 {
+            // Also recognize spelled-out abbreviations like P.I.N.
+            initials.rotate_left(1);
+            initials[2] = word.as_bytes()[0].to_ascii_lowercase();
+            if &initials == b"pin" || &initials == b"otp" {
+                return true;
+            }
+            continue;
+        }
+        initials = [0; 3];
+        if is_marker(word) {
+            return true;
+        }
+        let mut start = 0;
+        let mut prev = ' ';
+        let mut chars = word.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            if i > 0
+                && c.is_uppercase()
+                && (prev.is_lowercase() || chars.peek().is_some_and(|(_, next)| next.is_lowercase()))
+            {
+                if is_marker(&word[start..i]) {
+                    return true;
+                }
+                start = i;
+            }
+            prev = c;
+        }
+        if start != 0 && is_marker(&word[start..]) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Default)]
@@ -163,6 +199,35 @@ mod tests {
             assert!(sensitive_label(text));
         }
         assert!(!sensitive_label("Message editor"));
+    }
+
+    #[test]
+    fn ordinary_labels_do_not_match_embedded_pin_or_otp() {
+        for label in ["Shipping address", "Typing notes", "Opinion", "shippingAddress", "Hotpot", "Hot path", "Tap in"]
+        {
+            assert!(!sensitive_label(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn sensitive_labels_include_pin_and_otp_tokens_and_compounds() {
+        for label in [
+            "Enter PIN",
+            "PINCode",
+            "pin_code",
+            "pincode",
+            "OTP",
+            "otpcode",
+            "Mật khẩu",
+            "loginPinInput",
+            "confirmOTPField",
+            "pinEntry",
+            "OTP2",
+            "P.I.N.",
+            "O-T-P",
+        ] {
+            assert!(sensitive_label(label), "{label}");
+        }
     }
 
     #[test]
