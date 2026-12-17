@@ -18,7 +18,10 @@ use gemvoice_core::transcribe::FILE_EXTENSIONS;
 use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
 use nsh_core::prelude::*;
 
-pub use types::{Entry, FileJob, FileOutput, ImportReport, KeyInfo, Mic, Perms, Prefs, ScreenPoint, Status, Term};
+pub use types::{
+    Entry, FileJob, FileOutput, ImportReport, KeyInfo, Mic, Perms, Prefs, ScreenPoint, SmartRule, Status, Suggestion,
+    Term,
+};
 
 /// Numeric payload for the 50 ms pump. Larger status fields move only on edges.
 #[derive(Debug, Clone, Copy, Default, JsObject)]
@@ -437,6 +440,26 @@ impl GemVoice {
     /// Pastes the newest transcript into the focused app.
     pub fn paste_last() -> Result<(), String> {
         engine().paste_last()
+    }
+
+    /// App identifier from the most recent dictation in this session.
+    pub fn recent_app() -> Option<String> {
+        engine().recent_app()
+    }
+
+    /// Pending edits, in memory only until explicitly accepted.
+    pub fn suggestions() -> Vec<Suggestion> {
+        engine().suggestions().into_iter().map(|c| Suggestion { from: c.from, to: c.to }).collect()
+    }
+
+    /// Accept a proposed spelling or dismiss it for this session.
+    pub fn resolve_suggestion(to: String, accept: bool) -> Result<(), String> {
+        engine().resolve_suggestion(&to, accept)
+    }
+
+    /// Normalize and validate a category or app identifier.
+    pub fn rule_target(input: String) -> Option<String> {
+        gemvoice_core::app_context::valid_target(&input)
     }
 
     /// Vocabulary terms containing `query`.

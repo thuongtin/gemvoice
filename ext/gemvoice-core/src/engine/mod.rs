@@ -9,6 +9,7 @@
 mod diag;
 mod files;
 mod history_api;
+mod observation;
 mod preferences;
 mod runner;
 mod transcriber;
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::json;
 
+pub use crate::ax_observe::Correction;
 pub use files::{FileResult, FileView};
 
 use crate::debug_log;
@@ -124,6 +126,7 @@ struct Preferences {
 }
 
 struct Shared {
+    observation: observation::Observation,
     store: Store,
     data: Mutex<Preferences>,
     preference_writer: Mutex<()>,
@@ -550,6 +553,7 @@ impl Engine {
                 }
             });
             Shared {
+                observation: Default::default(),
                 store,
                 data: Mutex::new(Preferences { settings, vocabulary }),
                 preference_writer: Mutex::new(()),
@@ -914,6 +918,7 @@ impl Engine {
         if !self.shared.history.shutdown(deadline) {
             debug_log::event("history.shutdown_not_durable", serde_json::Value::Null);
         }
+        self.shared.observation.shutdown(deadline);
         while !self.tap.stopped() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -937,6 +942,7 @@ impl Drop for Engine {
 #[cfg(test)]
 fn test_shared(recorder: &Recorder) -> Arc<Shared> {
     Arc::new(Shared {
+        observation: Default::default(),
         store: Store::new("unused"),
         data: Mutex::new(Preferences {
             // Live dictation has its own tests; these drive the runner offline.

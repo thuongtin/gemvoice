@@ -90,6 +90,10 @@ pub struct Settings {
     pub duck_percent: u8,
     pub launch_at_login: bool,
     pub smart_formatting: bool,
+    pub field_context_enabled: bool,
+    pub auto_learn_vocabulary: bool,
+    #[serde(deserialize_with = "crate::app_context::read_rules")]
+    pub smart_rules: Vec<crate::app_context::Rule>,
     pub language_codes: Vec<String>,
     pub silence_threshold_dbfs: f32,
     pub hud_position: HudPosition,
@@ -113,6 +117,9 @@ pub struct Preferences {
     pub duck_percent: u8,
     pub launch_at_login: bool,
     pub smart_formatting: bool,
+    pub field_context_enabled: bool,
+    pub auto_learn_vocabulary: bool,
+    pub smart_rules: Vec<crate::app_context::Rule>,
     pub language_codes: Vec<String>,
     pub silence_threshold_dbfs: f32,
     pub hud_position: HudPosition,
@@ -132,6 +139,9 @@ impl From<&Settings> for Preferences {
             duck_percent: settings.duck_percent,
             launch_at_login: settings.launch_at_login,
             smart_formatting: settings.smart_formatting,
+            field_context_enabled: settings.field_context_enabled,
+            auto_learn_vocabulary: settings.auto_learn_vocabulary,
+            smart_rules: settings.smart_rules.clone(),
             language_codes: settings.language_codes.clone(),
             silence_threshold_dbfs: settings.silence_threshold_dbfs,
             hud_position: settings.hud_position,
@@ -154,6 +164,9 @@ impl Preferences {
             duck_percent: self.duck_percent,
             launch_at_login: self.launch_at_login,
             smart_formatting: self.smart_formatting,
+            field_context_enabled: self.field_context_enabled,
+            auto_learn_vocabulary: self.auto_learn_vocabulary,
+            smart_rules: self.smart_rules,
             language_codes: self.language_codes,
             silence_threshold_dbfs: self.silence_threshold_dbfs,
             hud_position: self.hud_position,
@@ -178,6 +191,9 @@ impl Default for Settings {
             duck_percent: 30,
             launch_at_login: false,
             smart_formatting: false,
+            field_context_enabled: true,
+            auto_learn_vocabulary: true,
+            smart_rules: Vec::new(),
             language_codes: Vec::new(),
             silence_threshold_dbfs: -50.0,
             hud_position: HudPosition::Bottom,
@@ -196,6 +212,7 @@ impl Settings {
 
     /// Clamps values a hand-edited file could put out of range.
     pub fn normalized(mut self) -> Settings {
+        self.smart_rules = crate::app_context::sanitize(self.smart_rules);
         self.duck_percent = self.duck_percent.min(100);
         if !self.silence_threshold_dbfs.is_finite() {
             self.silence_threshold_dbfs = -50.0;
