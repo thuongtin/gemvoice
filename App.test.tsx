@@ -28,6 +28,9 @@ const PREFS = {
   duckPercent: 50,
   launchAtLogin: false,
   smartFormatting: true,
+  fieldContextEnabled: true,
+  autoLearnVocabulary: true,
+  smartRules: [],
   languageCodes: ["vi", "en"],
   silenceThresholdDbfs: -50,
   hudPosition: "bottom",
@@ -59,6 +62,10 @@ function fakes(calls: Calls) {
       "GemVoice.status": () => new Promise(() => undefined),
       "GemVoice.meterSample": () => new Promise(() => undefined),
       "GemVoice.prefs": PREFS,
+      "GemVoice.suggestions": [],
+      "GemVoice.recentApp": "code.exe",
+      "GemVoice.ruleTarget": "category:code",
+      "GemVoice.resolveSuggestion": record("resolveSuggestion"),
       "GemVoice.savePrefs": record("savePrefs", PREFS),
       "GemVoice.history": [ENTRY],
       "GemVoice.historyPage": [ENTRY],
@@ -307,6 +314,48 @@ describe("GemVoice", () => {
     await app.press("role:button[Copy]");
     await app.waitUntil(() => (calls.copy ?? []).length === 1);
     expect(calls.copy[0]).toEqual(["Deploy the Kubernetes cluster tomorrow"]);
+  });
+
+  test("edit suggestions have a badge, explicit actions and keep typing focus", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls, {
+      "GemVoice.suggestions": [{ from: "or ka", to: "Orca" }, { from: "nash", to: "nsh" }],
+    });
+    await app.waitFor("id:suggestion-count");
+    expect(app.texts()).toContain("2");
+    await app.press("id:nav-vocabulary");
+    await app.waitFor("text:or ka → Orca");
+    await app.press("id:dismiss-1");
+    await app.press("id:accept-0");
+    await app.waitUntil(() => calls.resolveSuggestion?.length === 2);
+    expect(calls.resolveSuggestion).toEqual([["nsh", false], ["Orca", true]]);
+    await app.keyboard.press("x");
+    expect(app.value("id:vocab-new")).toBe("x");
+  });
+
+  test("context settings toggle independently and support category, recent app and removal", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-settings");
+    await app.waitFor("text:Use surrounding text context");
+    await app.press("role:switch[Use surrounding text context]");
+    await app.press("role:switch[Learn vocabulary from edits]");
+    await app.press("role:button[Use recent app]");
+    expect(app.value("id:rule-target")).toBe("code.exe");
+    await app.press("role:button[Code]");
+    expect(app.value("id:rule-target")).toBe("category:code");
+    await app.press("role:button[Save rule]");
+    await app.waitUntil(() => calls.savePrefs?.length === 3);
+    expect(calls.savePrefs[0]).toEqual([{ ...PREFS, fieldContextEnabled: false }]);
+    expect(calls.savePrefs[1]).toEqual([{ ...PREFS, autoLearnVocabulary: false }]);
+    expect(calls.savePrefs[2]).toEqual([{ ...PREFS, smartRules: [{ target: "category:code", enabled: true }] }]);
+    const second = await launch(calls, {
+      "GemVoice.prefs": { ...PREFS, smartRules: [{ target: "category:code", enabled: true }] },
+    });
+    await second.press("id:nav-settings");
+    await second.press("role:button[Remove rule]");
+    await second.waitUntil(() => calls.savePrefs?.length === 4);
+    expect(calls.savePrefs[3]).toEqual([PREFS]);
   });
 
   test("vocabulary counts, adds and imports terms", async () => {

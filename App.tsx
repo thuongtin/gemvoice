@@ -25,6 +25,7 @@ import {
   phaseTitle,
   refreshLaunchAtLogin,
   status,
+  suggestions,
   toggleLaunchAtLogin,
   type Page,
 } from "./src/state";
@@ -191,6 +192,11 @@ function Sidebar() {
             <Text class={page() === item.id ? "text-sm font-medium text-white" : "text-sm text-chip-ink"}>
               {item.title}
             </Text>
+            {item.id === "vocabulary" && suggestions().length > 0 ? (
+              <Text testID="suggestion-count" class="rounded-md bg-teal-bg px-1.5 text-xs font-semibold text-teal-ink">
+                {`${suggestions().length}`}
+              </Text>
+            ) : null}
           </Button>
         ))}
       </View>
