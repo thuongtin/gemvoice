@@ -27,6 +27,33 @@ fn plain_password(password: Option<bool>) -> bool {
     password == Some(false)
 }
 
+// The default UIA getter alone maps a missing property to false. Require
+// independent, explicit evidence from the non-defaulted VARIANT as well.
+#[cfg(any(windows, test))]
+fn password_metadata_allows(current: Option<bool>, explicit: Option<i16>) -> bool {
+    plain_password(current) && explicit == Some(0)
+}
+
+#[cfg(any(windows, test))]
+fn sensitive_label(label: &str) -> bool {
+    let compact: String = label.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+    [
+        "password",
+        "passcode",
+        "secret",
+        "pin",
+        "otp",
+        "token",
+        "mậtkhẩu",
+        "matkhau",
+        "passphrase",
+        "passwd",
+        "securetext",
+    ]
+    .iter()
+    .any(|word| compact.contains(word))
+}
+
 #[derive(Default)]
 pub(crate) struct Context {
     pub app: Option<String>,
@@ -112,6 +139,32 @@ mod tests {
         }
         assert!(!sensitive("Write a better password dialog"));
     }
+    #[test]
+    fn missing_password_property_is_not_an_explicit_false() {
+        for current in [None, Some(true), Some(false)] {
+            for explicit in [None, Some(-1), Some(1), Some(0)] {
+                assert_eq!(password_metadata_allows(current, explicit), current == Some(false) && explicit == Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn reject_sensitive_control_labels() {
+        for text in [
+            "AccountPassword",
+            "Pass-code",
+            "secret input",
+            "Enter PIN",
+            "OTPCode",
+            "access_token",
+            "MẬT KHẨU",
+            "Ma\u{323}\u{302}t kha\u{302}\u{309}u",
+        ] {
+            assert!(sensitive_label(text));
+        }
+        assert!(!sensitive_label("Message editor"));
+    }
+
     #[test]
     fn password_and_missing_metadata_fail_closed() {
         for pair in [

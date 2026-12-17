@@ -7,15 +7,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTextPattern2,
     IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_End as END,
     TextPatternRangeEndpoint_Start as START, TextUnit_Character, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
+    UIA_IsPasswordPropertyId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
 };
-use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HWND, SetLastError};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    ES_PASSWORD, GWL_STYLE, GetWindowLongPtrW, GetWindowThreadProcessId,
 };
 
 static UIA_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
@@ -52,6 +56,63 @@ impl Drop for Apartment {
         unsafe { CoUninitialize() }
     }
 }
+// Do not coerce VT_UNKNOWN (NotSupported), VT_EMPTY, an integer, or a
+// by-reference value to false. The owned VARIANT clears itself on drop.
+fn explicit_password(value: &VARIANT) -> Option<i16> {
+    if value.vt() != VT_BOOL {
+        return None;
+    }
+    // SAFETY: the exact discriminant identifies the inline VARIANT_BOOL.
+    Some(unsafe { value.Anonymous.Anonymous.Anonymous.boolVal.0 })
+}
+
+fn plain_window(hwnd: HWND, pid: u32) -> bool {
+    // A virtual UIA child need not have an HWND.
+    if hwnd.is_null() {
+        return true;
+    }
+    let mut owner = 0;
+    // SAFETY: Win32 validates the handle. The out pointer is writable;
+    // clear last-error to distinguish a valid zero style from failure.
+    unsafe {
+        if GetWindowThreadProcessId(hwnd, &mut owner) == 0 || owner != pid {
+            return false;
+        }
+        SetLastError(0);
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        (style != 0 || GetLastError() == 0) && style & ES_PASSWORD as isize == 0
+    }
+}
+
+fn plain_control(field: &IUIAutomationElement, pid: u32) -> Option<()> {
+    // SAFETY: this element stays in the observer's MTA. Check security
+    // metadata before requesting names or any pattern that exposes text.
+    unsafe {
+        let property = field.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true).ok()?;
+        if !super::password_metadata_allows(
+            field.CurrentIsPassword().ok().map(|v| v.as_bool()),
+            explicit_password(&property),
+        ) || !plain_window(field.CurrentNativeWindowHandle().ok()?.0, pid)
+        {
+            return None;
+        }
+        for label in [
+            field.CurrentAutomationId().ok()?,
+            field.CurrentClassName().ok()?,
+            field.CurrentLocalizedControlType().ok()?,
+            field.CurrentName().ok()?,
+            field.CurrentHelpText().ok()?,
+            field.CurrentAriaRole().ok()?,
+            field.CurrentAriaProperties().ok()?,
+        ] {
+            if label.len() > 4096 || super::sensitive_label(&String::from_utf16(&label).ok()?) {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
 struct Automation {
     api: IUIAutomation2,
     _apartment: Apartment,
@@ -82,7 +143,7 @@ impl Automation {
             if field.CurrentProcessId().ok()? != pid as i32
                 || !field.CurrentHasKeyboardFocus().ok()?.as_bool()
                 || ![UIA_EditControlTypeId, UIA_DocumentControlTypeId].contains(&field.CurrentControlType().ok()?)
-                || !super::plain_password(field.CurrentIsPassword().ok().map(|v| v.as_bool()))
+                || plain_control(&field, pid).is_none()
             {
                 return None;
             }
@@ -183,5 +244,17 @@ impl Target {
             return Sample::Stop;
         }
         bounded_value(&self.field).map_or(Sample::Miss, Sample::Value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_inline_boolean_false_is_accepted() {
+        assert_eq!(explicit_password(&VARIANT::default()), None);
+        assert_eq!(explicit_password(&VARIANT::from(0i32)), None);
+        assert_eq!(explicit_password(&VARIANT::from(true)), Some(-1));
+        assert_eq!(explicit_password(&VARIANT::from(false)), Some(0));
     }
 }
