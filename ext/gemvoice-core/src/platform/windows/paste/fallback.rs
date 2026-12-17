@@ -250,6 +250,9 @@ fn prepare(
             })
             .map_err(|(reason, _)| reason)
     });
+    if matches!(outcome, SnapshotOutcome::Skipped(Some(clipboard::SaveError::Metadata))) {
+        return Err(PasteOutcome::ClipboardUnsafe);
+    }
     if let SnapshotOutcome::Skipped(reason) = outcome {
         debug_log::event(
             "paste.snapshot_skipped",
@@ -297,7 +300,26 @@ fn prepare(
 }
 
 fn is_remote(app: &str) -> bool {
-    matches!(app, "mstsc.exe" | "msrdc.exe")
+    let app = app.to_ascii_lowercase();
+    matches!(
+        app.as_str(),
+        "mstsc.exe"
+            | "msrdc.exe"
+            | "msrdcw.exe"
+            | "windows365.exe"
+            | "vmconnect.exe"
+            | "vmware.exe"
+            | "vmplayer.exe"
+            | "virtualbox.exe"
+            | "virtualboxvm.exe"
+            | "cdviewer.exe"
+            | "wfica32.exe"
+            | "teamviewer.exe"
+            | "anydesk.exe"
+            | "vncviewer.exe"
+            | "tvnviewer.exe"
+            | "parsecd.exe"
+    ) || ["vnc", "chromoting", "remotedesktop"].iter().any(|part| app.contains(part))
 }
 
 fn sent_outcome(sent: Sent, mark: u32, sequence: impl FnOnce() -> u32) -> PasteOutcome {
@@ -400,6 +422,14 @@ pub(super) fn paste(
     if restrictions.blocks_shell() || focus::is_shell_target(&target) {
         return refuse(PasteOutcome::Shell);
     }
+    if focus::hidden_own(&target) {
+        let outcome = match slot.take() {
+            Ok(()) if clipboard::copy(text).is_ok() => PasteOutcome::Copied,
+            Ok(()) => PasteOutcome::Failed,
+            Err(reason) => reason,
+        };
+        return (outcome, None);
+    }
     if target.pinned {
         return refuse(PasteOutcome::NoTarget);
     }
@@ -455,3 +485,23 @@ pub(super) fn paste(
 #[cfg(test)]
 #[path = "fallback_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn remote_executables_match_case_insensitively() {
+    for app in [
+        "MSTSC.EXE",
+        "MsRdcW.exe",
+        "VMConnect.exe",
+        "VirtualBoxVM.exe",
+        "wfica32.exe",
+        "ParsecD.exe",
+        "customVNC.exe",
+        "ChromeChromotingHost.exe",
+        "remoteDesktopClient.exe",
+    ] {
+        assert!(is_remote(app), "{app}");
+    }
+    assert!(!is_remote("notmstsc.exe"));
+    assert!(!is_remote("notepad.exe"));
+}

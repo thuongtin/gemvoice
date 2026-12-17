@@ -23,15 +23,15 @@ fn cancellation_during_open_drops_the_session_before_returning() {
 }
 
 #[test]
-fn legacy_registration_failure_leaves_all_three_microsoft_formats() {
+fn legacy_registration_failure_leaves_all_mandatory_formats() {
     let mut names = Vec::new();
     let snapshot = transient("sample", |name| {
         names.push(name.to_owned());
         (name != super::super::chord::LEGACY_MARKER).then_some(0xc000 + names.len() as u32)
     })
     .unwrap();
-    assert_eq!(names.len(), 4);
-    assert_eq!(snapshot.0.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [0xc001, 0xc002, 0xc003, 13]);
+    assert_eq!(names.len(), 5);
+    assert_eq!(snapshot.0.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [0xc001, 0xc002, 0xc003, 0xc004, 13]);
 }
 
 proptest! {
@@ -68,7 +68,7 @@ proptest! {
 
     #[test]
     fn temporary_marker_order_and_original_round_trip(
-        failure in 0..5usize, bytes in proptest::collection::vec(1u8..=255, 1..32),
+        failure in 0..6usize, bytes in proptest::collection::vec(1u8..=255, 1..32),
         include_legacy: bool,
     ) {
         let mut names = Vec::new();
@@ -77,21 +77,81 @@ proptest! {
             names.push(name.to_owned());
             (i != failure).then_some(0xc000 + i as u32)
         });
-        prop_assert_eq!(temp.is_none(), failure < 3);
+        prop_assert_eq!(temp.is_none(), failure < 4);
         if let Some(temp) = temp {
             let codes: Vec<_> = temp.0.iter().map(|(id, _)| *id).collect();
-            let expected = if failure == 3 { vec![0xc000, 0xc001, 0xc002, 13] } else { vec![0xc000, 0xc001, 0xc002, 0xc003, 13] };
+            let expected = if failure == 4 { vec![0xc000, 0xc001, 0xc002, 0xc003, 13] } else { vec![0xc000, 0xc001, 0xc002, 0xc003, 0xc004, 13] };
             prop_assert_eq!(codes, expected);
-            prop_assert_eq!(&names[..3], &super::super::chord::MARKERS);
-            prop_assert_eq!(&names[3], super::super::chord::LEGACY_MARKER);
+            prop_assert_eq!(&names[..4], &super::super::chord::MARKERS);
+            prop_assert_eq!(&names[4], super::super::chord::LEGACY_MARKER);
         }
         let ids = if include_legacy { vec![0xc003, 0xc001, 13] } else { vec![0xc001, 13] };
         let plan = clipboard_policy::plan(&ids, |_| false).unwrap();
-        let saved = capture(plan, 1024, || false, |_, _, _| Read::Data(Data::Global(bytes.clone()))).unwrap();
+        let saved = capture(plan, 1024, || false, || Duration::ZERO, |_, _, _| Read::Data(Data::Global(bytes.clone()))).unwrap();
         let mut restore = ClipboardRestore::new();
         let generation = restore.publish(0, 1, Some(saved));
         let Decision::Restore(original) = restore.finish_owned(generation, 1, true) else { panic!("current owner") };
         prop_assert_eq!(original.0.iter().map(|(id, data)| (*id, data.bytes())).collect::<Vec<_>>(),
             ids.into_iter().map(|id| (id, bytes.as_slice())).collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn concealment_and_budget_matrix() {
+    for exclude in [false, true] {
+        for ours in [false, true] {
+            let mut ids = vec![13];
+            ids.extend(exclude.then_some(0xc001));
+            ids.extend(ours.then_some(0xc002));
+            assert_eq!(clipboard_policy::concealed(&ids, 0xc001, 0xc002), exclude && !ours);
+        }
+    }
+    let plan = || vec![(13, Save::Global)];
+    assert_eq!(
+        capture(plan(), MAX_SAVED_BYTES, || false, || SNAPSHOT_TIME_BUDGET, |_, _, _| unreachable!()),
+        Err((SaveError::TimedOut, None))
+    );
+    assert_eq!(
+        capture(plan(), 1, || false, || Duration::ZERO, |_, _, _| Read::Data(Data::Global(vec![0; 2]))),
+        Err((SaveError::TooLarge, None))
+    );
+}
+
+#[test]
+fn concealed_is_empty_and_own_transient_rebuilds_all_markers_without_reading_them() {
+    let markers = || {
+        let mut id = 0xc000;
+        marker_blocks(|_| {
+            id += 1;
+            Some(id)
+        })
+        .unwrap()
+    };
+    let conceal = markers()[2].0;
+    let ours = markers()[3].0;
+    let hidden = capture_marked(
+        vec![13, conceal],
+        markers(),
+        64,
+        || false,
+        || Duration::ZERO,
+        |_| String::new(),
+        |_, _, _| panic!("concealed bytes"),
+    )
+    .unwrap();
+    assert_eq!(hidden, Snapshot::default());
+    let recovered = capture_marked(
+        vec![13, conceal, ours],
+        markers(),
+        64,
+        || false,
+        || Duration::ZERO,
+        |_| String::new(),
+        |id, _, _| {
+            assert_eq!(id, 13);
+            Read::Data(Data::Global(vec![1, 0]))
+        },
+    )
+    .unwrap();
+    assert!(recovered.0 == [markers(), vec![(13, Data::Global(vec![1, 0]))]].concat());
 }

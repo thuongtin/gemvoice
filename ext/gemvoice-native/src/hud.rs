@@ -124,6 +124,18 @@ fn panel(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
     })
 }
 
+pub(super) fn active_space_changed(mtm: MainThreadMarker) {
+    let (phase, position, session) = super::engine().hud_presentation();
+    let state = frames(phase, position);
+    let placed = state == Frames::Keep && PLACED.with(Cell::get) == Some((position, session));
+    if state != Frames::Release
+        && let Some(panel) = panel(mtm).filter(|panel| panel.isVisible() || placed)
+    {
+        super::hud_spaces::rejoin_all(&panel);
+        panel.orderFrontRegardless();
+    }
+}
+
 pub(super) fn hide() -> bool {
     let (phase, position, _) = super::engine().hud_presentation();
     if frames(phase, position) == Frames::Keep {
@@ -197,6 +209,8 @@ pub(super) fn place(mtm: MainThreadMarker, pointer_tick: bool) -> bool {
         panel.orderFrontRegardless();
     }
     if !pointer_tick {
+        super::hud_spaces::observe(mtm);
+        super::hud_spaces::rejoin_all(&panel);
         // A new generation can reuse the still-visible folding panel.
         // Invalidate the previous fold watchdog even without orderFront.
         follow(Frames::Keep);

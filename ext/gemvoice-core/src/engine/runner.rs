@@ -131,6 +131,7 @@ impl Runner {
     /// arrives (idle, transcribing and pasting have nothing to time).
     fn next_wait(&self) -> Option<Duration> {
         wait_for(self.machine.phase(), self.opening.map(|t| t.elapsed()), self.error_at.map(|t| t.elapsed()))
+            .map(|wait| self.recorder.release_wait(wait))
     }
 
     fn handle(&mut self, command: Command) {
@@ -224,7 +225,9 @@ impl Runner {
                 if at.elapsed() >= OPEN_TIMEOUT {
                     self.fault("start_timeout", "The microphone did not respond".into());
                 }
-            } else if self.recorder.levels().failed() {
+            } else if self.recorder.release_due() {
+                self.stop();
+            } else if self.recorder.capture_failed() {
                 debug_log::event("audio.failed_while_recording", json!({ "session": self.machine.session() }));
                 self.fault("mic_lost", "The microphone stopped working (disconnected?)".into());
             } else if self.started.is_some_and(|t| t.elapsed() >= Duration::from_secs(MAX_RECORDING_SECS)) {
@@ -296,6 +299,7 @@ impl Runner {
                     self.held_session = Some(self.machine.session());
                 }
             }
+            Some(Action::Stop) if mode == HotkeyMode::Hold && self.opening.is_none() => self.recorder.release(at),
             Some(Action::Stop) => self.stop(),
             // A chord only cancels the Hold recording its own press started:
             // Option+Left during a menu bar recording must keep the audio.

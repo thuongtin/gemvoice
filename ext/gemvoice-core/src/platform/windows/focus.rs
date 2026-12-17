@@ -239,8 +239,18 @@ pub(super) fn bring_to_front(target: Target, cancelled: impl Fn() -> bool) -> bo
 }
 
 /// Resolve the keyboard layout thread and app only for the checked foreground.
+fn hidden_own_window(pid: u32, ours: u32, visible: bool) -> bool {
+    pid == ours && !visible
+}
+
+pub(super) fn hidden_own(target: &Target) -> bool {
+    // SAFETY: these queries do not retain the handle; stale handles are not visible.
+    !target.pinned
+        && unsafe { hidden_own_window(target.pid, GetCurrentProcessId(), IsWindowVisible(target.window as _) != 0) }
+}
+
 pub(super) fn foreground_info(target: &Target) -> Option<(u32, String)> {
-    if target.pinned {
+    if target.pinned || hidden_own(target) {
         return None;
     }
     let app = application(target.pid).unwrap_or_default();
@@ -255,6 +265,9 @@ pub fn probe(target: &Target) -> Probe {
         && (target.pinned || window_identity(target.window).1 == target.pid);
     if !alive || target.pinned {
         return Probe { alive, bound: alive, ..Probe::default() };
+    }
+    if hidden_own(target) {
+        return Probe { alive, ..Probe::default() };
     }
     let bound = is_text_control(&class_name(target.control));
     // SAFETY: reading a window's style; a stale handle yields 0.
@@ -379,6 +392,16 @@ mod tests {
             if destination.is_some() {
                 prop_assert_eq!(matches!(decision, Decision::Insert(_)), bound);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tray_block_only_applies_to_hidden_own_windows() {
+    for ours in [false, true] {
+        for visible in [false, true] {
+            assert_eq!(hidden_own_window(if ours { 5 } else { 8 }, 5, visible), ours && !visible);
         }
     }
 }

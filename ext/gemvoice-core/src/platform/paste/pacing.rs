@@ -11,8 +11,15 @@ pub(super) fn gap(bundle: &str) -> Duration {
     let id = bundle.to_ascii_lowercase();
     if id.is_empty()
         || paced_typing(&id)
-        || matches!(id.as_str(), "com.apple.screensharing" | "com.philandro.anydesk")
         || [
+            "com.microsoft.rdc",
+            "com.philandro.anydesk",
+            "com.realvnc.",
+            "com.apple.screensharing",
+            "com.google.chrome.app.",
+            "com.jumpdesktop.",
+            "com.p5sys.jump",
+            "parsec",
             "com.vmware.",
             "com.omnissa.",
             "com.parallels.",
@@ -43,6 +50,11 @@ mod tests {
         for id in [
             "",
             "com.apple.ScreenSharing",
+            "com.google.chrome.app.fixture",
+            "com.realvnc.viewer",
+            "com.jumpdesktop.connect",
+            "com.p5sys.jump.mac",
+            "parsec.client",
             "com.philandro.anydesk",
             "com.microsoft.rdc.macos",
             "com.microsoft.windowsapp",

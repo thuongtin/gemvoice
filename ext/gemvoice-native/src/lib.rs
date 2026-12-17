@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "macos")]
 mod hud;
+#[cfg(target_os = "macos")]
+mod hud_spaces;
 mod types;
 
 use std::cell::RefCell;
