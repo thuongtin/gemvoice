@@ -118,7 +118,7 @@ fn concealment_and_budget_matrix() {
 }
 
 #[test]
-fn concealed_is_empty_and_own_transient_rebuilds_all_markers_without_reading_them() {
+fn concealed_is_not_empty_and_own_transient_rebuilds_all_markers_without_reading_them() {
     let markers = || {
         let mut id = 0xc000;
         marker_blocks(|_| {
@@ -137,9 +137,8 @@ fn concealed_is_empty_and_own_transient_rebuilds_all_markers_without_reading_the
         || Duration::ZERO,
         |_| String::new(),
         |_, _, _| panic!("concealed bytes"),
-    )
-    .unwrap();
-    assert_eq!(hidden, Snapshot::default());
+    );
+    assert_eq!(hidden, Err((SaveError::Concealed, None)));
     let recovered = capture_marked(
         vec![13, conceal, ours],
         markers(),
@@ -154,4 +153,23 @@ fn concealed_is_empty_and_own_transient_rebuilds_all_markers_without_reading_the
     )
     .unwrap();
     assert!(recovered.0 == [markers(), vec![(13, Data::Global(vec![1, 0]))]].concat());
+}
+
+#[test]
+fn tray_copy_payload_opts_out_of_history_and_cloud_but_keeps_unicode_text() {
+    // copy_private -> Session::put_transient uses this exact publication payload.
+    let mut names = Vec::new();
+    let snapshot = transient("test ✓", |name| {
+        names.push(name.to_owned());
+        Some(0xc000 + names.len() as u32)
+    })
+    .unwrap();
+    for flag in ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+        let index = names.iter().position(|name| name == flag).unwrap();
+        assert_eq!(snapshot.0[index].1.bytes(), 0u32.to_le_bytes());
+    }
+    let (format, text) = snapshot.0.last().unwrap();
+    assert_eq!(*format, u32::from(CF_UNICODETEXT));
+    let expected: Vec<_> = "test ✓".encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect();
+    assert_eq!(text.bytes(), expected);
 }

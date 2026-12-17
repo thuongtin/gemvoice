@@ -133,3 +133,8 @@ pub(super) fn open(clip: &Arc<Clip>, collect: bool, levels: &Arc<Levels>, reques
         live: None,
     }
 }
+
+#[cfg(test)]
+pub(super) fn recovery_fixture(collect: bool, levels: &Arc<Levels>) -> Active {
+    open(&Arc::new(Clip { samples: Vec::new(), rate: 16_000 }), collect, levels, Instant::now())
+}

@@ -299,7 +299,10 @@ impl Runner {
                     self.held_session = Some(self.machine.session());
                 }
             }
-            Some(Action::Stop) if mode == HotkeyMode::Hold && self.opening.is_none() => self.recorder.release(at),
+            Some(Action::Stop) if mode == HotkeyMode::Hold && self.opening.is_none() => {
+                self.held_session = None;
+                self.recorder.release(at);
+            }
             Some(Action::Stop) => self.stop(),
             // A chord only cancels the Hold recording its own press started:
             // Option+Left during a menu bar recording must keep the audio.

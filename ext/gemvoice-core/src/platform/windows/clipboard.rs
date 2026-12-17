@@ -256,6 +256,7 @@ pub enum SaveError {
     /// Another app kept the clipboard open.
     Busy,
     Metadata,
+    Concealed,
     /// A format is only a handle that cannot be copied.
     Unsupported,
     /// The owner did not render a format, or its data was unreadable.
@@ -385,7 +386,7 @@ fn capture_marked(
 ) -> Result<Snapshot, (SaveError, Option<u32>)> {
     let own = markers[3].0;
     if clipboard_policy::concealed(&ids, markers[2].0, own) {
-        return Ok(Snapshot::default()); // Clear on restore, without requesting any data.
+        return Err((SaveError::Concealed, None)); // Not an empty, restorable clipboard.
     }
     let own = ids.contains(&own);
     if own {
@@ -607,6 +608,12 @@ pub fn copy(text: &str) -> Result<(), CopyError> {
     let owner = Owner::new();
     let session = owner.open().ok_or(CopyError::Busy)?;
     if session.put_text(text) { Ok(()) } else { Err(CopyError::Write) }
+}
+
+/// Leaves the transcript available for manual paste, without history or cloud sync.
+pub(super) fn copy_private(text: &str) -> bool {
+    let owner = Owner::new();
+    owner.open().is_some_and(|session| session.put_transient(text, || true))
 }
 
 #[cfg(feature = "test-hooks")]

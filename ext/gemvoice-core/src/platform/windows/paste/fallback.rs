@@ -214,6 +214,26 @@ fn commit_without_restore(
     Ok(Prepared::Committed { mark: publish() })
 }
 
+fn publication_mode(
+    owns: bool,
+    saved: bool,
+    outcome: &SnapshotOutcome<clipboard::SaveError>,
+    restrictions: Restrictions,
+) -> Result<bool, PasteOutcome> {
+    use clipboard::SaveError;
+    let tiny_fixture = match restrictions {
+        #[cfg(feature = "test-hooks")]
+        Restrictions::TinySnapshot => true,
+        _ => false,
+    };
+    match outcome {
+        SnapshotOutcome::Skipped(Some(SaveError::Metadata | SaveError::TimedOut)) => Err(PasteOutcome::ClipboardUnsafe),
+        SnapshotOutcome::Skipped(Some(SaveError::TooLarge)) if !tiny_fixture => Err(PasteOutcome::ClipboardUnsafe),
+        SnapshotOutcome::Skipped(Some(SaveError::Concealed)) => Ok(false),
+        _ => Ok(owns || saved),
+    }
+}
+
 fn prepare(
     slot: &Slot,
     text: &str,
@@ -250,9 +270,7 @@ fn prepare(
             })
             .map_err(|(reason, _)| reason)
     });
-    if matches!(outcome, SnapshotOutcome::Skipped(Some(clipboard::SaveError::Metadata))) {
-        return Err(PasteOutcome::ClipboardUnsafe);
-    }
+    let reversible = publication_mode(owns, saved.is_some(), &outcome, restrictions)?;
     if let SnapshotOutcome::Skipped(reason) = outcome {
         debug_log::event(
             "paste.snapshot_skipped",
@@ -262,7 +280,6 @@ fn prepare(
         );
     }
     require_ready(slot)?;
-    let reversible = owns || saved.is_some();
     let publish = || {
         if !session.put_transient(text, || !reversible || !cancelled()) {
             let failed_mark = clipboard::sequence();
@@ -424,7 +441,7 @@ pub(super) fn paste(
     }
     if focus::hidden_own(&target) {
         let outcome = match slot.take() {
-            Ok(()) if clipboard::copy(text).is_ok() => PasteOutcome::Copied,
+            Ok(()) if clipboard::copy_private(text) => PasteOutcome::Copied,
             Ok(()) => PasteOutcome::Failed,
             Err(reason) => reason,
         };

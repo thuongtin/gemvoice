@@ -525,7 +525,8 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                     debug_log::event("audio.reopen_after_silence", json!({ "collect": collect }));
                 }
                 let begin = Instant::now();
-                let result = open_stream(device.as_deref(), collect, levels, requested, &mut cache);
+                let result =
+                    open_stream(DeviceSelection::Initial(device.as_deref()), collect, levels, requested, &mut cache);
                 let built = Instant::now();
                 if stale() {
                     continue;
@@ -541,7 +542,7 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 }
                 match result {
                     Ok(mut a) => {
-                        recovery = Some(Recovery::new(device, cancelled));
+                        recovery = Some(Recovery::new(cancelled));
                         a.monitor_lost = monitor_lost;
                         a.live = live.map(|sink| sink.bind(a.sample_rate, a.channels));
                         a.last_chunk = playing;
@@ -636,8 +637,26 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
 #[derive(Default)]
 struct DeviceCache(Option<(cpal::Device, String)>);
 
+enum DeviceSelection<'a> {
+    Initial(Option<&'a str>),
+    Exact(&'a str),
+}
+
+impl DeviceSelection<'_> {
+    fn resolve<T>(self, selected: Option<T>, default: impl FnOnce() -> Option<T>) -> Option<T> {
+        match self {
+            Self::Initial(_) => selected.or_else(default),
+            Self::Exact(_) => selected,
+        }
+    }
+}
+
 impl DeviceCache {
-    fn resolve(&mut self, id: Option<&str>) -> Result<(cpal::Device, String), String> {
+    fn resolve(&mut self, selection: DeviceSelection<'_>) -> Result<(cpal::Device, String), String> {
+        let id = match selection {
+            DeviceSelection::Initial(id) => id,
+            DeviceSelection::Exact(id) => Some(id),
+        };
         let wanted = id.and_then(|s| s.parse::<cpal::DeviceId>().ok());
         if let (Some(wanted), Some((device, name))) = (&wanted, &self.0)
             && device.id().ok().as_ref() == Some(wanted)
@@ -651,7 +670,7 @@ impl DeviceCache {
         if id.is_some() && !cacheable {
             debug_log::event("audio.device_missing", json!({}));
         }
-        let device = selected.or_else(|| system_default(&host)).ok_or("no microphone found")?;
+        let device = selection.resolve(selected, || system_default(&host)).ok_or("no microphone found")?;
         let name = device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| "Microphone".into());
         if cacheable {
             self.0 = Some((device.clone(), name.clone()));
@@ -682,7 +701,7 @@ fn system_default(host: &cpal::Host) -> Option<cpal::Device> {
 }
 
 fn open_stream(
-    id: Option<&str>,
+    selection: DeviceSelection<'_>,
     collect: bool,
     levels: &Arc<Levels>,
     requested: Instant,
@@ -692,7 +711,7 @@ fn open_stream(
     if let Some(source) = injected::current() {
         return Ok(injected::open(&source, collect, levels, requested));
     }
-    let (device, name) = cache.resolve(id)?;
+    let (device, name) = cache.resolve(selection)?;
     let device_id = device.id().ok().map(|id| id.to_string());
     let config = device.default_input_config().map_err(|e| format!("cannot read the microphone format: {e}"))?;
     let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
