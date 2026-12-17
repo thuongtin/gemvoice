@@ -9,7 +9,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyExW, SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 
-use super::{Armed, PasteOutcome, Restrictions, Slot, replace_selection, system_target};
+use super::{Armed, PasteOutcome, Restrictions, Slot, commit_private_copy, replace_selection, system_target};
 use crate::debug_log;
 use crate::hotkey::Hotkey;
 use crate::platform::chord::{self, Key, Stroke};
@@ -154,7 +154,7 @@ fn checked_foreground() -> Result<Target, PasteOutcome> {
     }
     match focus::decide(Some(now), focus::probe) {
         FocusDecision::Insert(now) | FocusDecision::Clipboard(now) => Ok(now),
-        FocusDecision::NoTarget => Err(PasteOutcome::NoTarget),
+        FocusDecision::NoTarget | FocusDecision::HiddenOwn => Err(PasteOutcome::NoTarget),
         FocusDecision::Elevated => Err(PasteOutcome::Elevated),
         FocusDecision::IntegrityUnknown => Err(PasteOutcome::IntegrityUnknown),
         FocusDecision::ReadOnly => Err(PasteOutcome::ReadOnly),
@@ -439,14 +439,6 @@ pub(super) fn paste(
     if restrictions.blocks_shell() || focus::is_shell_target(&target) {
         return refuse(PasteOutcome::Shell);
     }
-    if focus::hidden_own(&target) {
-        let outcome = match slot.take() {
-            Ok(()) if clipboard::copy_private(text) => PasteOutcome::Copied,
-            Ok(()) => PasteOutcome::Failed,
-            Err(reason) => reason,
-        };
-        return (outcome, None);
-    }
     if target.pinned {
         return refuse(PasteOutcome::NoTarget);
     }
@@ -476,6 +468,7 @@ pub(super) fn paste(
             return (outcome, None);
         }
         FocusDecision::Clipboard(_) => {}
+        FocusDecision::HiddenOwn => return (commit_private_copy(slot, text, clipboard::copy_private), None),
         FocusDecision::NoTarget => return refuse(PasteOutcome::NoTarget),
         FocusDecision::Elevated => return refuse(PasteOutcome::Elevated),
         FocusDecision::IntegrityUnknown => return refuse(PasteOutcome::IntegrityUnknown),

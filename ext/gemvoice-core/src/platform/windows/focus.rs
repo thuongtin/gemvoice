@@ -53,6 +53,7 @@ pub struct Probe {
     pub bound: bool,
     /// The classic control is read-only.
     pub read_only: bool,
+    pub hidden_own: bool,
     pub integrity: Integrity,
 }
 
@@ -63,6 +64,7 @@ pub enum Decision {
     Insert(Target),
     NoTarget,
     ReadOnly,
+    HiddenOwn,
     Elevated,
     IntegrityUnknown,
     Clipboard(Target),
@@ -79,6 +81,8 @@ pub fn decide(current: Option<Target>, probe: impl Fn(&Target) -> Probe) -> Deci
         Decision::IntegrityUnknown
     } else if found.read_only {
         Decision::ReadOnly
+    } else if found.hidden_own {
+        Decision::HiddenOwn
     } else if found.bound {
         Decision::Insert(target)
     } else {
@@ -238,7 +242,6 @@ pub(super) fn bring_to_front(target: Target, cancelled: impl Fn() -> bool) -> bo
     }
 }
 
-/// Resolve the keyboard layout thread and app only for the checked foreground.
 fn hidden_own_window(pid: u32, ours: u32, visible: bool) -> bool {
     pid == ours && !visible
 }
@@ -249,6 +252,7 @@ pub(super) fn hidden_own(target: &Target) -> bool {
         && unsafe { hidden_own_window(target.pid, GetCurrentProcessId(), IsWindowVisible(target.window as _) != 0) }
 }
 
+/// Resolve the keyboard layout thread and app only for the checked foreground.
 pub(super) fn foreground_info(target: &Target) -> Option<(u32, String)> {
     if target.pinned || hidden_own(target) {
         return None;
@@ -266,9 +270,6 @@ pub fn probe(target: &Target) -> Probe {
     if !alive || target.pinned {
         return Probe { alive, bound: alive, ..Probe::default() };
     }
-    if hidden_own(target) {
-        return Probe { alive, ..Probe::default() };
-    }
     let bound = is_text_control(&class_name(target.control));
     // SAFETY: reading a window's style; a stale handle yields 0.
     let style = if bound { unsafe { GetWindowLongPtrW(target.control as _, GWL_STYLE) } } else { 0 };
@@ -276,6 +277,7 @@ pub fn probe(target: &Target) -> Probe {
         alive,
         bound,
         read_only: style & ES_READONLY != 0,
+        hidden_own: hidden_own(target),
         integrity: window_integrity(target.window).max(if target.control == target.window {
             Integrity::Compatible
         } else {
@@ -340,7 +342,8 @@ mod tests {
     use proptest::prelude::*;
 
     const TARGET: Target = Target { window: 1, pid: 5, control: 2, pinned: false };
-    const EDIT: Probe = Probe { alive: true, bound: true, read_only: false, integrity: Integrity::Compatible };
+    const EDIT: Probe =
+        Probe { alive: true, bound: true, read_only: false, hidden_own: false, integrity: Integrity::Compatible };
 
     #[test]
     fn delivery_uses_the_current_surface() {
@@ -383,7 +386,7 @@ mod tests {
         ) {
             let current = current.map(|control| Target { control, ..TARGET });
             let integrity = compare_integrity(target_level, ours);
-            let decision = decide(current, |_| Probe { alive, bound, read_only, integrity });
+            let decision = decide(current, |_| Probe { alive, bound, read_only, integrity, hidden_own: false });
             let destination = match decision {
                 Decision::Insert(target) | Decision::Clipboard(target) => Some(target),
                 _ => None,

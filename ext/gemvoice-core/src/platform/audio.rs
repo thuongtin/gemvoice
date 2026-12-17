@@ -542,7 +542,7 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 }
                 match result {
                     Ok(mut a) => {
-                        recovery = Some(Recovery::new(cancelled));
+                        recovery = Some(Recovery::new(device, cancelled));
                         a.monitor_lost = monitor_lost;
                         a.live = live.map(|sink| sink.bind(a.sample_rate, a.channels));
                         a.last_chunk = playing;
