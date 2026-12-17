@@ -43,16 +43,41 @@ fn sensitive_label(label: &str) -> bool {
         || has_auth_token(label)
 }
 
+// Some controls flatten the entire automation ID (e.g. txtuserpincodeinput).
+// Require a complete parse so "shipping" and "hotpot" stay ordinary words.
+#[cfg(any(windows, test))]
+fn auth_identifier(word: &str) -> bool {
+    // Digits are token boundaries, so "2faotp" reaches this check as "faotp".
+    const PREFIXES: &[&str] = &[
+        "login", "signin", "auth", "user", "card", "bank", "security", "unlock", "device", "wallet", "vault", "verify",
+        "confirm", "enter", "new", "old", "current", "txt", "edt", "edit", "text", "input", "sms", "email", "phone",
+        "fa", "mfa", "account", "secure", "reset", "change", "mobile", "my",
+    ];
+    const SUFFIXES: &[&str] =
+        &["code", "number", "num", "input", "field", "box", "entry", "value", "text", "digits", "digit", "edit"];
+
+    fn composed_of(mut rest: &str, parts: &[&str]) -> bool {
+        while !rest.is_empty() {
+            let Some(tail) = parts.iter().filter_map(|part| rest.strip_prefix(part)).min_by_key(|s| s.len()) else {
+                return false;
+            };
+            rest = tail;
+        }
+        true
+    }
+
+    let lower = word.to_ascii_lowercase();
+    ["pin", "otp", "totp", "hotp"].iter().any(|marker| {
+        lower
+            .split_once(marker)
+            .is_some_and(|(before, after)| composed_of(before, PREFIXES) && composed_of(after, SUFFIXES))
+    })
+}
+
 // Keep separators and identifier boundaries for short markers: "Shipping"
 // and "Hot path" are ordinary labels, but "loginPin" and "OTPField" are not.
 #[cfg(any(windows, test))]
 fn has_auth_token(label: &str) -> bool {
-    fn is_marker(s: &str) -> bool {
-        ["pin", "otp", "pincode", "otpcode", "pininput", "otpinput", "pinfield", "otpfield"]
-            .iter()
-            .any(|marker| s.eq_ignore_ascii_case(marker))
-    }
-
     let mut initials = [0; 3];
     for word in label.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()) {
         if word.len() == 1 {
@@ -65,7 +90,7 @@ fn has_auth_token(label: &str) -> bool {
             continue;
         }
         initials = [0; 3];
-        if is_marker(word) {
+        if auth_identifier(word) {
             return true;
         }
         let mut start = 0;
@@ -76,14 +101,14 @@ fn has_auth_token(label: &str) -> bool {
                 && c.is_uppercase()
                 && (prev.is_lowercase() || chars.peek().is_some_and(|(_, next)| next.is_lowercase()))
             {
-                if is_marker(&word[start..i]) {
+                if auth_identifier(&word[start..i]) {
                     return true;
                 }
                 start = i;
             }
             prev = c;
         }
-        if start != 0 && is_marker(&word[start..]) {
+        if start != 0 && auth_identifier(&word[start..]) {
             return true;
         }
     }
@@ -227,6 +252,100 @@ mod tests {
             "O-T-P",
         ] {
             assert!(sensitive_label(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn block_compound_auth_identifiers() {
+        for label in [
+            "loginpin",
+            "signinpin",
+            "authpin",
+            "userpin",
+            "cardpin",
+            "bankpin",
+            "securitypin",
+            "unlockpin",
+            "devicepin",
+            "walletpin",
+            "vaultpin",
+            "verifypin",
+            "confirmpin",
+            "enterpin",
+            "newpin",
+            "oldpin",
+            "currentpin",
+            "txtpin",
+            "edtpin",
+            "loginotp",
+            "smsotp",
+            "authotp",
+            "verifyotp",
+            "emailotp",
+            "phoneotp",
+            "2faotp",
+            "mfaotp",
+            "totp",
+            "hotp",
+            "pincode",
+            "pinnum",
+            "pinnumber",
+            "pininput",
+            "pinfield",
+            "pinbox",
+            "pinentry",
+            "pinvalue",
+            "pintext",
+            "pindigit",
+            "pindigits",
+            "otpcode",
+            "otpinput",
+            "otpfield",
+            "otpbox",
+            "otpentry",
+            "otpvalue",
+        ] {
+            assert!(sensitive_label(label), "{label}");
+            assert!(sensitive_label(&label.to_ascii_uppercase()), "{label}");
+        }
+    }
+
+    #[test]
+    fn block_compound_auth_identifiers_in_control_names() {
+        for label in [
+            "txtloginpin",
+            "edtauthotp",
+            "loginpinentry",
+            "smsotpcode",
+            "txtuserpincodeinput",
+            "bankpinField",
+            "Account_totpcode",
+            "aria-label=HOTPFIELD",
+            "2FAOTP1",
+            "form.loginpin.0",
+        ] {
+            assert!(sensitive_label(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn compound_auth_matching_keeps_ordinary_labels() {
+        for label in [
+            "Shipping address",
+            "Typing notes",
+            "Opinion",
+            "Spinning wheel",
+            "Laptop model",
+            "Desktop path",
+            "Hotspot name",
+            "Topping choice",
+            "Hotpot",
+            "Pinboard",
+            "shippingAddress",
+            "Pinpoint location",
+        ] {
+            assert!(!sensitive_label(label), "{label}");
+            assert!(!sensitive_label(&label.to_ascii_uppercase()), "{label}");
         }
     }
 
