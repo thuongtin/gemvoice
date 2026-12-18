@@ -176,22 +176,63 @@ pub(super) fn context(pid: u32, active: &impl Fn() -> bool) -> Option<String> {
         return None;
     }
     let range = selection(&target.field)?;
-    // SAFETY: collapse onto the selection start, then extend only backwards.
-    // Never guess the caret from a ValuePattern or include text after it.
-    let (value, clipped) = unsafe {
+    let valid = || active() && target.same() && active();
+    // SAFETY: both ranges use the same focused, vetted TextPattern target.
+    // Only the prefix is returned; lookahead is bounded to classify its edge.
+    let (value, clipped, split) = unsafe {
         range.MoveEndpointByRange(END, &range, START).ok()?;
-        let limit = context::BEFORE_CHARS as i32;
-        let moved = range.MoveEndpointByUnit(START, TextUnit_Character, -limit).ok()?;
-        if !active() || !target.same() || !active() {
+        let lookahead = range.Clone().ok()?;
+        if !valid() {
             return None;
         }
-        (range.GetText((2 * context::BEFORE_CHARS + 1) as i32).ok()?, moved == -limit)
+        let split = match lookahead.MoveEndpointByUnit(END, TextUnit_Character, 1).ok()? {
+            0 => false,
+            1 => {
+                if !valid() {
+                    return None;
+                }
+                let mut after = String::from_utf16(&lookahead.GetText(4).ok()?).ok()?;
+                if after.is_empty() || !valid() {
+                    return None;
+                }
+                // Only a dot needs one more character to distinguish a
+                // filename extension from a sentence-ending period.
+                if after == "." {
+                    match lookahead.MoveEndpointByUnit(END, TextUnit_Character, 1).ok()? {
+                        0 => {}
+                        1 => {
+                            if !valid() {
+                                return None;
+                            }
+                            let extended = String::from_utf16(&lookahead.GetText(4).ok()?).ok()?;
+                            if !extended.starts_with('.') || extended == "." {
+                                return None;
+                            }
+                            after = extended;
+                        }
+                        _ => return None,
+                    }
+                }
+                context::continues_token(&after)
+            }
+            _ => return None,
+        };
+        if !valid() {
+            return None;
+        }
+        let limit = context::BEFORE_CHARS as i32;
+        let moved = range.MoveEndpointByUnit(START, TextUnit_Character, -limit).ok()?;
+        if !valid() {
+            return None;
+        }
+        (range.GetText((2 * context::BEFORE_CHARS + 1) as i32).ok()?, moved == -limit, split)
     };
-    if !active() || value.len() > 2 * context::BEFORE_CHARS || !target.same() {
+    if value.len() > 2 * context::BEFORE_CHARS || !valid() {
         return None;
     }
     let value = String::from_utf16(&value).ok()?;
-    context::tail(if clipped { context::after_first_token(&value)? } else { &value })
+    let prefix = if clipped { context::after_first_token(&value)? } else { &value };
+    context::tail(if split { context::strip_trailing_fragment(prefix) } else { prefix })
 }
 
 fn bounded_value(field: &IUIAutomationElement) -> Option<String> {

@@ -48,21 +48,6 @@ impl GeminiError {
         )
     }
 
-    /// Bounded, redacted detail from API failures only.
-    pub fn log_detail(&self) -> Option<String> {
-        let message = match self {
-            Self::InvalidRequest(message)
-            | Self::InvalidKey(message)
-            | Self::PermissionDenied(message)
-            | Self::RateLimited(message)
-            | Self::NotFound(message)
-            | Self::TooLarge(message)
-            | Self::Server { message, .. } => message,
-            _ => return None,
-        };
-        Some(redact_secrets(message).chars().take(200).collect())
-    }
-
     /// Short machine-readable code for history and JSON output.
     pub fn code(&self) -> &'static str {
         match self {
@@ -178,7 +163,7 @@ mod tests {
             matches!(from_http(400, r#"{"error":{"message":"bad","status":"INVALID_ARGUMENT"}}"#), GeminiError::InvalidRequest(m) if m == "bad")
         );
         assert!(!from_http(400, "{}").is_retryable());
-        assert_eq!(from_http(400, "unstructured response").log_detail().as_deref(), Some("HTTP 400"));
+        assert_eq!(from_http(400, "unstructured response"), GeminiError::InvalidRequest("HTTP 400".into()));
     }
 
     #[test]
@@ -188,18 +173,6 @@ mod tests {
         let red = redact_secrets(&text);
         assert!(!red.contains(&key) && !red.contains("abc123"));
         assert!(red.contains("[redacted]") && red.contains("&y=1"));
-    }
-
-    #[test]
-    fn log_detail_redacts_before_truncation_and_excludes_local_errors() {
-        let key = format!("AIza{}", "x".repeat(35));
-        let error = GeminiError::InvalidRequest(format!("{key} key=fixture123 {}", "à".repeat(240)));
-        let detail = error.log_detail().unwrap();
-        assert_eq!(detail.chars().count(), 200);
-        assert!(detail.starts_with("[redacted] key=[redacted]"));
-        assert!(!detail.contains("AIza") && !detail.contains("fixture123"));
-        assert_eq!(GeminiError::Decode("sample transcript".into()).log_detail(), None);
-        assert_eq!(GeminiError::Timeout.log_detail(), None);
     }
 
     proptest! {
