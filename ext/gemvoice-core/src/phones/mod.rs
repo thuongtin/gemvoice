@@ -82,7 +82,8 @@ pub trait PhoneHost: Send + Sync {
 
 impl PhoneHost for &'static Engine {
     fn mac_name(&self) -> String {
-        computer_name()
+        static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        NAME.get_or_init(computer_name).clone()
     }
 
     fn mode(&self) -> String {
