@@ -39,6 +39,18 @@ impl<S, M: Eq + Copy> ClipboardRestore<S, M> {
         }
     }
 
+    /// The board's mark moved after publication without a new owner
+    /// (Windows synthesizes text formats when the clipboard closes): the
+    /// pending restore follows it. A newer generation is left alone.
+    #[cfg(windows)]
+    pub fn remark(&mut self, generation: u64, mark: M) {
+        if self.generation == generation
+            && let Some((expected, _)) = self.pending.as_mut()
+        {
+            *expected = mark;
+        }
+    }
+
     #[cfg(windows)]
     pub fn pending_generation(&self, generation: u64) -> bool {
         self.generation == generation && self.pending.is_some()
@@ -85,6 +97,20 @@ mod tests {
         let c = state.publish(4, 5, Some("third"));
         state.keep(c);
         assert_eq!(state.finish(c, 5), Decision::Superseded);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_mark_moved_by_the_close_still_restores_and_carries_over() {
+        let mut state = ClipboardRestore::new();
+        let a = state.publish(0, 1, Some("user"));
+        state.remark(a, 4);
+        assert!(state.owns(4), "the next paste carries the original over");
+        let b = state.publish(4, 5, Some("transcript"));
+        state.remark(a, 9);
+        assert!(state.owns(5), "an older generation does not move the newer mark");
+        state.remark(b, 8);
+        assert_eq!(state.finish(b, 8), Decision::Restore("user"));
     }
 
     proptest! {

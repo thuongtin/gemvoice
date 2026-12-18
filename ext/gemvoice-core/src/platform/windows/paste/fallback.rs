@@ -299,21 +299,47 @@ fn prepare(
     };
     // Snapshotting can wait on delayed rendering. Recheck before publication.
     if !reversible {
-        return commit_without_restore(
+        let prepared = commit_without_restore(
             slot,
             checked_chord_target,
             || blocked(shortcut),
             || publish().map(|(mark, _)| mark),
         );
+        drop(state);
+        drop(session);
+        return prepared.map(|prepared| match prepared {
+            Prepared::Committed { mark: Some(mark) } => Prepared::Committed { mark: Some(settled_mark(&owner, mark)) },
+            other => other,
+        });
     }
     if checked_foreground()?.pinned {
         return Err(PasteOutcome::NoTarget);
     }
     require_ready(slot)?;
-    let (mark, generation) = publish().ok_or(PasteOutcome::Failed)?;
+    let (written, generation) = publish().ok_or(PasteOutcome::Failed)?;
     drop(state);
     drop(session);
+    // RESTORE is not held while the clipboard opens again: a restore of an
+    // older paste can hold the clipboard and wait for it.
+    let mark = settled_mark(&owner, written);
+    if mark != written {
+        RESTORE.lock().unwrap_or_else(PoisonError::into_inner).remark(generation, mark);
+    }
     Ok(Prepared::Reversible(ReversiblePaste { mark, pending: Pending { owner, generation, delay: Duration::ZERO } }))
+}
+
+/// `CloseClipboard` adds the formats Windows synthesizes from Unicode text
+/// and moves the sequence number on (+3 on Windows 11), so a mark read
+/// inside the publishing session never matches later. Read it again after
+/// the close, in a read-only session (which leaves the number alone), and
+/// only while our owner window still owns the clipboard; otherwise keep the
+/// written mark, so another app's copy still refuses the paste.
+fn settled_mark(owner: &Owner, written: u32) -> u32 {
+    owner
+        .open_for(OpenPhase::Explicit, || false)
+        .and_then(|session| session.owns_clipboard().then(clipboard::sequence))
+        .filter(|mark| *mark != 0)
+        .unwrap_or(written)
 }
 
 fn is_remote(app: &str) -> bool {
