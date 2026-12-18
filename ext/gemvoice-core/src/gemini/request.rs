@@ -82,21 +82,9 @@ pub fn build_body(source: &AudioSource, options: &TranscribeOptions) -> Value {
 /// base64-encoded straight into the final buffer (one allocation of the
 /// exact size) instead of through a `Value` and a second serialization.
 pub fn inline_payload(mime: &str, data: &[u8], options: &TranscribeOptions) -> String {
-    dictation_payload(mime, data, options, None)
-}
-
-pub(super) fn dictation_payload(
-    mime: &str,
-    data: &[u8],
-    options: &TranscribeOptions,
-    instruction: Option<&str>,
-) -> String {
     let head =
         format!(r#"{{"contents":[{{"role":"user","parts":[{{"inlineData":{{"mimeType":{},"data":""#, Value::from(mime));
-    let extra = instruction
-        .map(|text| format!(",\"systemInstruction\":{}", json!({"parts":[{"text":text}]})))
-        .unwrap_or_default();
-    let tail = format!(r#""}}}}]}}],"generationConfig":{}{}}}"#, generation_config(options), extra);
+    let tail = format!(r#""}}}}]}}],"generationConfig":{}}}"#, generation_config(options));
     let mut out = String::with_capacity(head.len() + data.len().div_ceil(3) * 4 + tail.len());
     out.push_str(&head);
     base64::engine::general_purpose::STANDARD.encode_string(data, &mut out);
@@ -134,13 +122,24 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn assert_schema(body: &Value) {
+        let top = body.as_object().unwrap();
+        assert_eq!(top.len(), 2);
+        assert!(body["contents"].is_array());
+        let generation = body["generationConfig"].as_object().unwrap();
+        assert_eq!(generation.len(), 1);
+        let config = generation["audioTranscriptionConfig"].as_object().unwrap();
+        assert!(config.keys().all(|key| {
+            ["customVocabulary", "mode", "languageCodes", "diarization", "wordTimestamp"].contains(&key.as_str())
+        }));
+    }
+
     #[test]
-    fn contextual_audio_keeps_one_request_and_one_part() {
-        let body: Value =
-            serde_json::from_str(&dictation_payload("audio/wav", &[1, 2, 3], &Default::default(), Some("a\n\"b")))
-                .unwrap();
-        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "a\n\"b");
+    fn inline_audio_keeps_one_request_and_one_part() {
+        let body: Value = serde_json::from_str(&inline_payload("audio/wav", &[1, 2, 3], &Default::default())).unwrap();
+        assert_schema(&body);
         assert_eq!(body["contents"].as_array().unwrap().len(), 1);
+        assert_eq!(body["contents"][0]["parts"].as_array().unwrap().len(), 1);
         assert_eq!(body["contents"][0]["parts"][0]["inlineData"]["data"], "AQID");
     }
 
@@ -150,6 +149,7 @@ mod tests {
             &AudioSource::Inline { mime: "audio/wav".into(), data: vec![1, 2, 3] },
             &TranscribeOptions { vocabulary: vec![" Kubernetes ".into(), "kubernetes".into()], ..Default::default() },
         );
+        assert_schema(&body);
         let config = &body["generationConfig"]["audioTranscriptionConfig"];
         assert_eq!(config["customVocabulary"], json!(["Kubernetes"]));
         assert_eq!(body["contents"][0]["parts"][0]["inlineData"]["data"], "AQID");
@@ -167,6 +167,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        assert_schema(&body);
         let config = &body["generationConfig"]["audioTranscriptionConfig"];
         assert_eq!(config["diarization"], true);
         assert_eq!(config["wordTimestamp"], true);
@@ -175,6 +176,7 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig { rng_seed: proptest::test_runner::RngSeed::Fixed(42), ..ProptestConfig::default() })]
         #[test]
         fn inline_payload_is_the_same_json_as_build_body(
             data in proptest::collection::vec(any::<u8>(), 0..2048),
@@ -182,11 +184,13 @@ mod tests {
             terms in proptest::collection::vec(".{0,12}", 0..8),
             langs in proptest::collection::vec("[a-z]{2}", 0..3),
             smart in any::<bool>(),
+            diarize in any::<bool>(),
         ) {
-            let options = TranscribeOptions { mode: Mode::Vocabulary, vocabulary: terms, language_codes: langs, smart };
+            let options = TranscribeOptions { mode: if diarize { Mode::Diarization } else { Mode::Vocabulary }, vocabulary: terms, language_codes: langs, smart };
             let payload = inline_payload(&mime, &data, &options);
             let parsed: Value = serde_json::from_str(&payload).expect("valid JSON");
             let expected = build_body(&AudioSource::Inline { mime, data }, &options);
+            assert_schema(&parsed);
             prop_assert_eq!(parsed, expected);
         }
 

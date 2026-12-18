@@ -17,9 +17,9 @@ use serde_json::json;
 use super::{Command, LiveText, Shared, observation};
 use crate::ax_observe::Context;
 use crate::debug_log;
+use crate::field_terms;
 use crate::gemini::cost::{AUDIO_TOKENS_PER_SECOND, Usage};
 use crate::gemini::live::{LIVE_MODEL, LIVE_PRICING};
-use crate::gemini::prompt;
 use crate::gemini::{GeminiError, Mode, TranscribeOptions};
 use crate::history::Transport;
 use crate::live_pcm::LiveSink;
@@ -51,12 +51,17 @@ pub(super) fn batch(
     let duration = duration_ms(recording.mono.len(), recording.sample_rate);
     let wav = dictation_wav(&recording.mono, recording.sample_rate);
     drop(recording);
-    let (smart, kind) = observation::formatting(shared, &settings, context.app.as_deref());
-    let field = context.field.as_deref().filter(|_| settings.field_context_enabled);
-    let instruction = prompt::instruction(kind, field);
+    let (smart, _kind) = observation::formatting(shared, &settings, context.app.as_deref());
+    let field_terms = context
+        .field
+        .as_deref()
+        .filter(|_| settings.field_context_enabled)
+        .map(field_terms::extract)
+        .unwrap_or_default();
+    let (vocabulary, field_terms_added) = field_terms::merge_vocabulary(shared.active_terms(), field_terms);
     let options = TranscribeOptions {
         mode: Mode::Vocabulary,
-        vocabulary: shared.active_terms(),
+        vocabulary,
         language_codes: settings.language_codes.clone(),
         smart,
     };
@@ -72,16 +77,16 @@ pub(super) fn batch(
                 "wav_bytes": wav.len(),
                 "audio_ms": duration,
                 "vocabulary_terms": options.vocabulary.len(),
+                "field_terms": field_terms_added,
                 "languages": options.language_codes,
                 "smart": options.smart,
             }),
         );
         let started = Instant::now();
-        let transcript = client.dictation("audio/wav", &wav, &options, cancel, instruction.as_deref())?;
+        let transcript = client.transcribe_inline("audio/wav", &wav, &options, cancel)?;
         let latency = started.elapsed().as_millis() as u64;
         let mut outcome = Outcome::new(transcript, Mode::Vocabulary, Some(duration), latency);
         log_corrections(session, outcome.correct(&corrections));
-        prompt::guard(&mut outcome.text)?;
         Ok(outcome)
     })
 }
@@ -115,7 +120,12 @@ pub(super) fn log_result(session: u64, result: &Result<Outcome, GeminiError>) {
 
 /// What the live worker receives: PCM, then the released recording (the
 /// fallback's input) after its last PCM.
-pub(super) type LiveInput = Input<Box<Recording>>;
+pub(super) type LiveInput = Input<Box<Released>>;
+
+pub(super) struct Released {
+    recording: Recording,
+    context: Option<observation::Pending>,
+}
 
 /// The runner's end of a live worker. Dropping it without
 /// [`LiveHandle::finish`] (cancel, fault, silence) ends the worker.
@@ -150,8 +160,8 @@ impl LiveHandle {
         Some((LiveHandle { input }, sink))
     }
 
-    pub(super) fn finish(self, recording: Recording) {
-        let _ = self.input.send(Input::End(Box::new(recording)));
+    pub(super) fn finish(self, recording: Recording, context: Option<observation::Pending>) {
+        let _ = self.input.send(Input::End(Box::new(Released { recording, context })));
     }
 }
 
@@ -159,7 +169,7 @@ pub(super) struct Worker {
     session: u64,
     shared: Arc<Shared>,
     cancel: Arc<AtomicBool>,
-    stream: LiveStream<Box<Recording>>,
+    stream: LiveStream<Box<Released>>,
     pending: Option<observation::Pending>,
     context: Context,
 }
@@ -179,14 +189,11 @@ impl Worker {
 
     pub(super) fn run(&mut self) -> Result<Outcome, GeminiError> {
         let reason = match self.live() {
-            Ok(mut outcome) => {
-                prompt::guard(&mut outcome.text)?;
-                return Ok(outcome);
-            }
+            Ok(outcome) => return Ok(outcome),
             Err(Stop::Cancelled) => return Err(GeminiError::Cancelled),
             Err(Stop::Fallback(reason)) => reason,
         };
-        let recording = self.stream.wait_end(&self.cancel).ok_or(GeminiError::Cancelled)?;
+        let released = self.stream.wait_end(&self.cancel).ok_or(GeminiError::Cancelled)?;
         debug_log::event(
             "live.fallback",
             json!({
@@ -198,10 +205,15 @@ impl Worker {
         );
         if let Some(pending) = self.pending.take() {
             let context = pending.resolve();
-            self.context.field = context.field;
             self.context.app = self.context.app.take().or(context.app);
         }
-        batch(&self.shared, self.session, *recording, &self.cancel, &self.context)
+        if let Some(pending) = released.context {
+            let context = pending.resolve();
+            if self.context.app.is_some() && self.context.app == context.app {
+                self.context.field = context.field;
+            }
+        }
+        batch(&self.shared, self.session, released.recording, &self.cancel, &self.context)
     }
 
     fn live(&mut self) -> Result<Outcome, Stop> {
@@ -220,18 +232,16 @@ impl Worker {
             return Err(Stop::Cancelled);
         }
         // Setup precedes the speech gate. Only an accepted recording can reach
-        // batch fallback with a field reference; never pass it to Live.
-        let (smart, category) =
+        // batch fallback with field vocabulary; never pass it to Live.
+        let (smart, _category) =
             observation::formatting(&self.shared, &self.shared.settings(), self.context.app.as_deref());
         let (session, shared) = (self.session, self.shared.clone());
-        let done = crate::gemini::live::with_setup(category, || {
-            self.stream.run(&client, &terms, smart, &self.cancel, |transcript| {
-                let text = LiveText { text: transcript.display(), committed_chars: transcript.committed_chars() };
-                shared.set_live_text(session, text);
-            })
+        let done = self.stream.run(&client, &terms, smart, &self.cancel, |transcript| {
+            let text = LiveText { text: transcript.display(), committed_chars: transcript.committed_chars() };
+            shared.set_live_text(session, text);
         })?;
         // The final arrives only after the end, which carries the recording.
-        let recording = self.stream.wait_end(&self.cancel).ok_or(Stop::Cancelled)?;
+        let recording = self.stream.wait_end(&self.cancel).ok_or(Stop::Cancelled)?.recording;
         let duration = duration_ms(recording.mono.len(), recording.sample_rate);
         drop(recording);
         let text = done.transcript.committed();

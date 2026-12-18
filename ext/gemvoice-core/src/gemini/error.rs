@@ -48,6 +48,21 @@ impl GeminiError {
         )
     }
 
+    /// Bounded, redacted detail from API failures only.
+    pub fn log_detail(&self) -> Option<String> {
+        let message = match self {
+            Self::InvalidRequest(message)
+            | Self::InvalidKey(message)
+            | Self::PermissionDenied(message)
+            | Self::RateLimited(message)
+            | Self::NotFound(message)
+            | Self::TooLarge(message)
+            | Self::Server { message, .. } => message,
+            _ => return None,
+        };
+        Some(redact_secrets(message).chars().take(200).collect())
+    }
+
     /// Short machine-readable code for history and JSON output.
     pub fn code(&self) -> &'static str {
         match self {
@@ -96,8 +111,8 @@ pub fn from_http(status: u16, body: &str) -> GeminiError {
         .unwrap_or_default()
         .to_owned();
     let message = {
-        let raw = if parsed.message.is_empty() { body.trim() } else { parsed.message.as_str() };
-        let short: String = redact_secrets(raw).chars().take(300).collect();
+        // Unstructured error bodies may be arbitrary content from a proxy.
+        let short: String = redact_secrets(&parsed.message).chars().take(300).collect();
         if short.is_empty() { format!("HTTP {status}") } else { short }
     };
     if reason == "API_KEY_INVALID" || status == 401 {
@@ -163,6 +178,7 @@ mod tests {
             matches!(from_http(400, r#"{"error":{"message":"bad","status":"INVALID_ARGUMENT"}}"#), GeminiError::InvalidRequest(m) if m == "bad")
         );
         assert!(!from_http(400, "{}").is_retryable());
+        assert_eq!(from_http(400, "unstructured response").log_detail().as_deref(), Some("HTTP 400"));
     }
 
     #[test]
@@ -172,6 +188,18 @@ mod tests {
         let red = redact_secrets(&text);
         assert!(!red.contains(&key) && !red.contains("abc123"));
         assert!(red.contains("[redacted]") && red.contains("&y=1"));
+    }
+
+    #[test]
+    fn log_detail_redacts_before_truncation_and_excludes_local_errors() {
+        let key = format!("AIza{}", "x".repeat(35));
+        let error = GeminiError::InvalidRequest(format!("{key} key=fixture123 {}", "à".repeat(240)));
+        let detail = error.log_detail().unwrap();
+        assert_eq!(detail.chars().count(), 200);
+        assert!(detail.starts_with("[redacted] key=[redacted]"));
+        assert!(!detail.contains("AIza") && !detail.contains("fixture123"));
+        assert_eq!(GeminiError::Decode("sample transcript".into()).log_detail(), None);
+        assert_eq!(GeminiError::Timeout.log_detail(), None);
     }
 
     proptest! {

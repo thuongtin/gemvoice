@@ -178,18 +178,20 @@ pub(super) fn context(pid: u32, active: &impl Fn() -> bool) -> Option<String> {
     let range = selection(&target.field)?;
     // SAFETY: collapse onto the selection start, then extend only backwards.
     // Never guess the caret from a ValuePattern or include text after it.
-    let value = unsafe {
+    let (value, clipped) = unsafe {
         range.MoveEndpointByRange(END, &range, START).ok()?;
-        range.MoveEndpointByUnit(START, TextUnit_Character, -(context::BEFORE_CHARS as i32)).ok()?;
+        let limit = context::BEFORE_CHARS as i32;
+        let moved = range.MoveEndpointByUnit(START, TextUnit_Character, -limit).ok()?;
         if !active() || !target.same() || !active() {
             return None;
         }
-        range.GetText((2 * context::BEFORE_CHARS + 1) as i32).ok()?
+        (range.GetText((2 * context::BEFORE_CHARS + 1) as i32).ok()?, moved == -limit)
     };
     if !active() || value.len() > 2 * context::BEFORE_CHARS || !target.same() {
         return None;
     }
-    context::before_caret(&String::from_utf16(&value).ok()?, value.len())
+    let value = String::from_utf16(&value).ok()?;
+    context::tail(if clipped { context::after_first_token(&value)? } else { &value })
 }
 
 fn bounded_value(field: &IUIAutomationElement) -> Option<String> {

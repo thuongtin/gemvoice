@@ -1,4 +1,4 @@
-//! Only a fixed category hint leaves this process, never the app identifier.
+//! App categories select local formatting rules. No app identifier is sent.
 use serde::{Deserialize, Serialize};
 
 pub const MAX_RULES: usize = 50;
@@ -51,6 +51,10 @@ impl AppCategory {
             | "whatsapp.exe"
             | "teams.exe"
             | "ms-teams.exe"
+            | "com.vng.zalo"
+            | "io.github.toanbku.fmess"
+            | "com.facebook.archon"
+            | "com.facebook.archon.developerid"
             | "zalo.exe" => Self::Chat,
             "com.microsoft.vscode"
             | "com.microsoft.vscodeinsiders"
@@ -61,6 +65,9 @@ impl AppCategory {
             | "com.todesktop.230313mzl4w4u92"
             | "dev.zed.zed"
             | "com.sublimetext.4"
+            | "com.stablyai.orca"
+            | "com.mitchellh.ghostty"
+            | "dev.warp.warp-stable"
             | "code.exe"
             | "code - insiders.exe"
             | "cursor.exe"
@@ -75,6 +82,7 @@ impl AppCategory {
             | "com.microsoft.word"
             | "notion.id"
             | "md.obsidian"
+            | "net.shinyfrog.bear"
             | "winword.exe"
             | "notepad.exe"
             | "notion.exe"
@@ -177,6 +185,23 @@ mod tests {
         assert_eq!(resolve(Some("outlook.exe"), &[], true).1, Some(AppCategory::Email));
         assert_eq!(resolve(Some("SLACK.exe"), &[], true).1, Some(AppCategory::Chat));
         assert_eq!(resolve(Some("com.apple.Notes"), &[], true).1, Some(AppCategory::Docs));
+    }
+
+    #[test]
+    fn categorizes_common_desktop_apps() {
+        for (category, ids) in [
+            (
+                AppCategory::Chat,
+                &["com.vng.zalo", "io.github.toanbku.fmess", "com.facebook.archon", "com.facebook.archon.developerid"]
+                    [..],
+            ),
+            (AppCategory::Code, &["com.stablyai.orca", "com.mitchellh.ghostty", "dev.warp.warp-stable"]),
+            (AppCategory::Docs, &["net.shinyfrog.bear"]),
+        ] {
+            for id in ids {
+                assert_eq!(AppCategory::classify(id), Some(category));
+            }
+        }
     }
 
     #[test]

@@ -136,8 +136,9 @@ fn start_with_context(base: String, final_timeout: Duration, context: Context) -
     let (input, rx) = mpsc::channel();
     let mut worker = Worker::new(SESSION, shared.clone(), cancel.clone(), rx);
     if context.app.is_some() {
-        lock(&shared.data).settings.smart_rules =
-            vec![crate::app_context::Rule { target: "category:code".into(), enabled: true }];
+        let mut data = lock(&shared.data);
+        data.settings.smart_rules = vec![crate::app_context::Rule { target: "category:code".into(), enabled: true }];
+        data.vocabulary.add("GemVoice", crate::vocab::VocabSource::Manual, 0).unwrap();
     }
     worker.pending = Some(observation::Pending::ready(context));
     worker.stream.final_timeout = final_timeout;
@@ -147,13 +148,19 @@ fn start_with_context(base: String, final_timeout: Duration, context: Context) -
 
 /// 2.5 s of a quiet ramp, sent as PCM in uneven pieces, then released.
 fn speak(run: &Run) -> Vec<i16> {
+    speak_with_context(run, None)
+}
+
+fn speak_with_context(run: &Run, context: Option<Context>) -> Vec<i16> {
     let pcm: Vec<i16> = (0..40_000).map(|i| (i % 2000) as i16).collect();
     for piece in pcm.chunks(1234) {
         run.input.send(Input::Pcm(piece.to_vec())).unwrap();
     }
     let mono = pcm.iter().map(|&s| f32::from(s) / 32768.0).collect();
     let recording = Recording { mono, sample_rate: 16_000, channels: 1, device: "Fixture".into(), dropped_chunks: 0 };
-    run.input.send(Input::End(Box::new(recording))).unwrap();
+    run.input
+        .send(Input::End(Box::new(Released { recording, context: context.map(observation::Pending::ready) })))
+        .unwrap();
     pcm
 }
 
@@ -195,7 +202,7 @@ fn falls_back(script: Script, final_timeout: Duration) {
 }
 
 #[test]
-fn live_uses_category_and_accepted_batch_fallback_keeps_field() {
+fn live_has_no_field_terms_and_accepted_batch_fallback_sends_only_hints() {
     let (sent, received) = mpsc::channel();
     let (base, server) = serve(
         Box::new(move |ws| {
@@ -206,24 +213,28 @@ fn live_uses_category_and_accepted_batch_fallback_keeps_field() {
         }),
         Some("This is the sentence I have already dictated."),
     );
-    let context =
-        Context { app: Some("code.exe".into()), field: Some("This is the sentence I have already dictated.".into()) };
-    let run = start_with_context(base, FINAL_TIMEOUT, context);
-    speak(&run);
+    let raw = "This is the sentence about runner.rs and Mac Studio.";
+    let run = start_with_context(base, FINAL_TIMEOUT, Context { app: Some("code.exe".into()), field: None });
+    let frame = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    speak_with_context(&run, Some(Context { app: Some("code.exe".into()), field: Some(raw.into()) }));
     let result = run.worker.join().unwrap().unwrap();
     assert_eq!(result.transport, Transport::Batch);
     let batch = server.join().unwrap().payload.unwrap();
-    let frame = received.recv().unwrap();
     let live = &frame["setup"];
     assert_eq!(live["inputAudioTranscription"]["mode"], "SMART");
     assert_eq!(batch["generationConfig"]["audioTranscriptionConfig"]["mode"], "SMART");
     assert_eq!(result.text, "This is the sentence I have already dictated.");
-    let reference = batch["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
-    assert!(reference.contains("<field_text>This is the sentence I have already dictated.</field_text>"));
-    assert!(reference.contains("identifiers") && !reference.contains("code.exe"));
-    let instruction = live["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
-    assert!(!instruction.contains("field_text") && !instruction.contains("already dictated"));
-    assert!(instruction.contains("identifiers") && !instruction.contains("code.exe"));
+    assert_eq!(
+        batch["generationConfig"]["audioTranscriptionConfig"]["customVocabulary"],
+        json!(["GemVoice", "Mac Studio", "runner.rs"])
+    );
+    assert_eq!(live["inputAudioTranscription"]["customVocabulary"], json!(["GemVoice"]));
+    for payload in [frame, batch] {
+        let wire = payload.to_string();
+        assert!(!wire.contains("systemInstruction"));
+        assert!(!wire.contains(raw));
+        assert!(!wire.contains("code.exe"));
+    }
 }
 
 #[test]
@@ -302,7 +313,16 @@ fn silence_sends_neither_field_text_nor_audio() {
         };
         let setup = ws.read().unwrap();
         clean(&setup);
-        assert!(setup.to_text().unwrap().contains("identifiers"));
+        let frame: Value = serde_json::from_str(setup.to_text().unwrap()).unwrap();
+        assert_eq!(
+            frame,
+            json!({
+                "setup": {
+                    "model": format!("models/{LIVE_MODEL}"),
+                    "inputAudioTranscription": {"mode": "SMART", "customVocabulary": ["GemVoice"]}
+                }
+            })
+        );
         send(ws, json!({ "setupComplete": {} }));
         tx.send(()).unwrap();
         let mut frames = Vec::new();
