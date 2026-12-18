@@ -20,6 +20,8 @@ pub mod live_pcm;
 pub mod live_stream;
 pub mod pe_imports;
 #[cfg(any(target_os = "macos", windows))]
+pub mod phones;
+#[cfg(any(target_os = "macos", windows))]
 pub mod platform;
 pub mod settings;
 pub mod sounds_like;

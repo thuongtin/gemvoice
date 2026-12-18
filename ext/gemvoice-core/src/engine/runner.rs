@@ -19,7 +19,7 @@ use crate::dictation::{Action, action_for, escape_cancels};
 use crate::gemini::GeminiError;
 use crate::history::EntryKind;
 use crate::hotkey::{Capture, CaptureStep, HotkeyEvent, KEY_ESCAPE, KeyInput, Matcher};
-use crate::platform::audio::{MAX_RECORDING_SECS, Open, Opened, Recorder, Recording};
+use crate::platform::audio::{MAX_RECORDING_SECS, Open, Opened, Recorder, Recording, RemoteMic};
 use crate::platform::ducking::{Ducker, Journal};
 use crate::platform::paste::{self, PasteOutcome};
 use crate::settings::{DictationMode, HotkeyMode, PasteMethod, Settings};
@@ -68,6 +68,8 @@ pub(super) struct Runner {
     /// The live dictation worker of the current recording.
     live: Option<LiveHandle>,
     context: Option<Pending>,
+    /// The phone's audio for the dictation about to start.
+    phone_mic: Option<RemoteMic>,
 }
 
 /// What a recording blocked by the Windows microphone privacy switches says.
@@ -103,6 +105,7 @@ impl Runner {
             microphone,
             live: None,
             context: None,
+            phone_mic: None,
         }
     }
 
@@ -194,8 +197,31 @@ impl Runner {
                 }
                 self.publish();
             }
-            Command::Shutdown => {}
+            Command::PhoneStart(mic, reply) => {
+                let _ = reply.send(self.phone_start(mic));
+            }
+            Command::PhoneStop(session) if self.is_phone(session) => self.stop(),
+            Command::PhoneCancel(session) if self.is_phone(session) => self.cancel(),
+            Command::PhoneStop(_) | Command::PhoneCancel(_) | Command::Shutdown => {}
         }
+    }
+
+    /// Starts a dictation fed by a phone; its session when it started.
+    fn phone_start(&mut self, mic: RemoteMic) -> Option<u64> {
+        if !matches!(self.machine.phase(), Phase::Idle | Phase::Error) {
+            return None;
+        }
+        self.phone_mic = Some(mic);
+        self.start(Instant::now());
+        // Unused when the start was refused.
+        self.phone_mic = None;
+        (self.machine.phase() == Phase::Recording).then(|| self.machine.session())
+    }
+
+    /// Whether `session` is the current dictation and a phone started it.
+    fn is_phone(&self, session: u64) -> bool {
+        self.machine.session() == session
+            && super::lock(&self.shared.view).phone.as_ref().is_some_and(|p| p.session == session)
     }
 
     fn save_settings(&mut self, edit: Edit) -> Result<Settings, String> {
@@ -373,6 +399,7 @@ impl Runner {
                 device: self.shared.settings().microphone,
                 collect: false,
                 live: None,
+                remote: None,
                 monitor_lost: Some(Box::new(move || {
                     let _ = lost_tx.send(Command::MonitorFailed(lost_token, "The microphone stopped working".into()));
                 })),
@@ -424,6 +451,8 @@ impl Runner {
         let session = self.machine.session();
         let (pending, reader) = Pending::channel();
         self.context = None;
+        let remote = self.phone_mic.take();
+        let phone = remote.is_some().then_some(super::remote::PhoneSession { session, result: None });
         // The live socket connects on its own thread, never on this path.
         let (live, sink) = match settings.dictation_mode {
             DictationMode::Live => {
@@ -449,6 +478,7 @@ impl Runner {
             v.live = live_hud;
             v.live_text = LiveText::default();
             v.words_revision += 1;
+            v.phone = phone;
         });
         let published = at.elapsed();
         let tx = self.tx.clone();
@@ -459,6 +489,7 @@ impl Runner {
             device: settings.microphone,
             collect: true,
             live: sink,
+            remote,
             monitor_lost: None,
             requested: at,
             cancelled: self.cancel.clone(),
@@ -648,13 +679,16 @@ impl Runner {
             self.fault("history_not_accepted", error);
             return;
         }
+        let text = outcome.text;
         self.publish_with(|view| {
             if let Some(error) = history_error {
                 view.message = Some(error);
             }
+            if let Some(phone) = view.phone.as_mut().filter(|p| p.session == session) {
+                phone.result = Some(text.clone());
+            }
         });
         let tx = self.tx.clone();
-        let text = outcome.text;
         let observer = self.shared.clone();
         #[cfg(target_os = "macos")]
         let cancel = self.cancel.clone();
