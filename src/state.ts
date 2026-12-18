@@ -64,6 +64,12 @@ export const status = computed((): Status => {
 /** The engine's change counter, independent of the 50 ms meter. */
 export const version = computed(() => snapshot().version);
 
+/** Only read edit suggestions on engine changes, not on every HUD meter tick. */
+export const suggestions = computed(() => {
+  version();
+  return GemVoice.suggestions();
+});
+
 /** The pages of the sidebar. */
 export type Page = "home" | "history" | "vocabulary" | "file" | "settings";
 

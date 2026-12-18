@@ -27,6 +27,7 @@ type Script = Box<dyn FnOnce(&mut WebSocket<TcpStream>) -> Vec<i16> + Send>;
 struct Seen {
     pcm: Vec<i16>,
     batch: bool,
+    payload: Option<Value>,
 }
 
 /// Serves one live session with `script`, then (when `batch` is set) one
@@ -44,13 +45,13 @@ fn serve(script: Script, batch: Option<&'static str>) -> (String, JoinHandle<See
         };
         let mut ws = tungstenite::accept_hdr(stream, check).unwrap();
         let pcm = script(&mut ws);
-        let batch = batch.map(|text| answer_batch(&listener, text)).is_some();
-        Seen { pcm, batch }
+        let payload = batch.map(|text| answer_batch(&listener, text));
+        Seen { pcm, batch: payload.is_some(), payload }
     });
     (base, handle)
 }
 
-fn answer_batch(listener: &TcpListener, text: &str) {
+fn answer_batch(listener: &TcpListener, text: &str) -> Value {
     let (stream, _) = listener.accept().unwrap();
     let mut reader = BufReader::new(stream);
     let mut length = 0;
@@ -67,11 +68,13 @@ fn answer_batch(listener: &TcpListener, text: &str) {
             length = value.trim().parse().unwrap();
         }
     }
-    reader.read_exact(&mut vec![0; length]).unwrap();
+    let mut data = vec![0; length];
+    reader.read_exact(&mut data).unwrap();
     let body =
         json!({ "candidates": [{ "content": { "parts": [{ "text": text }] }, "finishReason": "STOP" }] }).to_string();
     let response = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
     reader.get_mut().write_all(response.as_bytes()).unwrap();
+    serde_json::from_slice(&data).unwrap()
 }
 
 fn send(ws: &mut WebSocket<TcpStream>, value: Value) {
@@ -115,6 +118,10 @@ struct Run {
 const SESSION: u64 = 7;
 
 fn start(base: String, final_timeout: Duration) -> Run {
+    start_with_context(base, final_timeout, Context::default())
+}
+
+fn start_with_context(base: String, final_timeout: Duration, context: Context) -> Run {
     let (recorder, _audio) = Recorder::deferred();
     let shared = crate::engine::test_shared(&recorder);
     let client = Client::new("test-key", ClientConfig { base_url: base, ..ClientConfig::default() }).unwrap();
@@ -128,6 +135,11 @@ fn start(base: String, final_timeout: Duration) -> Run {
     let cancel = Arc::new(AtomicBool::new(false));
     let (input, rx) = mpsc::channel();
     let mut worker = Worker::new(SESSION, shared.clone(), cancel.clone(), rx);
+    if context.app.is_some() {
+        lock(&shared.data).settings.smart_rules =
+            vec![crate::app_context::Rule { target: "category:code".into(), enabled: true }];
+    }
+    worker.pending = Some(observation::Pending::ready(context));
     worker.stream.final_timeout = final_timeout;
     let worker = std::thread::spawn(move || worker.run());
     Run { shared, cancel, input, worker }
@@ -180,6 +192,38 @@ fn falls_back(script: Script, final_timeout: Duration) {
     assert!(server.join().unwrap().batch);
     assert_eq!(outcome.text, "from batch");
     assert_eq!(outcome.transport, Transport::Batch);
+}
+
+#[test]
+fn live_uses_category_and_accepted_batch_fallback_keeps_field() {
+    let (sent, received) = mpsc::channel();
+    let (base, server) = serve(
+        Box::new(move |ws| {
+            let setup: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            sent.send(setup).unwrap();
+            send(ws, json!({"error":{"code":500,"message":"fixture"}}));
+            linger(ws)
+        }),
+        Some("This is the sentence I have already dictated."),
+    );
+    let context =
+        Context { app: Some("code.exe".into()), field: Some("This is the sentence I have already dictated.".into()) };
+    let run = start_with_context(base, FINAL_TIMEOUT, context);
+    speak(&run);
+    let result = run.worker.join().unwrap().unwrap();
+    assert_eq!(result.transport, Transport::Batch);
+    let batch = server.join().unwrap().payload.unwrap();
+    let frame = received.recv().unwrap();
+    let live = &frame["setup"];
+    assert_eq!(live["inputAudioTranscription"]["mode"], "SMART");
+    assert_eq!(batch["generationConfig"]["audioTranscriptionConfig"]["mode"], "SMART");
+    assert_eq!(result.text, "This is the sentence I have already dictated.");
+    let reference = batch["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+    assert!(reference.contains("<field_text>This is the sentence I have already dictated.</field_text>"));
+    assert!(reference.contains("identifiers") && !reference.contains("code.exe"));
+    let instruction = live["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+    assert!(!instruction.contains("field_text") && !instruction.contains("already dictated"));
+    assert!(instruction.contains("identifiers") && !instruction.contains("code.exe"));
 }
 
 #[test]
@@ -248,14 +292,22 @@ fn cancel_closes_the_socket_without_a_result_or_batch() {
 }
 
 #[test]
-fn silence_is_never_sent() {
+fn silence_sends_neither_field_text_nor_audio() {
     let (tx, rx) = mpsc::channel();
     let script: Script = Box::new(move |ws| {
-        let _ = ws.read();
+        let clean = |message: &Message| {
+            for marker in [b"field_text".as_slice(), b"private-fixture-phrase"] {
+                assert!(!message.clone().into_data().windows(marker.len()).any(|bytes| bytes == marker));
+            }
+        };
+        let setup = ws.read().unwrap();
+        clean(&setup);
+        assert!(setup.to_text().unwrap().contains("identifiers"));
         send(ws, json!({ "setupComplete": {} }));
         tx.send(()).unwrap();
         let mut frames = Vec::new();
         while let Ok(message) = ws.read() {
+            clean(&message);
             if let Ok(text) = message.to_text() {
                 frames.extend(text.contains("realtimeInput").then_some(0));
             }
@@ -263,8 +315,12 @@ fn silence_is_never_sent() {
         frames
     });
     let (base, server) = serve(script, None);
-    let run = start(base, FINAL_TIMEOUT);
-    rx.recv().unwrap();
+    let run = start_with_context(
+        base,
+        FINAL_TIMEOUT,
+        Context { app: Some("code.exe".into()), field: Some("private-fixture-phrase".into()) },
+    );
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
     // Two seconds of a microphone in a quiet room, then the gate rejects it.
     for piece in vec![3i16; 32_000].chunks(1600) {
         run.input.send(Input::Pcm(piece.to_vec())).unwrap();

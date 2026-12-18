@@ -351,6 +351,18 @@ impl From<ImportSummary> for ImportReport {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct SmartRule {
+    pub target: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Default, PartialEq, JsObject)]
+pub struct Suggestion {
+    pub from: String,
+    pub to: String,
+}
+
 /// Editable settings. The hotkey itself changes through capture.
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 pub struct Prefs {
@@ -372,6 +384,9 @@ pub struct Prefs {
     pub launch_at_login: bool,
     /// Ask Gemini for punctuation and formatting.
     pub smart_formatting: bool,
+    pub field_context_enabled: bool,
+    pub auto_learn_vocabulary: bool,
+    pub smart_rules: Vec<SmartRule>,
     /// BCP-47 language hints (`vi-VN`, `en-US`).
     pub language_codes: Vec<String>,
     /// Recordings quieter than this (dBFS) are not sent.
@@ -408,6 +423,13 @@ impl From<&Settings> for Prefs {
             duck_percent: u32::from(s.duck_percent),
             launch_at_login: s.launch_at_login,
             smart_formatting: s.smart_formatting,
+            field_context_enabled: s.field_context_enabled,
+            auto_learn_vocabulary: s.auto_learn_vocabulary,
+            smart_rules: s
+                .smart_rules
+                .iter()
+                .map(|r| SmartRule { target: r.target.clone(), enabled: r.enabled })
+                .collect(),
             language_codes: s.language_codes.clone(),
             silence_threshold_dbfs: s.silence_threshold_dbfs,
             hud_position: s.hud_position.as_str().into(),
@@ -442,6 +464,13 @@ impl Prefs {
             duck_percent: u8::try_from(self.duck_percent.min(100)).unwrap_or(100),
             launch_at_login: self.launch_at_login,
             smart_formatting: self.smart_formatting,
+            field_context_enabled: self.field_context_enabled,
+            auto_learn_vocabulary: self.auto_learn_vocabulary,
+            smart_rules: self
+                .smart_rules
+                .into_iter()
+                .map(|r| gemvoice_core::app_context::Rule { target: r.target, enabled: r.enabled })
+                .collect(),
             language_codes: self.language_codes,
             silence_threshold_dbfs: self.silence_threshold_dbfs,
             hud_position: HudPosition::parse(&self.hud_position)
@@ -524,6 +553,20 @@ mod tests {
         assert_eq!(meter_level(-90.0), 0.0);
         assert_eq!(meter_level(-30.0), 0.5);
         assert_eq!(meter_level(3.0), 1.0);
+    }
+
+    #[test]
+    fn contextual_prefs_round_trip() {
+        let mut out = Settings::default();
+        let mut prefs = Prefs::from(&out);
+        assert!(prefs.field_context_enabled && prefs.auto_learn_vocabulary);
+        prefs.field_context_enabled = false;
+        prefs.auto_learn_vocabulary = false;
+        prefs.smart_rules.push(SmartRule { target: "Code.EXE".into(), enabled: true });
+        prefs.into_values().unwrap().apply(&mut out);
+        let saved = Prefs::from(&out.normalized());
+        assert!(!saved.field_context_enabled && !saved.auto_learn_vocabulary);
+        assert_eq!(saved.smart_rules[0].target, "code.exe");
     }
 
     #[test]

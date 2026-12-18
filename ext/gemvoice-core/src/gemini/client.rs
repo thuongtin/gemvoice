@@ -265,8 +265,19 @@ impl Client {
         options: &TranscribeOptions,
         cancel: &AtomicBool,
     ) -> Result<Transcript, GeminiError> {
+        self.dictation(mime, data, options, cancel, None)
+    }
+
+    pub(crate) fn dictation(
+        &self,
+        mime: &str,
+        data: &[u8],
+        options: &TranscribeOptions,
+        cancel: &AtomicBool,
+        instruction: Option<&str>,
+    ) -> Result<Transcript, GeminiError> {
         let timeout = inline_timeout(data.len(), self.config.request_timeout);
-        self.generate_payload(inline_payload(mime, data, options), timeout, cancel)
+        self.generate_payload(super::request::dictation_payload(mime, data, options, instruction), timeout, cancel)
     }
 
     /// Transcribes a file: inline when small, through the Files API when

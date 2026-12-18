@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use super::observation::Pending;
 use super::transcriber::{self, LiveHandle};
 use super::{Command, LiveText, Shared, diag, preferences::Edit};
 use crate::debug_log;
@@ -66,6 +67,7 @@ pub(super) struct Runner {
     microphone: Option<String>,
     /// The live dictation worker of the current recording.
     live: Option<LiveHandle>,
+    context: Option<Pending>,
 }
 
 /// What a recording blocked by the Windows microphone privacy switches says.
@@ -100,6 +102,7 @@ impl Runner {
             monitor: false,
             microphone,
             live: None,
+            context: None,
         }
     }
 
@@ -123,6 +126,7 @@ impl Runner {
         }
         self.cancel.store(true, Ordering::Release);
         self.monitor_cancel.store(true, Ordering::Release);
+        self.shared.observation.stop(true);
         self.duck.end();
         self.recorder.discard();
     }
@@ -211,6 +215,9 @@ impl Runner {
             if self.monitor && self.machine.phase() != Phase::Recording {
                 self.apply_monitor();
             }
+        }
+        if !settings.auto_learn_vocabulary {
+            self.shared.observation.stop(true);
         }
         debug_log::set_enabled(settings.debug_logging);
         debug_log::event("settings.changed", diag::settings_summary(&settings));
@@ -385,6 +392,7 @@ impl Runner {
 
     fn back_to_idle(&mut self, message: Option<&str>) {
         self.started = None;
+        self.context = None;
         self.opening = None;
         self.publish_with(|v| {
             v.error = None;
@@ -396,6 +404,14 @@ impl Runner {
     }
 
     fn start(&mut self, at: Instant) {
+        self.start_with_context(at, super::observation::Reader::start);
+    }
+
+    fn start_with_context(
+        &mut self,
+        at: Instant,
+        dispatch: impl FnOnce(super::observation::Reader, bool, Arc<AtomicBool>),
+    ) {
         if self.machine.apply(Event::Start).is_err() {
             return;
         }
@@ -406,12 +422,17 @@ impl Runner {
         self.cancel = Arc::new(AtomicBool::new(false));
         let settings = self.shared.settings();
         let session = self.machine.session();
+        let (pending, reader) = Pending::channel();
+        self.context = None;
         // The live socket connects on its own thread, never on this path.
         let (live, sink) = match settings.dictation_mode {
             DictationMode::Live => {
-                LiveHandle::spawn(session, self.shared.clone(), self.tx.clone(), self.cancel.clone()).unzip()
+                LiveHandle::spawn(session, self.shared.clone(), self.tx.clone(), self.cancel.clone(), pending).unzip()
             }
-            DictationMode::Batch => (None, None),
+            DictationMode::Batch => {
+                self.context = Some(pending);
+                (None, None)
+            }
         };
         let live_hud = live.is_some();
         self.live = live;
@@ -460,6 +481,9 @@ impl Runner {
                 let _ = tx.send(Command::Opened { session, result });
             }),
         });
+        // AX/UIA work is dispatched only after the HUD edge and recorder open.
+        self.shared.observation.stop(false);
+        dispatch(reader, settings.field_context_enabled, self.cancel.clone());
         debug_log::event("dictation.opening", json!({"session":session, "publish_us":published.as_micros()}));
     }
 
@@ -565,8 +589,17 @@ impl Runner {
         let cancel = self.cancel.clone();
         let tx = self.tx.clone();
         let shared = self.shared.clone();
+        let context = self.context.take();
         let spawned = std::thread::Builder::new().name("gemvoice-transcribe".into()).spawn(move || {
-            let result = transcriber::guard(|| transcriber::batch(&shared, session, recording, &cancel));
+            let result = transcriber::guard(|| {
+                transcriber::batch(
+                    &shared,
+                    session,
+                    recording,
+                    &cancel,
+                    &context.map(Pending::resolve).unwrap_or_default(),
+                )
+            });
             transcriber::log_result(session, &result);
             let _ = tx.send(Command::Transcribed { session, result: Box::new(result) });
         });
@@ -613,11 +646,15 @@ impl Runner {
         });
         let tx = self.tx.clone();
         let text = outcome.text;
+        let observer = self.shared.clone();
         #[cfg(target_os = "macos")]
         let cancel = self.cancel.clone();
         let spawned = std::thread::Builder::new().name("gemvoice-paste".into()).spawn(move || {
             let sent = std::cell::Cell::new(false);
             let done = |outcome| {
+                if matches!(outcome, PasteOutcome::Pasted) && settings.auto_learn_vocabulary {
+                    observer.watch_paste(&text);
+                }
                 sent.set(true);
                 let _ = tx.send(Command::Pasted { session, outcome });
             };
@@ -741,6 +778,7 @@ impl Runner {
         );
         self.cancel.store(true, Ordering::Release);
         self.live = None;
+        self.context = None;
         #[cfg(windows)]
         paste::disarm();
         if self.machine.phase() == Phase::Recording {

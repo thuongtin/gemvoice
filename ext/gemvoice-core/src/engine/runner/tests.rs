@@ -73,6 +73,25 @@ fn down(code: u16) -> KeyInput {
 const UP: KeyInput = KeyInput::Up { code: KEY_F18, modifiers: Modifiers::NONE };
 
 #[test]
+fn context_is_dispatched_after_hud_wake_and_mic_open() {
+    let mut f = Fixture::new();
+    let (tx, rx) = mpsc::channel();
+    f.runner.start_with_context(Instant::now(), |reader, enabled, _| {
+        assert!(enabled);
+        f.wakes.try_recv().unwrap();
+        let request = (f.audio)().expect("mic was queued before dispatch");
+        assert!(request.collect);
+        tx.send((reader, request)).unwrap();
+    });
+    let (_blocked, request) = rx.try_recv().unwrap();
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.deliver(request, true);
+    assert!(f.view().recording_started.is_some());
+    f.key(down(KEY_ESCAPE));
+    assert!(f.runner.context.is_none());
+}
+
+#[test]
 fn first_wake_precedes_preflight_and_audio_clock() {
     let mut f = Fixture::new();
     let request = f.press();

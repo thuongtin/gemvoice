@@ -3,7 +3,7 @@
 import { computed, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { GemVoice, type Term } from "gemvoice-native";
 import { parseSpellings } from "./format";
-import { attempt, fail, inform, status, version } from "./state";
+import { attempt, fail, inform, status, suggestions, version } from "./state";
 import { ICONS } from "./icons";
 import { Badge, Btn, Field, Heading, OnOff } from "./ui";
 
@@ -24,6 +24,10 @@ export function Vocabulary() {
     const text = draft().trim();
     if (!text) return;
     if (attempt(() => GemVoice.addTerm(text)) !== undefined) draft.set("");
+  };
+  const resolve = (to: string, accept: boolean) => {
+    attempt(() => GemVoice.resolveSuggestion(to, accept));
+    if (accept) field?.focus();
   };
   const importHex = () => {
     importing.set(true);
@@ -71,6 +75,20 @@ export function Vocabulary() {
         <Field testID="vocab-search" icon={ICONS.search} value={query()} placeholder="Search terms" onChange={query.set} />
       </View>
       <Scroll class="flex-1" contentClass="gap-2.5 pb-10">
+        {suggestions().length > 0 ? (
+          <Text class="text-xs font-medium text-ink-2">
+            From your edits. Add saves the term and its sounds-like spelling.
+          </Text>
+        ) : null}
+        <Each of={suggestions()} key={(item) => item.to}>
+          {(item, index) => (
+            <View class="flex-row items-center gap-2 rounded-xl border border-panel-line bg-panel px-5 py-3">
+              <Text class="flex-1 text-sm text-ink">{`${item().from} → ${item().to}`}</Text>
+              <Btn testID={`accept-${index()}`} label="Add" onPress={() => resolve(item().to, true)} />
+              <Btn testID={`dismiss-${index()}`} label="Dismiss" tone="quiet" onPress={() => resolve(item().to, false)} />
+            </View>
+          )}
+        </Each>
         {terms().length === 0 ? (
           <Text class="text-sm text-ink-3">
             {query() ? "No term matches the search." : "No terms yet. Add one or import them from Hex."}

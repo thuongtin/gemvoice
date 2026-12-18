@@ -39,6 +39,7 @@ export function Settings() {
           <GeneralCard />
         </View>
       </View>
+      <ContextCard />
       <AboutCard />
     </Scroll>
   );
@@ -257,6 +258,65 @@ function PasteCard() {
         checked={p()?.smartFormatting ?? true}
         onChange={(on) => updatePrefs({ smartFormatting: on })}
       />
+    </Card>
+  );
+}
+
+function ContextCard() {
+  const draft = signal("");
+  const mode = signal("on");
+  const rules = () => prefs()?.smartRules ?? [];
+  const recent = () => {
+    prefs();
+    return GemVoice.recentApp();
+  };
+  const remove = (target: string) => rules().filter((rule) => rule.target !== target);
+  const save = () => {
+    const target = GemVoice.ruleTarget(draft());
+    if (!target) return fail("Use a bundle ID, an .exe name or a listed category (up to 128 characters).");
+    const others = remove(target);
+    if (others.length >= 50) return fail("Remove a rule before adding another. The limit is 50.");
+    updatePrefs({ smartRules: [{ target, enabled: mode() === "on" }, ...others] });
+    draft.set("");
+  };
+  return (
+    <Card title="Dictation context">
+      <Toggle
+        label="Use surrounding text context"
+        hint="Send up to 1,000 characters before the cursor to Gemini in Batch, including when Live falls back to Batch. GemVoice never streams or logs this text."
+        checked={prefs()?.fieldContextEnabled ?? true}
+        onChange={(on) => updatePrefs({ fieldContextEnabled: on })}
+      />
+      <Toggle
+        label="Learn vocabulary from edits"
+        hint="Check the pasted field locally for up to 60 seconds. Suggestions stay in this session until you add them. Edits are never logged."
+        checked={prefs()?.autoLearnVocabulary ?? true}
+        onChange={(on) => updatePrefs({ autoLearnVocabulary: on })}
+      />
+      <Text class="text-sm font-medium text-ink">Smart formatting by app</Text>
+      <Text class="text-xs text-ink-3">An app rule overrides its category. Otherwise the global setting applies.</Text>
+      <View class="flex-row flex-wrap gap-2">
+        {["Email", "Chat", "Code", "Docs"].map((label) => (
+          <Btn label={label} tone="quiet" onPress={() => draft.set(`category:${label.toLowerCase()}`)} />
+        ))}
+        <Btn label="Use recent app" disabled={!recent()} onPress={() => draft.set(recent() ?? "")} />
+      </View>
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Field testID="rule-target" value={draft()} onChange={draft.set} onSubmit={save}
+          placeholder={IS_WINDOWS ? "App name, like Code.exe" : "Bundle ID, like com.apple.mail"} />
+        <Segmented options={[{ value: "on", label: "On" }, { value: "off", label: "Off" }]}
+          value={mode()} onChange={(value) => mode.set(value)} />
+        <Btn label="Save rule" disabled={!draft().trim()} onPress={save} />
+      </View>
+      <Each of={rules()} key={(rule) => rule.target}>
+        {(rule) => (
+          <View class="flex-row items-center gap-3">
+            <Text class="flex-1 text-sm text-ink">{rule().target}</Text>
+            <Badge label={rule().enabled ? "On" : "Off"} />
+            <Btn label="Remove rule" tone="quiet" onPress={() => updatePrefs({ smartRules: remove(rule().target) })} />
+          </View>
+        )}
+      </Each>
     </Card>
   );
 }

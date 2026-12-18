@@ -26,6 +26,27 @@ pub const FRAME_BYTES: usize = FRAME_SAMPLES * 2;
 /// `gemini-transcribe-live-1` list prices.
 pub const LIVE_PRICING: Pricing = Pricing { audio_in_per_million: 2.50, text_out_per_million: 15.00 };
 
+// LiveStream builds setup synchronously on the dedicated dictation thread.
+// Scope one optional instruction to that call only, including early failures.
+// Neither the pooled Client nor a file/CLI request ever owns field text.
+thread_local! {
+    static NEXT_SETUP:std::cell::Cell<Option<String>> = const {std::cell::Cell::new(None)};
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+pub(crate) fn with_setup<T>(category: Option<crate::app_context::AppCategory>, run: impl FnOnce() -> T) -> T {
+    // This boundary cannot accept text from the field, even for a hot mic.
+    let instruction = super::prompt::instruction(category, None);
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NEXT_SETUP.set(self.0.take());
+        }
+    }
+    let _restore = Restore(NEXT_SETUP.replace(instruction));
+    run()
+}
+
 /// The first message of a session: model, vocabulary and formatting. No
 /// `languageCodes`, so the model detects the language and follows switches
 /// between languages inside one dictation.
@@ -38,8 +59,12 @@ pub fn setup_frame(vocabulary: &[String], smart: bool) -> String {
     if smart {
         transcription.insert("mode".into(), json!("SMART"));
     }
-    json!({ "setup": { "model": format!("models/{LIVE_MODEL}"), "inputAudioTranscription": transcription } })
-        .to_string()
+    let mut frame =
+        json!({ "setup": { "model": format!("models/{LIVE_MODEL}"), "inputAudioTranscription": transcription } });
+    if let Some(text) = NEXT_SETUP.take() {
+        frame["setup"]["systemInstruction"] = json!({"parts":[{"text":text}]});
+    }
+    frame.to_string()
 }
 
 /// One frame of 16-bit little-endian PCM at 16 kHz.
@@ -316,6 +341,17 @@ mod tests {
         ServerEvent::Committed(text.into())
     }
 
+    #[test]
+    fn one_shot_setup_is_scoped_even_if_connect_fails() {
+        with_setup(Some(crate::app_context::AppCategory::Code), || {
+            let frame: Value = serde_json::from_str(&setup_frame(&[], true)).unwrap();
+            let hint = frame["setup"]["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+            assert!(hint.contains("identifiers") && !hint.contains("field_text"));
+            assert!(!setup_frame(&[], true).contains("systemInstruction"));
+        });
+        with_setup(Some(crate::app_context::AppCategory::Chat), || {});
+        assert!(!setup_frame(&[], false).contains("systemInstruction"));
+    }
     #[test]
     fn setup_names_the_model_and_omits_languages() {
         let frame: Value = serde_json::from_str(&setup_frame(&["GemVoice".into(), "  ".into()], true)).unwrap();

@@ -1,6 +1,9 @@
 //! GemVoice core: everything the app and the `gemvoice` CLI share, free of
 //! any UI framework so it is tested with plain `cargo test`.
 
+pub mod app_context;
+#[cfg(any(target_os = "macos", windows))]
+mod ax_observe;
 pub mod debug_log;
 pub mod dictation;
 #[cfg(any(target_os = "macos", windows))]

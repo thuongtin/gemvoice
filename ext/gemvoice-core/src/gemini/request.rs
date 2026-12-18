@@ -82,9 +82,21 @@ pub fn build_body(source: &AudioSource, options: &TranscribeOptions) -> Value {
 /// base64-encoded straight into the final buffer (one allocation of the
 /// exact size) instead of through a `Value` and a second serialization.
 pub fn inline_payload(mime: &str, data: &[u8], options: &TranscribeOptions) -> String {
+    dictation_payload(mime, data, options, None)
+}
+
+pub(super) fn dictation_payload(
+    mime: &str,
+    data: &[u8],
+    options: &TranscribeOptions,
+    instruction: Option<&str>,
+) -> String {
     let head =
         format!(r#"{{"contents":[{{"role":"user","parts":[{{"inlineData":{{"mimeType":{},"data":""#, Value::from(mime));
-    let tail = format!(r#""}}}}]}}],"generationConfig":{}}}"#, generation_config(options));
+    let extra = instruction
+        .map(|text| format!(",\"systemInstruction\":{}", json!({"parts":[{"text":text}]})))
+        .unwrap_or_default();
+    let tail = format!(r#""}}}}]}}],"generationConfig":{}{}}}"#, generation_config(options), extra);
     let mut out = String::with_capacity(head.len() + data.len().div_ceil(3) * 4 + tail.len());
     out.push_str(&head);
     base64::engine::general_purpose::STANDARD.encode_string(data, &mut out);
@@ -121,6 +133,16 @@ fn generation_config(options: &TranscribeOptions) -> Value {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn contextual_audio_keeps_one_request_and_one_part() {
+        let body: Value =
+            serde_json::from_str(&dictation_payload("audio/wav", &[1, 2, 3], &Default::default(), Some("a\n\"b")))
+                .unwrap();
+        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "a\n\"b");
+        assert_eq!(body["contents"].as_array().unwrap().len(), 1);
+        assert_eq!(body["contents"][0]["parts"][0]["inlineData"]["data"], "AQID");
+    }
 
     #[test]
     fn vocabulary_body_shape() {

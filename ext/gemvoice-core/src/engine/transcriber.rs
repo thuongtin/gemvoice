@@ -14,10 +14,12 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use super::{Command, LiveText, Shared};
+use super::{Command, LiveText, Shared, observation};
+use crate::ax_observe::Context;
 use crate::debug_log;
 use crate::gemini::cost::{AUDIO_TOKENS_PER_SECOND, Usage};
 use crate::gemini::live::{LIVE_MODEL, LIVE_PRICING};
+use crate::gemini::prompt;
 use crate::gemini::{GeminiError, Mode, TranscribeOptions};
 use crate::history::Transport;
 use crate::live_pcm::LiveSink;
@@ -41,6 +43,7 @@ pub(super) fn batch(
     session: u64,
     recording: Recording,
     cancel: &AtomicBool,
+    context: &Context,
 ) -> Result<Outcome, GeminiError> {
     let preparing = Instant::now();
     let settings = shared.settings();
@@ -48,11 +51,14 @@ pub(super) fn batch(
     let duration = duration_ms(recording.mono.len(), recording.sample_rate);
     let wav = dictation_wav(&recording.mono, recording.sample_rate);
     drop(recording);
+    let (smart, kind) = observation::formatting(shared, &settings, context.app.as_deref());
+    let field = context.field.as_deref().filter(|_| settings.field_context_enabled);
+    let instruction = prompt::instruction(kind, field);
     let options = TranscribeOptions {
         mode: Mode::Vocabulary,
         vocabulary: shared.active_terms(),
         language_codes: settings.language_codes.clone(),
-        smart: settings.smart_formatting,
+        smart,
     };
     let prepared = Instant::now();
     shared.with_client(|client| {
@@ -71,10 +77,11 @@ pub(super) fn batch(
             }),
         );
         let started = Instant::now();
-        let transcript = client.transcribe_inline("audio/wav", &wav, &options, cancel)?;
+        let transcript = client.dictation("audio/wav", &wav, &options, cancel, instruction.as_deref())?;
         let latency = started.elapsed().as_millis() as u64;
         let mut outcome = Outcome::new(transcript, Mode::Vocabulary, Some(duration), latency);
         log_corrections(session, outcome.correct(&corrections));
+        prompt::guard(&mut outcome.text)?;
         Ok(outcome)
     })
 }
@@ -123,6 +130,7 @@ impl LiveHandle {
         shared: Arc<Shared>,
         tx: Sender<Command>,
         cancel: Arc<AtomicBool>,
+        pending: observation::Pending,
     ) -> Option<(LiveHandle, LiveSink)> {
         let (input, rx) = mpsc::channel();
         let pcm = input.clone();
@@ -133,6 +141,7 @@ impl LiveHandle {
             .name("gemvoice-live".into())
             .spawn(move || {
                 let mut worker = Worker::new(session, shared, cancel, rx);
+                worker.pending = Some(pending);
                 let result = guard(|| worker.run());
                 log_result(session, &result);
                 let _ = tx.send(Command::Transcribed { session, result: Box::new(result) });
@@ -151,17 +160,29 @@ pub(super) struct Worker {
     shared: Arc<Shared>,
     cancel: Arc<AtomicBool>,
     stream: LiveStream<Box<Recording>>,
+    pending: Option<observation::Pending>,
+    context: Context,
 }
 
 impl Worker {
     pub(super) fn new(session: u64, shared: Arc<Shared>, cancel: Arc<AtomicBool>, rx: Receiver<LiveInput>) -> Worker {
         let gate = shared.settings().silence_gate();
-        Worker { session, shared, cancel, stream: LiveStream::new(rx, gate) }
+        Worker {
+            session,
+            shared,
+            cancel,
+            stream: LiveStream::new(rx, gate),
+            pending: None,
+            context: Context::default(),
+        }
     }
 
     pub(super) fn run(&mut self) -> Result<Outcome, GeminiError> {
         let reason = match self.live() {
-            Ok(outcome) => return Ok(outcome),
+            Ok(mut outcome) => {
+                prompt::guard(&mut outcome.text)?;
+                return Ok(outcome);
+            }
             Err(Stop::Cancelled) => return Err(GeminiError::Cancelled),
             Err(Stop::Fallback(reason)) => reason,
         };
@@ -175,7 +196,12 @@ impl Worker {
                 "interims": self.stream.interims,
             }),
         );
-        batch(&self.shared, self.session, *recording, &self.cancel)
+        if let Some(pending) = self.pending.take() {
+            let context = pending.resolve();
+            self.context.field = context.field;
+            self.context.app = self.context.app.take().or(context.app);
+        }
+        batch(&self.shared, self.session, *recording, &self.cancel, &self.context)
     }
 
     fn live(&mut self) -> Result<Outcome, Stop> {
@@ -186,11 +212,23 @@ impl Worker {
                 Stop::Fallback("missing_key")
             });
         };
-        let (terms, smart) = (self.shared.active_terms(), self.shared.settings().smart_formatting);
+        let terms = self.shared.active_terms();
+        if let Some(pending) = &self.pending {
+            self.context.app = pending.live_app();
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(Stop::Cancelled);
+        }
+        // Setup precedes the speech gate. Only an accepted recording can reach
+        // batch fallback with a field reference; never pass it to Live.
+        let (smart, category) =
+            observation::formatting(&self.shared, &self.shared.settings(), self.context.app.as_deref());
         let (session, shared) = (self.session, self.shared.clone());
-        let done = self.stream.run(&client, &terms, smart, &self.cancel, |transcript| {
-            let text = LiveText { text: transcript.display(), committed_chars: transcript.committed_chars() };
-            shared.set_live_text(session, text);
+        let done = crate::gemini::live::with_setup(category, || {
+            self.stream.run(&client, &terms, smart, &self.cancel, |transcript| {
+                let text = LiveText { text: transcript.display(), committed_chars: transcript.committed_chars() };
+                shared.set_live_text(session, text);
+            })
         })?;
         // The final arrives only after the end, which carries the recording.
         let recording = self.stream.wait_end(&self.cancel).ok_or(Stop::Cancelled)?;

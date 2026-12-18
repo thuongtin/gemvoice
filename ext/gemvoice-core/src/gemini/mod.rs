@@ -7,6 +7,8 @@ pub mod cost;
 pub mod error;
 pub mod live;
 pub mod live_socket;
+#[cfg(any(target_os = "macos", windows, test))]
+pub(crate) mod prompt;
 pub mod request;
 pub mod response;
 
