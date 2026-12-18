@@ -403,3 +403,71 @@ fn production_snapshot_budget_refusal_preserves_previous_copy() {
         Ok(false)
     );
 }
+
+fn assert_settle_paths(written: u32, current: u32, probe: Option<(bool, u32)>, accepted: bool, superseded: bool) {
+    let mut state = ClipboardRestore::new();
+    let generation = state.publish(0, written, Some("original"));
+    let newer_mark = if current.wrapping_add(1) == written { current.wrapping_add(2) } else { current.wrapping_add(1) };
+    let newer = superseded.then(|| state.publish(written, newer_mark, None));
+    let mark = settled_mark_from(written, || probe);
+    if mark != written {
+        state.remark(generation, mark);
+    }
+    assert_eq!(mark, if accepted { current } else { written });
+    assert!(state.owns(if superseded { newer_mark } else { mark }));
+    assert_eq!(state.owns(current), accepted && !superseded);
+
+    let expected = if accepted { PasteOutcome::Pasted } else { PasteOutcome::ClipboardChanged };
+    let look = || Ok(chord_target("msedge.exe"));
+    let sends = Cell::new(0);
+    let emit = |_, _| {
+        sends.set(sends.get() + 1);
+        Sent::Complete
+    };
+    assert_eq!(finish_committed(Some(mark), look, || false, || current, emit), expected);
+    let slot = Slot::new();
+    slot.arm(None);
+    let prepared =
+        ReversiblePaste { mark, pending: Pending { owner: Owner::inert(), generation, delay: Duration::ZERO } };
+    let (outcome, pending) =
+        finish_reversible(&slot, prepared, look, |_| panic!("local chord"), || false, || current, emit);
+    assert_eq!(outcome, expected);
+    assert_eq!(sends.get(), if accepted { 2 } else { 0 });
+    let pending = pending.unwrap();
+    let owner_matches = probe.is_none_or(|(owns, _)| owns);
+    let restored = state.finish_owned(pending.generation, current, owner_matches);
+    if let Some(newer) = newer {
+        assert_eq!(restored, Decision::Superseded);
+        assert_eq!(state.finish_owned(newer, newer_mark, true), Decision::Restore("original"));
+    } else if accepted {
+        assert_eq!(restored, Decision::Restore("original"));
+    } else {
+        assert_eq!(restored, Decision::ChangedExternally);
+    }
+}
+
+#[test]
+fn settled_mark_boundaries_gate_both_paste_paths_and_restore() {
+    assert_settle_paths(u32::MAX, 1, Some((true, 1)), true, false);
+    assert_settle_paths(u32::MAX, 1, None, false, false);
+    assert_settle_paths(u32::MAX, 1, Some((false, 1)), false, false);
+    assert_settle_paths(u32::MAX, 0, Some((true, 0)), false, false);
+    assert_settle_paths(0, 1, Some((true, 1)), true, true);
+}
+
+proptest! {
+    #[test]
+    fn settled_mark_only_adopts_a_verified_sequence(
+        written in any::<u32>(), current in 1..=u32::MAX, superseded in any::<bool>(),
+    ) {
+        prop_assume!(written != 0 && written != current);
+        for (observed, probe, accepted) in [
+            (current, None, false),
+            (current, Some((false, current)), false),
+            (0, Some((true, 0)), false),
+            (current, Some((true, current)), true),
+        ] {
+            assert_settle_paths(written, observed, probe, accepted, superseded);
+        }
+    }
+}

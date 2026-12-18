@@ -4,6 +4,15 @@ use proptest::prelude::*;
 use std::cell::Cell;
 
 #[test]
+fn only_settle_and_restore_pump_the_owner() {
+    assert!(OpenPhase::Settle.pumps_owner());
+    assert!(OpenPhase::Restore.pumps_owner());
+    assert!(!OpenPhase::Explicit.pumps_owner());
+    assert!(!OpenPhase::SnapshotPublish.pumps_owner());
+    assert_eq!(OpenPhase::Settle.budget(), Duration::from_millis(180));
+}
+
+#[test]
 fn cancellation_during_open_drops_the_session_before_returning() {
     use std::rc::Rc;
     let cancel = Cell::new(false);

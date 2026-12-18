@@ -14,7 +14,9 @@ use crate::debug_log;
 use crate::hotkey::Hotkey;
 use crate::platform::chord::{self, Key, Stroke};
 use crate::platform::clipboard::{self, OpenPhase, Owner, Snapshot};
-use crate::platform::clipboard_restore::{ClipboardRestore, Decision, SnapshotOutcome, resolve_snapshot};
+use crate::platform::clipboard_restore::{
+    ClipboardRestore, Decision, SnapshotOutcome, resolve_snapshot, settled_mark_from,
+};
 use crate::platform::focus::{self, Decision as FocusDecision, Target};
 use crate::platform::{SYNTHETIC_EVENT_MARK, keys};
 
@@ -335,11 +337,11 @@ fn prepare(
 /// only while our owner window still owns the clipboard; otherwise keep the
 /// written mark, so another app's copy still refuses the paste.
 fn settled_mark(owner: &Owner, written: u32) -> u32 {
-    owner
-        .open_for(OpenPhase::Explicit, || false)
-        .and_then(|session| session.owns_clipboard().then(clipboard::sequence))
-        .filter(|mark| *mark != 0)
-        .unwrap_or(written)
+    settled_mark_from(written, || {
+        let session = owner.open_for(OpenPhase::Settle, || false)?;
+        let owns = session.owns_clipboard();
+        Some((owns, if owns { clipboard::sequence() } else { 0 }))
+    })
 }
 
 fn is_remote(app: &str) -> bool {
