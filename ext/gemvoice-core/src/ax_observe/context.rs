@@ -14,7 +14,13 @@ pub(super) fn before_caret(value: &str, offset: usize) -> Option<String> {
         if units == offset {
             let cut = i + c.len_utf8();
             let (prefix, after) = value.split_at(cut);
-            return tail(if continues_token(after) { strip_trailing_fragment(prefix) } else { prefix });
+            // Anchor the window at the caret before removing the final fragment.
+            let window = tail(prefix)?;
+            if continues_token(after) {
+                let trimmed = strip_trailing_fragment(&window);
+                return (!trimmed.trim().is_empty()).then(|| trimmed.to_owned());
+            }
+            return Some(window);
         }
         if units > offset {
             break;
@@ -24,14 +30,32 @@ pub(super) fn before_caret(value: &str, offset: usize) -> Option<String> {
 }
 
 /// A dot followed by token characters belongs to a filename or identifier,
-/// but a final period (or one followed by a separator) closes the token.
+/// but an ellipsis or sentence-ending period closes the token.
 pub(super) fn continues_token(after: &str) -> bool {
     let mut chars = after.chars();
     let first = chars.next();
     let next = if first == Some('.') { chars.next() } else { first };
     next.is_some_and(|c| {
         !c.is_whitespace()
-            && !matches!(c, ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '"' | '\'' | '”' | '’' | '。' | '！' | '？')
+            && !matches!(
+                c,
+                '.' | '\u{2026}'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '"'
+                    | '\''
+                    | '”'
+                    | '’'
+                    | '。'
+                    | '！'
+                    | '？'
+            )
     })
 }
 
@@ -121,6 +145,36 @@ mod tests {
         assert_eq!(strip_trailing_fragment("KeepTerm  "), "KeepTerm");
     }
 
+    #[test]
+    fn split_fragment_never_moves_the_window_back() {
+        let prefix = format!("DocName {}foo_bar", "a ".repeat(495));
+        let field = format!("{prefix}_baz");
+        let observed = before_caret(&field, prefix.encode_utf16().count()).unwrap();
+        assert_eq!(observed, "a ".repeat(495).trim_end());
+        assert!(!observed.contains("DocName") && !observed.contains("foo_bar"));
+    }
+
+    #[test]
+    fn ellipses_and_periods_keep_hints_but_extensions_do_not() {
+        let prefix = "See runner.rs";
+        for suffix in ["...", "..", "\u{2026}", ".", ". Next"] {
+            let field = format!("{prefix}{suffix}");
+            assert_eq!(before_caret(&field, prefix.len()).as_deref(), Some(prefix), "{suffix}");
+            assert_eq!(hints_at_marker(&format!("{prefix}|{suffix}")), ["runner.rs"]);
+        }
+        assert_eq!(before_caret("See runner.rs.bak", prefix.len()).as_deref(), Some("See"));
+        assert_eq!(before_caret("foo.rs", 3), None);
+    }
+
+    #[test]
+    fn empty_window_after_fragment_removal_returns_none() {
+        for size in [1, BEFORE_CHARS - 1, BEFORE_CHARS, BEFORE_CHARS + 1] {
+            let field = "x".repeat(size + 1);
+            assert_eq!(before_caret(&field, size), None);
+        }
+        assert_eq!(before_caret("  foo_bar", "  foo".len()), None);
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig { rng_seed: proptest::test_runner::RngSeed::Fixed(42), ..ProptestConfig::default() })]
         #[test]
@@ -136,6 +190,22 @@ mod tests {
                 (!complete.trim().is_empty()).then(|| complete.trim_end().to_owned())
             });
             prop_assert_eq!(before_caret(&s, offset).map(|p| p.trim_end().to_owned()), expected);
+        }
+
+        #[test]
+        fn split_window_uses_only_chars_within_caret_limit(
+            tokens in proptest::collection::vec("[a-z🦀]{1,5}", 150..380),
+            fragment in "[A-Za-z🦀_]{1,80}",
+        ) {
+            let prefix = format!("{} {fragment}", tokens.join(" "));
+            let field = format!("{prefix}_rest");
+            let observed = before_caret(&field, prefix.encode_utf16().count());
+            let base = tail(&prefix).unwrap();
+            let expected = base.strip_suffix(&fragment).unwrap().trim_end();
+            prop_assert_eq!(observed.as_deref(), (!expected.is_empty()).then_some(expected));
+            if let Some(observed) = &observed {
+                prop_assert!(observed.chars().count() + fragment.chars().count() < BEFORE_CHARS);
+            }
         }
     }
 }
