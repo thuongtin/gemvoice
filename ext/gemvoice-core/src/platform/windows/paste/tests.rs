@@ -6,7 +6,8 @@ fn field(control: isize) -> Target {
     Target { window: 1, pid: 4, control, pinned: false }
 }
 
-const EDIT: Probe = Probe { alive: true, bound: true, read_only: false, integrity: focus::Integrity::Compatible };
+const EDIT: Probe =
+    Probe { alive: true, bound: true, read_only: false, hidden_own: false, integrity: focus::Integrity::Compatible };
 const WEB: Probe = Probe { bound: false, ..EDIT };
 const SHELL_CONTROL: isize = 9;
 
@@ -14,11 +15,17 @@ const SHELL_CONTROL: isize = 9;
 struct Recorder {
     written: Vec<(Target, String, bool)>,
     cancel_before_chord: bool,
+    private_copies: Vec<String>,
 }
 
 impl Write for Recorder {
     fn replace(&mut self, target: &Target, text: &str) -> bool {
         self.written.push((*target, text.to_owned(), false));
+        true
+    }
+
+    fn private_copy(&mut self, text: &str) -> bool {
+        self.private_copies.push(text.to_owned());
         true
     }
 
@@ -160,6 +167,10 @@ fn cancellation_after_take_cannot_change_delivery_or_retry() {
             assert!(!self.0.cancel());
             true
         }
+        fn private_copy(&mut self, _: &str) -> bool {
+            panic!("unexpected private copy")
+        }
+
         fn fallback(&mut self, _: &Slot, _: Option<Target>, _: Target, _: &str) -> PasteOutcome {
             unreachable!("classic edit")
         }
@@ -209,7 +220,7 @@ proptest! {
         }
         let mut recorder = Recorder::default();
         let now = current.map(field);
-        let probe = |_: &Target| Probe { alive, bound, read_only, integrity: if elevated { focus::Integrity::Higher } else { focus::Integrity::Compatible } };
+        let probe = |_: &Target| Probe { alive, bound, read_only, hidden_own: false, integrity: if elevated { focus::Integrity::Higher } else { focus::Integrity::Compatible } };
         let outcome = run(&slot, now, paste, probe, &mut recorder);
         let allowed = armed && paste && !cancelled && alive && !read_only && !elevated
             && current.is_some_and(|c| c != SHELL_CONTROL);
@@ -266,11 +277,62 @@ fn edit_and_rich_edit_replace_only_the_selection() {
                 pid: windows_sys::Win32::System::Threading::GetCurrentProcessId(),
                 pinned: false,
             };
+            let probe = focus::probe(&read_only);
+            assert!(probe.hidden_own && probe.read_only, "{class}");
             assert_eq!(focus::decide(Some(read_only), focus::probe), Decision::ReadOnly);
+            let slot = Slot::new();
+            slot.arm(None);
+            let mut recorder = Recorder::default();
+            assert_eq!(run(&slot, Some(read_only), true, focus::probe, &mut recorder), PasteOutcome::ReadOnly);
+            assert!(recorder.written.is_empty() && recorder.private_copies.is_empty());
             DestroyWindow(window);
             assert!(inserted, "{class}");
             assert_eq!(String::from_utf16_lossy(&buffer[..len as usize]), "left Đà Nẵng 😀 right", "{class}");
         }
         FreeLibrary(rich);
     }
+}
+
+#[test]
+fn hidden_own_non_editor_uses_only_private_copy() {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+
+    let class: Vec<_> = "Static".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated built-in class; the window is destroyed on this thread.
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    assert!(!window.is_null());
+    let target = Target {
+        window: window as isize,
+        control: window as isize,
+        // SAFETY: no arguments.
+        pid: unsafe { GetCurrentProcessId() },
+        pinned: false,
+    };
+    let decision = focus::decide(Some(target), focus::probe);
+    let slot = Slot::new();
+    slot.arm(None);
+    let mut recorder = Recorder::default();
+    let result = run(&slot, Some(target), true, focus::probe, &mut recorder);
+    // SAFETY: this is the fixture HWND created above on the same thread.
+    unsafe { DestroyWindow(window) };
+    assert_eq!(decision, Decision::HiddenOwn);
+    assert_eq!(result, PasteOutcome::Copied);
+    assert_eq!(recorder.private_copies, ["Đà Nẵng 😀"]);
+    assert!(recorder.written.is_empty(), "no direct write or Ctrl+V fallback");
 }

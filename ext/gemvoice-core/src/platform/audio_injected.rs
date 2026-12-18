@@ -129,6 +129,12 @@ pub(super) fn open(clip: &Arc<Clip>, collect: bool, levels: &Arc<Levels>, reques
         sample_rate: clip.rate,
         channels: 1,
         device: "Injected test audio".into(),
+        device_id: Some("fixture".into()),
         live: None,
     }
+}
+
+#[cfg(test)]
+pub(super) fn recovery_fixture(collect: bool, levels: &Arc<Levels>) -> Active {
+    open(&Arc::new(Clip { samples: Vec::new(), rate: 16_000 }), collect, levels, Instant::now())
 }

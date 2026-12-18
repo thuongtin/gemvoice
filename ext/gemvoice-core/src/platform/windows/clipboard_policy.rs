@@ -33,6 +33,10 @@ pub enum Save {
     OleMarker,
 }
 
+pub(super) fn concealed(formats: &[u32], exclude: u32, gemvoice: u32) -> bool {
+    formats.contains(&exclude) && !formats.contains(&gemvoice)
+}
+
 /// The names of OLE's own clipboard markers.
 const OLE_MARKERS: [&str; 2] = ["DataObject", "Ole Private Data"];
 

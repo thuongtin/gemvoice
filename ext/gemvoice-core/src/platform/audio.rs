@@ -13,7 +13,12 @@
 //! through the very callback path a device uses, so tests never record the
 //! room. [`open_streams`] counts live streams of either kind.
 
+use std::cell::Cell;
 use std::sync::Arc;
+
+#[path = "audio_recovery.rs"]
+mod recovery;
+use recovery::Recovery;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::JoinHandle;
@@ -35,6 +40,7 @@ const QUEUE_CHUNKS: usize = 2048;
 const PREALLOCATED_SECS: usize = 20;
 /// A lost USB device can stop calling back without reporting an error.
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
+const RELEASE_TAIL: Duration = Duration::from_millis(220);
 /// Hard cap of one recording (keeps a dictation under the inline limit).
 pub const MAX_RECORDING_SECS: u64 = 420;
 
@@ -64,6 +70,7 @@ impl Drop for Gauge {
 }
 
 enum Source {
+    Closed,
     Device(cpal::Stream),
     #[cfg(feature = "test-hooks")]
     Injected(injected::Player),
@@ -72,16 +79,21 @@ enum Source {
 /// An open input stream. The source is dropped before the gauge.
 struct Stream {
     source: Source,
-    _gauge: Gauge,
+    _gauge: Option<Gauge>,
 }
 
 impl Stream {
     fn new(source: Source) -> Stream {
-        Stream { source, _gauge: Gauge::new() }
+        Stream { source, _gauge: Some(Gauge::new()) }
+    }
+
+    fn close(&mut self) {
+        *self = Self { source: Source::Closed, _gauge: None };
     }
 
     fn play(&self) -> Result<(), String> {
         match &self.source {
+            Source::Closed => Err("the microphone is closed".into()),
             Source::Device(stream) => stream.play().map_err(|e| format!("could not start the microphone: {e}")),
             #[cfg(feature = "test-hooks")]
             Source::Injected(player) => {
@@ -93,6 +105,7 @@ impl Stream {
 
     fn pause(&self) {
         match &self.source {
+            Source::Closed => {}
             Source::Device(stream) => {
                 let _ = stream.pause();
             }
@@ -153,6 +166,7 @@ pub struct Levels {
     /// Overruns and other glitches the stream recovered from on its own.
     glitches: AtomicU64,
     failed: AtomicBool,
+    recovering: AtomicBool,
 }
 
 /// What one error from a running stream means.
@@ -199,6 +213,7 @@ impl Levels {
         self.dropped.store(0, Ordering::Relaxed);
         self.glitches.store(0, Ordering::Relaxed);
         self.failed.store(false, Ordering::Relaxed);
+        self.recovering.store(false, Ordering::Relaxed);
     }
 
     /// Records one error of the running stream; the event to log, if any:
@@ -289,6 +304,7 @@ pub struct Recorder {
     commands: Sender<Command>,
     levels: Arc<Levels>,
     thread: Option<JoinHandle<()>>,
+    release_at: Cell<Option<Instant>>,
 }
 
 impl std::fmt::Debug for Recorder {
@@ -315,7 +331,13 @@ impl Recorder {
             .ok();
         #[cfg(windows)]
         crate::platform::endpoint::watch();
-        Recorder { commands, levels, thread }
+        Recorder { commands, levels, thread, release_at: Cell::new(None) }
+    }
+
+    pub(crate) fn capture_failed(&self) -> bool {
+        // A loss stays actionable on stop, but the owner can recover it
+        // while the current hold is still in progress.
+        !self.levels.recovering.load(Ordering::Acquire) && self.levels.failed()
     }
 
     pub fn levels(&self) -> &Arc<Levels> {
@@ -323,6 +345,7 @@ impl Recorder {
     }
 
     pub(crate) fn open(&self, request: Open) {
+        self.release_at.set(None);
         if let Err(mpsc::SendError(Command::Start(request))) = self.commands.send(Command::Start(request)) {
             (request.reply)(Err("audio thread stopped".into()));
         }
@@ -330,13 +353,15 @@ impl Recorder {
 
     /// Queued before any subsequent open, including a resumed meter.
     pub(crate) fn discard(&self) {
+        self.release_at.set(None);
         let _ = self.commands.send(Command::Discard);
     }
 
     #[cfg(test)]
     pub(crate) fn deferred() -> (Self, impl Fn() -> Option<Open>) {
         let (commands, rx) = mpsc::channel();
-        let recorder = Recorder { commands, levels: Arc::new(Levels::new()), thread: None };
+        let recorder =
+            Recorder { commands, levels: Arc::new(Levels::new()), thread: None, release_at: Cell::new(None) };
         (recorder, move || match rx.try_recv().unwrap() {
             Command::Start(request) => Some(request),
             Command::Discard => None,
@@ -344,8 +369,27 @@ impl Recorder {
         })
     }
 
+    pub(crate) fn release(&self, at: Instant) {
+        self.schedule_release(at, RELEASE_TAIL);
+    }
+
+    fn schedule_release(&self, at: Instant, tail: Duration) {
+        if self.release_at.get().is_none() {
+            self.release_at.set(Some(at + tail));
+        }
+    }
+
+    pub(crate) fn release_due(&self) -> bool {
+        self.release_wait(Duration::MAX).is_zero()
+    }
+
+    pub(crate) fn release_wait(&self, wait: Duration) -> Duration {
+        self.release_at.get().map_or(wait, |at| wait.min(at.saturating_duration_since(Instant::now())))
+    }
+
     /// Stops and closes the device; the recording when one was collected.
     pub fn stop(&self) -> Option<Recording> {
+        self.release_at.set(None);
         let (reply, rx) = mpsc::channel();
         self.commands.send(Command::Stop { requested: Instant::now(), reply }).ok()?;
         rx.recv_timeout(Duration::from_secs(10)).ok().flatten()
@@ -392,6 +436,7 @@ struct Active {
     sample_rate: u32,
     channels: u16,
     device: String,
+    device_id: Option<String>,
     live: Option<LiveTap>,
 }
 
@@ -432,6 +477,7 @@ pub fn digital_silence(samples: &[f32]) -> bool {
 fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
     let mut active: Option<Active> = None;
     let mut cache = DeviceCache::default();
+    let mut recovery = None;
     // Windows: the last recording was digital silence, so the next one
     // looks its device up afresh (once).
     #[cfg(windows)]
@@ -452,21 +498,21 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
             if levels.check_stall(current.last_chunk.elapsed()) {
                 debug_log::event("audio.stalled", json!({ "collect": current.collect }));
             }
-            if levels.failed() {
-                cache = DeviceCache::default();
-                if let Some(lost) = current.monitor_lost.take() {
-                    lost();
-                }
-            }
         }
         match command {
-            None => {}
+            None => {
+                if let (Some(current), Some(recovery)) = (&mut active, &mut recovery) {
+                    Recovery::service(recovery, current, levels, &mut cache);
+                }
+            }
             Some(Command::Discard) => {
                 drop(active.take());
+                recovery = None;
                 levels.reset();
             }
             Some(Command::Start(request)) => {
                 drop(active.take());
+                recovery = None;
                 levels.reset();
                 let Open { device, collect, requested, cancelled, monitor_lost, preflight, reply, live } = request;
                 let stale = || cancelled.load(Ordering::Acquire);
@@ -479,12 +525,14 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                     debug_log::event("audio.reopen_after_silence", json!({ "collect": collect }));
                 }
                 let begin = Instant::now();
-                let result = open_stream(device.as_deref(), collect, levels, requested, &mut cache);
+                let result =
+                    open_stream(DeviceSelection::Initial(device.as_deref()), collect, levels, requested, &mut cache);
                 let built = Instant::now();
                 if stale() {
                     continue;
                 }
                 let result = result.and_then(|a| {
+                    levels.recovering.store(true, Ordering::Release);
                     a.stream.play()?;
                     Ok(a)
                 });
@@ -494,6 +542,7 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 }
                 match result {
                     Ok(mut a) => {
+                        recovery = Some(Recovery::new(device, cancelled));
                         a.monitor_lost = monitor_lost;
                         a.live = live.map(|sink| sink.bind(a.sample_rate, a.channels));
                         a.last_chunk = playing;
@@ -520,10 +569,11 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 }
             }
             Some(Command::Stop { requested, reply }) => {
+                recovery = None;
                 let mut pause = Duration::ZERO;
                 let mut drain = Duration::ZERO;
                 let mut mix = Duration::ZERO;
-                let mut failed = levels.failed();
+                let mut failed = levels.failed() || !levels.first_sample_seen();
                 let mut closing = None;
                 let recording = active.take().map(|mut a| {
                     let start = Instant::now();
@@ -587,8 +637,26 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
 #[derive(Default)]
 struct DeviceCache(Option<(cpal::Device, String)>);
 
+enum DeviceSelection<'a> {
+    Initial(Option<&'a str>),
+    Exact(&'a str),
+}
+
+impl DeviceSelection<'_> {
+    fn resolve<T>(self, selected: Option<T>, default: impl FnOnce() -> Option<T>) -> Option<T> {
+        match self {
+            Self::Initial(_) => selected.or_else(default),
+            Self::Exact(_) => selected,
+        }
+    }
+}
+
 impl DeviceCache {
-    fn resolve(&mut self, id: Option<&str>) -> Result<(cpal::Device, String), String> {
+    fn resolve(&mut self, selection: DeviceSelection<'_>) -> Result<(cpal::Device, String), String> {
+        let id = match selection {
+            DeviceSelection::Initial(id) => id,
+            DeviceSelection::Exact(id) => Some(id),
+        };
         let wanted = id.and_then(|s| s.parse::<cpal::DeviceId>().ok());
         if let (Some(wanted), Some((device, name))) = (&wanted, &self.0)
             && device.id().ok().as_ref() == Some(wanted)
@@ -602,7 +670,7 @@ impl DeviceCache {
         if id.is_some() && !cacheable {
             debug_log::event("audio.device_missing", json!({}));
         }
-        let device = selected.or_else(|| system_default(&host)).ok_or("no microphone found")?;
+        let device = selection.resolve(selected, || system_default(&host)).ok_or("no microphone found")?;
         let name = device.description().map(|d| d.name().to_owned()).unwrap_or_else(|_| "Microphone".into());
         if cacheable {
             self.0 = Some((device.clone(), name.clone()));
@@ -633,7 +701,7 @@ fn system_default(host: &cpal::Host) -> Option<cpal::Device> {
 }
 
 fn open_stream(
-    id: Option<&str>,
+    selection: DeviceSelection<'_>,
     collect: bool,
     levels: &Arc<Levels>,
     requested: Instant,
@@ -643,7 +711,8 @@ fn open_stream(
     if let Some(source) = injected::current() {
         return Ok(injected::open(&source, collect, levels, requested));
     }
-    let (device, name) = cache.resolve(id)?;
+    let (device, name) = cache.resolve(selection)?;
+    let device_id = device.id().ok().map(|id| id.to_string());
     let config = device.default_input_config().map_err(|e| format!("cannot read the microphone format: {e}"))?;
     let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
     let (mut recycle, spare) = mpsc::sync_channel(QUEUE_CHUNKS);
@@ -691,6 +760,7 @@ fn open_stream(
         sample_rate: stream_config.sample_rate,
         channels: stream_config.channels,
         device: name,
+        device_id,
         live: None,
     })
 }
@@ -774,177 +844,5 @@ pub use injected::{inject, inject_errors};
 mod injected;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    #[test]
-    fn ready_requires_a_nonempty_callback_and_short_peaks_survive_quiet_chunks() {
-        let levels = Arc::new(Levels::new());
-        let (tx, _rx) = mpsc::sync_channel(4);
-        let (_return, spare) = mpsc::sync_channel(4);
-        let mut feeder = Feeder::new(tx, spare, &levels);
-        feeder.feed::<f32>(&[]);
-        assert!(!levels.first_sample_seen());
-        feeder.feed(&[0.25f32]);
-        feeder.feed(&[0.0f32; 100]);
-        assert!(levels.first_sample_seen());
-        assert_eq!(levels.peak_dbfs(), FLOOR_DBFS);
-        assert!((levels.take_window_peak() - peak_dbfs(&[0.25])).abs() < 0.001);
-        assert_eq!(levels.take_window_peak(), FLOOR_DBFS);
-        levels.stream_error(cpal::ErrorKind::DeviceNotAvailable);
-        assert!(!levels.first_sample_seen());
-        levels.reset();
-        assert!(!levels.first_sample_seen());
-    }
-
-    #[test]
-    fn stalled_capture_fails_once_and_a_new_open_starts_clean() {
-        let levels = Levels::new();
-        assert!(!levels.check_stall(STALL_TIMEOUT - Duration::from_millis(1)));
-        assert!(!levels.failed());
-        assert!(levels.check_stall(STALL_TIMEOUT));
-        assert!(levels.failed());
-        assert!(!levels.check_stall(STALL_TIMEOUT * 2));
-        levels.reset();
-        assert!(!levels.failed());
-    }
-
-    #[test]
-    fn an_overrun_is_counted_and_only_a_lost_stream_fails() {
-        let levels = Levels::new();
-        // Remote Audio over RDP: an overrun right after the start, then more.
-        assert_eq!(levels.stream_error(cpal::ErrorKind::Xrun), Some("audio.stream_glitch"));
-        assert_eq!(levels.stream_error(cpal::ErrorKind::Xrun), None, "logged once per stream");
-        assert_eq!(levels.stream_error(cpal::ErrorKind::DeviceChanged), None);
-        assert_eq!(levels.stream_error(cpal::ErrorKind::RealtimeDenied), None);
-        assert!(!levels.failed(), "the recording goes on");
-        assert_eq!(levels.glitches(), 4);
-        // An invalidated device (AUDCLNT_E_DEVICE_INVALIDATED) is a lost microphone.
-        assert_eq!(levels.stream_error(cpal::ErrorKind::DeviceNotAvailable), Some("audio.stream_error"));
-        assert!(levels.failed());
-        assert_eq!(levels.stream_error(cpal::ErrorKind::StreamInvalidated), None, "logged once");
-        levels.reset();
-        assert_eq!((levels.failed(), levels.glitches()), (false, 0), "a new stream starts clean");
-    }
-
-    #[test]
-    fn every_error_that_ends_a_stream_loses_the_microphone() {
-        use cpal::ErrorKind::*;
-        for kind in [Xrun, DeviceChanged, RealtimeDenied] {
-            assert_eq!(stream_fault(kind), StreamFault::Glitch, "{kind:?}");
-        }
-        for kind in [
-            DeviceNotAvailable,
-            StreamInvalidated,
-            HostUnavailable,
-            DeviceBusy,
-            PermissionDenied,
-            ResourceExhausted,
-            BackendError,
-            Other,
-        ] {
-            assert_eq!(stream_fault(kind), StreamFault::Lost, "{kind:?}");
-        }
-    }
-
-    #[test]
-    fn capture_asks_for_room_on_windows_and_the_default_elsewhere() {
-        let buffer = capture_buffer(44_100);
-        if cfg!(windows) {
-            assert_eq!(buffer, cpal::BufferSize::Fixed(8_820), "200 ms, never a small fixed size");
-        } else {
-            assert_eq!(buffer, cpal::BufferSize::Default);
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn only_exact_zeros_are_digital_silence() {
-        assert!(digital_silence(&[0.0; 480]));
-        assert!(digital_silence(&[0.0, -0.0]), "negative zero is zero");
-        assert!(!digital_silence(&[0.0, 1e-9, 0.0]), "a quiet room is not");
-        assert!(!digital_silence(&[]), "no samples is no verdict");
-    }
-
-    #[test]
-    fn a_recycled_chunk_keeps_its_allocation() {
-        let mut chunk = Vec::new();
-        fill_chunk(&mut chunk, &[0i16; 480]);
-        let capacity = chunk.capacity();
-        let pointer = chunk.as_ptr();
-        chunk.clear();
-        fill_chunk(&mut chunk, &[1i16; 480]);
-        assert_eq!(chunk.capacity(), capacity);
-        assert_eq!(chunk.as_ptr(), pointer);
-    }
-
-    /// Records `clip` for `secs` through the real owner thread, with the
-    /// stream errors scheduled; what the stop hands back and the levels.
-    #[cfg(feature = "test-hooks")]
-    fn record_injected(errors: Vec<(usize, cpal::ErrorKind)>, secs: f32) -> (Option<Recording>, u64) {
-        let rate = 16_000u32;
-        let clip: Vec<f32> = (0..(rate as f32 * secs) as usize).map(|n| ((n % 40) as f32 / 40.0) - 0.5).collect();
-        inject(Some((clip, rate)));
-        inject_errors(errors);
-        let recorder = Recorder::new();
-        let (opened, wait) = mpsc::channel();
-        recorder.open(Open {
-            device: None,
-            collect: true,
-            requested: Instant::now(),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            monitor_lost: None,
-            preflight: Box::new(|| true),
-            live: None,
-            reply: Box::new(move |r| {
-                let _ = opened.send(r.is_ok());
-            }),
-        });
-        assert_eq!(wait.recv_timeout(Duration::from_secs(5)), Ok(true));
-        std::thread::sleep(Duration::from_secs_f32(secs + 0.1));
-        let glitches = recorder.levels().glitches();
-        let failed = recorder.levels().failed();
-        let recording = recorder.stop();
-        assert_eq!(recording.is_none(), failed);
-        (recording, glitches)
-    }
-
-    #[cfg(feature = "test-hooks")]
-    #[test]
-    fn a_recording_with_overruns_keeps_its_audio_and_a_lost_device_does_not() {
-        // As Remote Audio over RDP did: an overrun about 150 ms in, then two more.
-        let errors = vec![(15, cpal::ErrorKind::Xrun), (30, cpal::ErrorKind::Xrun), (40, cpal::ErrorKind::Xrun)];
-        let (recording, glitches) = record_injected(errors, 0.6);
-        let recording = recording.expect("an overrun does not end the recording");
-        assert!(recording.mono.len() >= 16_000 / 2, "kept {} samples", recording.mono.len());
-        assert_eq!(glitches, 3);
-        // An invalidated device ends it: nothing is handed on.
-        let (recording, _) = record_injected(vec![(15, cpal::ErrorKind::DeviceNotAvailable)], 0.4);
-        assert!(recording.is_none(), "a lost microphone hands nothing on");
-        inject(None);
-        inject_errors(Vec::new());
-    }
-
-    proptest! {
-        #[test]
-        fn partial_final_chunk_never_exceeds_the_recording_limit(
-            cap in 0usize..4096, step in 1usize..1024,
-        ) {
-            let input: Vec<_> = (0..cap+step).map(|n| n as f32).collect();
-            let mut buffer = Vec::new();
-            for chunk in input.chunks(step) {
-                append_capped(&mut buffer, chunk, cap);
-            }
-            prop_assert_eq!(buffer, &input[..cap]);
-        }
-
-        #[test]
-        fn fill_chunk_matches_a_plain_conversion(data in proptest::collection::vec(any::<i16>(), 0..2048), stale in proptest::collection::vec(any::<f32>(), 0..64)) {
-            let mut chunk = stale;
-            fill_chunk(&mut chunk, &data);
-            let expected: Vec<f32> = data.iter().map(|s| f32::from_sample(*s)).collect();
-            prop_assert_eq!(chunk, expected);
-        }
-    }
-}
+#[path = "audio_tests.rs"]
+mod tests;

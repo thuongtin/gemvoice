@@ -9,7 +9,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyExW, SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 
-use super::{Armed, PasteOutcome, Restrictions, Slot, replace_selection, system_target};
+use super::{Armed, PasteOutcome, Restrictions, Slot, commit_private_copy, replace_selection, system_target};
 use crate::debug_log;
 use crate::hotkey::Hotkey;
 use crate::platform::chord::{self, Key, Stroke};
@@ -154,7 +154,7 @@ fn checked_foreground() -> Result<Target, PasteOutcome> {
     }
     match focus::decide(Some(now), focus::probe) {
         FocusDecision::Insert(now) | FocusDecision::Clipboard(now) => Ok(now),
-        FocusDecision::NoTarget => Err(PasteOutcome::NoTarget),
+        FocusDecision::NoTarget | FocusDecision::HiddenOwn => Err(PasteOutcome::NoTarget),
         FocusDecision::Elevated => Err(PasteOutcome::Elevated),
         FocusDecision::IntegrityUnknown => Err(PasteOutcome::IntegrityUnknown),
         FocusDecision::ReadOnly => Err(PasteOutcome::ReadOnly),
@@ -214,6 +214,26 @@ fn commit_without_restore(
     Ok(Prepared::Committed { mark: publish() })
 }
 
+fn publication_mode(
+    owns: bool,
+    saved: bool,
+    outcome: &SnapshotOutcome<clipboard::SaveError>,
+    restrictions: Restrictions,
+) -> Result<bool, PasteOutcome> {
+    use clipboard::SaveError;
+    let tiny_fixture = match restrictions {
+        #[cfg(feature = "test-hooks")]
+        Restrictions::TinySnapshot => true,
+        _ => false,
+    };
+    match outcome {
+        SnapshotOutcome::Skipped(Some(SaveError::Metadata | SaveError::TimedOut)) => Err(PasteOutcome::ClipboardUnsafe),
+        SnapshotOutcome::Skipped(Some(SaveError::TooLarge)) if !tiny_fixture => Err(PasteOutcome::ClipboardUnsafe),
+        SnapshotOutcome::Skipped(Some(SaveError::Concealed)) => Ok(false),
+        _ => Ok(owns || saved),
+    }
+}
+
 fn prepare(
     slot: &Slot,
     text: &str,
@@ -250,6 +270,7 @@ fn prepare(
             })
             .map_err(|(reason, _)| reason)
     });
+    let reversible = publication_mode(owns, saved.is_some(), &outcome, restrictions)?;
     if let SnapshotOutcome::Skipped(reason) = outcome {
         debug_log::event(
             "paste.snapshot_skipped",
@@ -259,7 +280,6 @@ fn prepare(
         );
     }
     require_ready(slot)?;
-    let reversible = owns || saved.is_some();
     let publish = || {
         if !session.put_transient(text, || !reversible || !cancelled()) {
             let failed_mark = clipboard::sequence();
@@ -297,7 +317,26 @@ fn prepare(
 }
 
 fn is_remote(app: &str) -> bool {
-    matches!(app, "mstsc.exe" | "msrdc.exe")
+    let app = app.to_ascii_lowercase();
+    matches!(
+        app.as_str(),
+        "mstsc.exe"
+            | "msrdc.exe"
+            | "msrdcw.exe"
+            | "windows365.exe"
+            | "vmconnect.exe"
+            | "vmware.exe"
+            | "vmplayer.exe"
+            | "virtualbox.exe"
+            | "virtualboxvm.exe"
+            | "cdviewer.exe"
+            | "wfica32.exe"
+            | "teamviewer.exe"
+            | "anydesk.exe"
+            | "vncviewer.exe"
+            | "tvnviewer.exe"
+            | "parsecd.exe"
+    ) || ["vnc", "chromoting", "remotedesktop"].iter().any(|part| app.contains(part))
 }
 
 fn sent_outcome(sent: Sent, mark: u32, sequence: impl FnOnce() -> u32) -> PasteOutcome {
@@ -429,6 +468,7 @@ pub(super) fn paste(
             return (outcome, None);
         }
         FocusDecision::Clipboard(_) => {}
+        FocusDecision::HiddenOwn => return (commit_private_copy(slot, text, clipboard::copy_private), None),
         FocusDecision::NoTarget => return refuse(PasteOutcome::NoTarget),
         FocusDecision::Elevated => return refuse(PasteOutcome::Elevated),
         FocusDecision::IntegrityUnknown => return refuse(PasteOutcome::IntegrityUnknown),
@@ -455,3 +495,23 @@ pub(super) fn paste(
 #[cfg(test)]
 #[path = "fallback_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn remote_executables_match_case_insensitively() {
+    for app in [
+        "MSTSC.EXE",
+        "MsRdcW.exe",
+        "VMConnect.exe",
+        "VirtualBoxVM.exe",
+        "wfica32.exe",
+        "ParsecD.exe",
+        "customVNC.exe",
+        "ChromeChromotingHost.exe",
+        "remoteDesktopClient.exe",
+    ] {
+        assert!(is_remote(app), "{app}");
+    }
+    assert!(!is_remote("notmstsc.exe"));
+    assert!(!is_remote("notepad.exe"));
+}

@@ -354,3 +354,52 @@ fn overlapping_writer_cannot_block_previous_owner_pump_or_timeout_cleanup() {
     assert!(known_superseded(&state, generation));
     assert!(state.lock().unwrap().owns(8));
 }
+
+#[test]
+fn concealed_remote_cancel_cannot_publish_or_schedule_clear() {
+    use clipboard::SaveError;
+    let concealed = SnapshotOutcome::Skipped(Some(SaveError::Concealed));
+    assert_eq!(publication_mode(false, false, &concealed, Restrictions::Normal), Ok(false));
+    for cancel in [false, true] {
+        let (outcome, writes, sends) = without_snapshot(true, cancel, false, None, false);
+        assert_eq!(outcome, if cancel { PasteOutcome::Cancelled } else { PasteOutcome::ClipboardUnsafe });
+        assert_eq!((writes, sends), (0, 0));
+    }
+    assert_eq!(without_snapshot(false, true, false, None, false), (PasteOutcome::Cancelled, 0, 0));
+    assert_eq!(without_snapshot(false, false, false, None, false), (PasteOutcome::Pasted, 1, 1));
+}
+
+#[test]
+fn production_snapshot_budget_refusal_preserves_previous_copy() {
+    use clipboard::SaveError;
+    for reason in [SaveError::Metadata, SaveError::TooLarge, SaveError::TimedOut] {
+        let slot = Slot::new();
+        slot.arm(None);
+        let previous = Cell::new("previous copy");
+        let result = publication_mode(false, false, &SnapshotOutcome::Skipped(Some(reason)), Restrictions::Normal)
+            .and_then(|reversible| {
+                assert!(!reversible);
+                commit_without_restore(
+                    &slot,
+                    || Ok(chord_target("msedge.exe")),
+                    || false,
+                    || {
+                        previous.set("overwritten");
+                        Some(1)
+                    },
+                )
+            });
+        assert!(matches!(result, Err(PasteOutcome::ClipboardUnsafe)));
+        assert_eq!(previous.get(), "previous copy");
+    }
+    #[cfg(feature = "test-hooks")]
+    assert_eq!(
+        publication_mode(
+            false,
+            false,
+            &SnapshotOutcome::Skipped(Some(SaveError::TooLarge)),
+            Restrictions::TinySnapshot
+        ),
+        Ok(false)
+    );
+}

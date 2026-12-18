@@ -3,8 +3,12 @@
 use std::time::Duration;
 
 pub(super) const MODIFIER_WAIT_LIMIT: Duration = Duration::from_secs(2);
-pub(super) const MARKERS: [&str; 3] =
-    ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard", "ExcludeClipboardContentFromMonitorProcessing"];
+pub(super) const MARKERS: [&str; 4] = [
+    "CanIncludeInClipboardHistory",
+    "CanUploadToCloudClipboard",
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "GemVoiceTransientDictation",
+];
 
 pub(super) const LEGACY_MARKER: &str = "Clipboard Viewer Ignore";
 
@@ -83,7 +87,7 @@ mod tests {
         for exe in ["javaw.exe", "JAVA", "Code.exe", "chrome", ""] {
             assert!(!terminal(exe));
         }
-        assert_eq!(MARKERS.len(), 3);
+        assert_eq!(MARKERS.len(), 4);
         assert!(!MARKERS.contains(&LEGACY_MARKER));
         assert!(MARKERS.iter().all(|s| !s.contains('\0') && !s.is_empty()));
     }

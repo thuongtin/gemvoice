@@ -9,6 +9,7 @@
 //! compiles unchanged on both.
 
 pub mod audio;
+mod audio_reopen;
 pub mod ducking;
 
 #[cfg(target_os = "macos")]

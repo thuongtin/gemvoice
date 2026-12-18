@@ -102,6 +102,36 @@ fn release_and_escape_during_startup_revoke_capture_without_stop_or_transcriptio
 }
 
 #[test]
+fn new_chord_during_hold_tail_preserves_recording_but_explicit_cancel_stops_it() {
+    for escape in [true, false] {
+        let mut f = Fixture::new();
+        let option = Modifiers { option: true, ..Modifiers::NONE };
+        f.runner.matcher = Matcher::new(crate::hotkey::Hotkey::option());
+        lock(&f.runner.shared.data).settings.hotkey_mode = HotkeyMode::Hold;
+        let press = KeyInput::Flags { modifiers: option };
+        f.key(press);
+        let request = (f.audio)().unwrap();
+        let cancelled = request.cancelled.clone();
+        f.deliver(request, true);
+        let at = Instant::now();
+        f.runner.handle(Command::Key(KeyInput::Flags { modifiers: Modifiers::NONE }, at));
+        f.runner.handle(Command::Key(press, at));
+        f.runner.handle(Command::Key(KeyInput::Down { code: 123, modifiers: option, repeat: false }, at));
+        assert!(f.runner.held_session.is_none());
+        assert_eq!(f.view().phase, Phase::Recording);
+        assert!(!cancelled.load(Ordering::Acquire));
+        if escape {
+            f.runner.handle(Command::Key(down(KEY_ESCAPE), at));
+        } else {
+            f.runner.handle(Command::Cancel(at));
+        }
+        assert_eq!(f.view().phase, Phase::Idle);
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!((f.audio)().is_none());
+    }
+}
+
+#[test]
 fn live_mode_streams_the_recording_and_cancel_ends_the_worker() {
     let mut f = Fixture::new();
     // A refused port: the worker fails fast instead of reading the Keychain.

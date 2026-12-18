@@ -16,7 +16,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::clipboard_policy::{self, Save};
 
 /// The most a fixture clipboard may hold before snapshotting is refused.
-const MAX_SAVED_BYTES: usize = 128 * 1024 * 1024;
+const MAX_SAVED_BYTES: usize = 64 * 1024 * 1024;
+const SNAPSHOT_TIME_BUDGET: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy)]
 pub(super) enum OpenPhase {
@@ -254,12 +255,15 @@ impl Snapshot {
 pub enum SaveError {
     /// Another app kept the clipboard open.
     Busy,
+    Metadata,
+    Concealed,
     /// A format is only a handle that cannot be copied.
     Unsupported,
     /// The owner did not render a format, or its data was unreadable.
     Unreadable,
     /// More than [`MAX_SAVED_BYTES`].
     TooLarge,
+    TimedOut,
     Cancelled,
 }
 
@@ -293,20 +297,29 @@ impl Session<'_> {
         tiny: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<Snapshot, (SaveError, Option<u32>)> {
+        let started = Instant::now();
+        let ids = self.formats().map_err(|_| (SaveError::Metadata, None))?;
+        let markers = marker_blocks(register_format).ok_or((SaveError::Metadata, None))?;
         let budget = if tiny { 1 } else { MAX_SAVED_BYTES };
-        let plan = clipboard_policy::plan(&self.formats()?, |f| clipboard_policy::ole_marker(&format_name(f)))
-            .map_err(|f| (SaveError::Unsupported, Some(f)))?;
-        capture(plan, budget, cancelled, |format, how, left| match how {
-            Save::Global => read_global(format, left).map(Data::Global),
-            Save::EnhMetafile => read_metafile(left).map(Data::EnhMetafile),
-            Save::OleMarker | Save::Synthesized => unreachable!("skipped before reading"),
-        })
+        capture_marked(
+            ids,
+            markers,
+            budget,
+            cancelled,
+            || started.elapsed(),
+            format_name,
+            |format, how, left| match how {
+                Save::Global => read_global(format, left).map(Data::Global),
+                Save::EnhMetafile => read_metafile(left).map(Data::EnhMetafile),
+                Save::OleMarker | Save::Synthesized => unreachable!("skipped before reading"),
+            },
+        )
     }
 
     /// Empties the clipboard and puts `snapshot` back. Every block is made
     /// before the clipboard is emptied. Whether every format went in.
     pub fn put_back(&self, snapshot: &Snapshot) -> bool {
-        self.publish(snapshot, false, || true)
+        self.publish(snapshot, true, || true)
     }
 
     fn publish(&self, snapshot: &Snapshot, stop_on_error: bool, ready: impl FnOnce() -> bool) -> bool {
@@ -344,14 +357,7 @@ impl Session<'_> {
     /// Publish exclusion formats first. A refused marker must never leave
     /// an unmarked transcript available to clipboard history or cloud sync.
     pub(super) fn put_transient(&self, text: &str, ready: impl FnOnce() -> bool) -> bool {
-        use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
-        let plan = transient(text, |name| {
-            let wide: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
-            // SAFETY: the name is NUL-terminated and lives through registration.
-            let id = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
-            (id != 0).then_some(id)
-        });
-        plan.is_some_and(|snapshot| self.publish(&snapshot, true, ready))
+        transient(text, register_format).is_some_and(|snapshot| self.publish(&snapshot, true, ready))
     }
 
     /// Empties the clipboard and puts `text` there, unmarked (the Copy button).
@@ -369,10 +375,37 @@ impl Session<'_> {
     }
 }
 
+fn capture_marked(
+    mut ids: Vec<u32>,
+    markers: Vec<(u32, Data)>,
+    budget: usize,
+    cancelled: impl Fn() -> bool,
+    elapsed: impl Fn() -> Duration,
+    name: impl Fn(u32) -> String,
+    read: impl FnMut(u32, Save, usize) -> Read<Data>,
+) -> Result<Snapshot, (SaveError, Option<u32>)> {
+    let own = markers[3].0;
+    if clipboard_policy::concealed(&ids, markers[2].0, own) {
+        return Err((SaveError::Concealed, None)); // Not an empty, restorable clipboard.
+    }
+    let own = ids.contains(&own);
+    if own {
+        ids.retain(|id| !markers.iter().any(|(format, _)| id == format));
+    }
+    let plan = clipboard_policy::plan(&ids, |id| clipboard_policy::ole_marker(&name(id)))
+        .map_err(|id| (SaveError::Unsupported, Some(id)))?;
+    let mut saved = capture(plan, budget, cancelled, elapsed, read)?;
+    if own {
+        saved.0.splice(..0, markers);
+    }
+    Ok(saved)
+}
+
 fn capture(
     plan: Vec<(u32, Save)>,
     budget: usize,
     cancelled: impl Fn() -> bool,
+    elapsed: impl Fn() -> Duration,
     mut read: impl FnMut(u32, Save, usize) -> Read<Data>,
 ) -> Result<Snapshot, (SaveError, Option<u32>)> {
     let mut saved = Vec::with_capacity(plan.len());
@@ -385,7 +418,13 @@ fn capture(
         if matches!(how, Save::Synthesized | Save::OleMarker) {
             continue;
         }
+        if elapsed() >= SNAPSHOT_TIME_BUDGET {
+            return Err((SaveError::TimedOut, None));
+        }
         let read = read(format, how, budget - total);
+        if elapsed() >= SNAPSHOT_TIME_BUDGET {
+            return Err((SaveError::TimedOut, None));
+        }
         let data = match read {
             Read::Data(data) => data,
             Read::Nothing => {
@@ -395,13 +434,21 @@ fn capture(
             Read::Failed => return Err((SaveError::Unreadable, Some(format))),
             Read::TooLarge => return Err((SaveError::TooLarge, None)),
         };
-        total += data.bytes().len();
+        total = total.checked_add(data.bytes().len()).filter(|n| *n <= budget).ok_or((SaveError::TooLarge, None))?;
         saved.push((format, data));
     }
     Ok(Snapshot(saved, unrendered))
 }
 
-fn transient(text: &str, mut register: impl FnMut(&str) -> Option<u32>) -> Option<Snapshot> {
+fn register_format(name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+    let wide: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: name is NUL-terminated and lives through registration.
+    let id = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+    (id != 0).then_some(id)
+}
+
+fn marker_blocks(mut register: impl FnMut(&str) -> Option<u32>) -> Option<Vec<(u32, Data)>> {
     let mut formats = Vec::new();
     for name in super::chord::MARKERS {
         formats.push((register(name)?, Data::Global(0u32.to_le_bytes().to_vec())));
@@ -411,6 +458,11 @@ fn transient(text: &str, mut register: impl FnMut(&str) -> Option<u32>) -> Optio
     if let Some(id) = register(super::chord::LEGACY_MARKER) {
         formats.push((id, Data::Global(0u32.to_le_bytes().to_vec())));
     }
+    Some(formats)
+}
+
+fn transient(text: &str, register: impl FnMut(&str) -> Option<u32>) -> Option<Snapshot> {
+    let mut formats = marker_blocks(register)?;
     let bytes = text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect();
     formats.push((u32::from(CF_UNICODETEXT), Data::Global(bytes)));
     Some(Snapshot(formats, 0))
@@ -556,6 +608,12 @@ pub fn copy(text: &str) -> Result<(), CopyError> {
     let owner = Owner::new();
     let session = owner.open().ok_or(CopyError::Busy)?;
     if session.put_text(text) { Ok(()) } else { Err(CopyError::Write) }
+}
+
+/// Leaves the transcript available for manual paste, without history or cloud sync.
+pub(super) fn copy_private(text: &str) -> bool {
+    let owner = Owner::new();
+    owner.open().is_some_and(|session| session.put_transient(text, || true))
 }
 
 #[cfg(feature = "test-hooks")]

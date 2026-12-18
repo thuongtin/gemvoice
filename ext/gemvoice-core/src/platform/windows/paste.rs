@@ -268,7 +268,17 @@ trait Write {
     /// One `EM_REPLACESEL` to the current control.
     fn replace(&mut self, target: &Target, text: &str) -> bool;
 
+    fn private_copy(&mut self, text: &str) -> bool;
+
     fn fallback(&mut self, slot: &Slot, return_to: Option<Target>, target: Target, text: &str) -> PasteOutcome;
+}
+
+fn commit_private_copy(slot: &Slot, text: &str, copy: impl FnOnce(&str) -> bool) -> PasteOutcome {
+    match slot.take() {
+        Ok(()) if copy(text) => PasteOutcome::Copied,
+        Ok(()) => PasteOutcome::Failed,
+        Err(reason) => reason,
+    }
 }
 
 /// The starting target only serves as a possible fallback during lookup.
@@ -299,6 +309,7 @@ fn deliver_with(
             Ok(()) => (PasteOutcome::Failed, Some("replace")),
             Err(outcome) => (outcome, None),
         },
+        Decision::HiddenOwn => (commit_private_copy(slot, text, |text| write.private_copy(text)), Some("private_copy")),
         Decision::Clipboard(target) => (write.fallback(slot, return_to, target, text), Some("clipboard")),
         Decision::NoTarget => (slot.settle(PasteOutcome::NoTarget), None),
         Decision::ReadOnly => (slot.settle(PasteOutcome::ReadOnly), None),
@@ -340,6 +351,10 @@ struct SystemWrite {
 impl Write for SystemWrite {
     fn replace(&mut self, target: &Target, text: &str) -> bool {
         replace_selection(target.control, text)
+    }
+
+    fn private_copy(&mut self, text: &str) -> bool {
+        crate::platform::clipboard::copy_private(text)
     }
 
     fn fallback(&mut self, slot: &Slot, return_to: Option<Target>, target: Target, text: &str) -> PasteOutcome {
