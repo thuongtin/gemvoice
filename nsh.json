@@ -1,8 +1,8 @@
 {
   "name": "GemVoice",
   "id": "com.thuongtin.gemvoice",
-  "version": "0.3.5",
-  "build": 14,
+  "version": "0.3.6",
+  "build": 15,
   "icon": "assets/AppIcon.png",
   "updater": {
     "github": "thuongtin/gemvoice",
