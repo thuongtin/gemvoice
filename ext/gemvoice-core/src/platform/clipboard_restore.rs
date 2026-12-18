@@ -1,6 +1,15 @@
 //! The caller serializes preparation, publication and completion with the
 //! native clipboard operations. Never hold that lock across a restore delay.
 
+/// Adopt a post-close sequence only when the open session verifies ownership.
+#[cfg(any(windows, test))]
+pub(super) fn settled_mark_from(written: u32, probe: impl FnOnce() -> Option<(bool, u32)>) -> u32 {
+    match probe() {
+        Some((true, mark)) if mark != 0 => mark,
+        _ => written,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Decision<S> {
     Restore(S),
@@ -36,6 +45,18 @@ impl<S, M: Eq + Copy> ClipboardRestore<S, M> {
     pub fn keep(&mut self, generation: u64) {
         if generation == self.generation {
             self.pending = None;
+        }
+    }
+
+    /// The board's mark moved after publication without a new owner
+    /// (Windows synthesizes text formats when the clipboard closes): the
+    /// pending restore follows it. A newer generation is left alone.
+    #[cfg(any(windows, test))]
+    pub fn remark(&mut self, generation: u64, mark: M) {
+        if self.generation == generation
+            && let Some((expected, _)) = self.pending.as_mut()
+        {
+            *expected = mark;
         }
     }
 
@@ -85,6 +106,34 @@ mod tests {
         let c = state.publish(4, 5, Some("third"));
         state.keep(c);
         assert_eq!(state.finish(c, 5), Decision::Superseded);
+    }
+
+    #[test]
+    fn settled_mark_follows_only_a_nonzero_owned_sequence() {
+        for (probe, expected) in [(None, 1), (Some((false, 4)), 1), (Some((true, 0)), 1), (Some((true, 4)), 4)] {
+            let mut state = ClipboardRestore::new();
+            let generation = state.publish(0, 1, Some("original"));
+            let mark = settled_mark_from(1, || probe);
+            assert_eq!(mark, expected);
+            if mark != 1 {
+                state.remark(generation, mark);
+            }
+            assert!(state.owns(expected));
+            assert!(!state.owns(if expected == 1 { 4 } else { 1 }));
+        }
+    }
+
+    #[test]
+    fn a_mark_moved_by_the_close_still_restores_and_carries_over() {
+        let mut state = ClipboardRestore::new();
+        let a = state.publish(0, 1, Some("user"));
+        state.remark(a, 4);
+        assert!(state.owns(4), "the next paste carries the original over");
+        let b = state.publish(4, 5, Some("transcript"));
+        state.remark(a, 9);
+        assert!(state.owns(5), "an older generation does not move the newer mark");
+        state.remark(b, 8);
+        assert_eq!(state.finish(b, 8), Decision::Restore("user"));
     }
 
     proptest! {

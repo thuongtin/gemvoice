@@ -23,15 +23,20 @@ const SNAPSHOT_TIME_BUDGET: Duration = Duration::from_millis(150);
 pub(super) enum OpenPhase {
     Explicit,
     SnapshotPublish,
+    Settle,
     Restore,
 }
 
 impl OpenPhase {
-    fn budget(self) -> Duration {
+    pub(super) fn budget(self) -> Duration {
         Duration::from_millis(match self {
-            Self::Explicit | Self::SnapshotPublish => 180,
+            Self::Explicit | Self::SnapshotPublish | Self::Settle => 180,
             Self::Restore => 350,
         })
+    }
+
+    pub(super) fn pumps_owner(self) -> bool {
+        matches!(self, Self::Settle | Self::Restore)
     }
 }
 
@@ -112,9 +117,10 @@ impl Owner {
             },
             || start.elapsed(),
             |delay| {
-                // Explicit Copy may run on the UI thread. Only a restore
-                // still owns a published clipboard and needs a pump here.
-                if matches!(phase, OpenPhase::Restore) {
+                // Settle and Restore run on gemvoice-paste while our window can
+                // still own the clipboard. Pump WM_DESTROYCLIPBOARD so another
+                // app's EmptyClipboard can finish without stalling our retry.
+                if phase.pumps_owner() {
                     self.wait(delay);
                 } else {
                     std::thread::sleep(delay);
