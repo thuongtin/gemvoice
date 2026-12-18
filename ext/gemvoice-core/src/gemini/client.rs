@@ -265,19 +265,8 @@ impl Client {
         options: &TranscribeOptions,
         cancel: &AtomicBool,
     ) -> Result<Transcript, GeminiError> {
-        self.dictation(mime, data, options, cancel, None)
-    }
-
-    pub(crate) fn dictation(
-        &self,
-        mime: &str,
-        data: &[u8],
-        options: &TranscribeOptions,
-        cancel: &AtomicBool,
-        instruction: Option<&str>,
-    ) -> Result<Transcript, GeminiError> {
         let timeout = inline_timeout(data.len(), self.config.request_timeout);
-        self.generate_payload(super::request::dictation_payload(mime, data, options, instruction), timeout, cancel)
+        self.generate_payload(super::request::inline_payload(mime, data, options), timeout, cancel)
     }
 
     /// Transcribes a file: inline when small, through the Files API when
@@ -455,8 +444,8 @@ impl Client {
 }
 
 /// Sends one request with `send`, reads the body and logs the exchange
-/// (endpoint, status, sizes, time and the error code; never headers, bodies
-/// or the error's text, which comes from the response).
+/// (endpoint, status, sizes, timing and fixed error code; never headers,
+/// payloads or API response messages).
 fn exchange(
     endpoint: &str,
     attempt: u32,

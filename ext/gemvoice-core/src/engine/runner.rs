@@ -483,7 +483,9 @@ impl Runner {
         });
         // AX/UIA work is dispatched only after the HUD edge and recorder open.
         self.shared.observation.stop(false);
-        dispatch(reader, settings.field_context_enabled, self.cancel.clone());
+        // Live reads only app identity at startup. Field observation waits
+        // until the released recording passes the speech gate.
+        dispatch(reader, settings.field_context_enabled && !live_hud, self.cancel.clone());
         debug_log::event("dictation.opening", json!({"session":session, "publish_us":published.as_micros()}));
     }
 
@@ -579,7 +581,14 @@ impl Runner {
         }
         self.publish();
         match live {
-            Some(live) => live.finish(recording),
+            Some(live) => {
+                let context = settings.field_context_enabled.then(|| {
+                    let (pending, reader) = Pending::channel();
+                    reader.start(true, self.cancel.clone());
+                    pending
+                });
+                live.finish(recording, context);
+            }
             None => self.spawn_transcription(recording),
         }
     }

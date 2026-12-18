@@ -92,6 +92,19 @@ fn context_is_dispatched_after_hud_wake_and_mic_open() {
 }
 
 #[test]
+fn live_does_not_request_field_observation_at_start() {
+    let mut f = Fixture::new();
+    let shared = f.runner.shared.clone();
+    lock(&shared.data).settings.dictation_mode = DictationMode::Live;
+    // Keep client preflight blocked until cancellation so no worker reads
+    // the Keychain or opens a connection in this runner-only test.
+    let _preflight = lock(&shared.client);
+    f.runner.start_with_context(Instant::now(), |_reader, enabled, _| assert!(!enabled));
+    assert!(f.runner.live.is_some());
+    f.key(down(KEY_ESCAPE));
+}
+
+#[test]
 fn first_wake_precedes_preflight_and_audio_clock() {
     let mut f = Fixture::new();
     let request = f.press();

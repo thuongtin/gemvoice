@@ -96,8 +96,8 @@ pub fn from_http(status: u16, body: &str) -> GeminiError {
         .unwrap_or_default()
         .to_owned();
     let message = {
-        let raw = if parsed.message.is_empty() { body.trim() } else { parsed.message.as_str() };
-        let short: String = redact_secrets(raw).chars().take(300).collect();
+        // Unstructured error bodies may be arbitrary content from a proxy.
+        let short: String = redact_secrets(&parsed.message).chars().take(300).collect();
         if short.is_empty() { format!("HTTP {status}") } else { short }
     };
     if reason == "API_KEY_INVALID" || status == 401 {
@@ -163,6 +163,7 @@ mod tests {
             matches!(from_http(400, r#"{"error":{"message":"bad","status":"INVALID_ARGUMENT"}}"#), GeminiError::InvalidRequest(m) if m == "bad")
         );
         assert!(!from_http(400, "{}").is_retryable());
+        assert_eq!(from_http(400, "unstructured response"), GeminiError::InvalidRequest("HTTP 400".into()));
     }
 
     #[test]
