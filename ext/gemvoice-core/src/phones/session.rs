@@ -179,7 +179,7 @@ fn report(view: &PhoneView) -> (ServerMessage, bool) {
 
 fn link(shared: &Shared, socket: &mut Socket, phone: &PairedPhone) {
     *lock(&shared.connected).entry(phone.id.clone()).or_default() += 1;
-    debug_log::event("phones.link", json!({ "id": phone.id, "event": "open" }));
+    debug_log::event("phones.link", json!({ "id": phone.id, "state": "open" }));
     let hello =
         ServerMessage::Hello { mac: shared.host.mac_name(), mode: shared.host.mode(), api_version: API_VERSION };
     let mut reason = "closed";
@@ -238,7 +238,7 @@ fn link(shared: &Shared, socket: &mut Socket, phone: &PairedPhone) {
             connected.remove(&phone.id);
         }
     }
-    debug_log::event("phones.link", json!({ "id": phone.id, "event": "close", "reason": reason }));
+    debug_log::event("phones.link", json!({ "id": phone.id, "state": "closed", "reason": reason }));
 }
 
 /// Handles one message; false when the link should close.
