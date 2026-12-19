@@ -14,7 +14,9 @@ import com.thuongtin.gemvoice.link.Pairer
 import com.thuongtin.gemvoice.link.Pairing
 import com.thuongtin.gemvoice.link.PairingStore
 import com.thuongtin.gemvoice.link.Protocol
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -49,7 +51,18 @@ class LinkViewModel(application: Application) : AndroidViewModel(application) {
     private var watchers: List<Job> = emptyList()
     private var foreground = false
     private var pressStarted = false
-    private val mic = MicStreamer(onFrame = { frame -> link?.send(frame) }, onLevel = { _level.value = it })
+    private var cancelWait: Job? = null
+
+    /** A frame of the current dictation could not be queued: the Mac would paste a transcript with a gap. */
+    private val dropped = AtomicBoolean(false)
+    private val mic = MicStreamer(
+        onFrame = { frame ->
+            if (link?.send(frame) != true && dropped.compareAndSet(false, true)) {
+                viewModelScope.launch { abandon("The connection is too slow. The dictation was cancelled.") }
+            }
+        },
+        onLevel = { _level.value = it },
+    )
 
     /** The app came to the front or went away: the link and the microphone live only in front. */
     fun setForeground(front: Boolean) {
@@ -113,11 +126,9 @@ class LinkViewModel(application: Application) : AndroidViewModel(application) {
         val client = link ?: return
         if (_connection.value !is Connection.Online || _dictation.value.phase != Phase.Idle) return
         if (!client.send(Protocol.START)) return
+        dropped.set(false)
         _dictation.update(Dictation::started)
-        if (!mic.start(viewModelScope)) {
-            client.send(Protocol.CANCEL)
-            _dictation.update { Dictation.failed(it, "The microphone could not be opened.") }
-        }
+        if (!mic.start(viewModelScope)) abandon("The microphone could not be opened.")
     }
 
     /** Ends the recording; the Mac transcribes and pastes. */
@@ -125,14 +136,39 @@ class LinkViewModel(application: Application) : AndroidViewModel(application) {
         if (_dictation.value.phase != Phase.Recording) return
         _dictation.update(Dictation::stopped)
         val client = link
-        mic.stop { client?.send(Protocol.STOP) }
+        // A frame that could not be queued is a gap in the audio: cancel instead of pasting it.
+        mic.stop { client?.send(if (dropped.get()) Protocol.CANCEL else Protocol.STOP) }
     }
 
     fun cancel() {
-        if (_dictation.value.phase == Phase.Idle) return
+        if (!_dictation.value.phase.running) return
+        sendCancel()
+        _dictation.update(Dictation::cancelled)
+    }
+
+    /** Gives up on the running dictation because of [message]; the Mac is told to cancel it. */
+    private fun abandon(message: String) {
+        if (!_dictation.value.phase.running) return
+        sendCancel()
+        _dictation.update { Dictation.abandoned(it, message) }
+    }
+
+    /**
+     * Stops the microphone and cancels on the Mac. The phone stays in [Phase.Cancelling] until
+     * the Mac's result arrives; if it never does, the link is opened afresh, which ends the
+     * Mac's dictation as a dropped link does.
+     */
+    private fun sendCancel() {
         val client = link
         mic.stop { client?.send(Protocol.CANCEL) }
-        _dictation.update(Dictation::cancelled)
+        cancelWait?.cancel()
+        cancelWait = viewModelScope.launch {
+            delay(CANCEL_WAIT_MS)
+            if (_dictation.value.phase == Phase.Cancelling && link === client) {
+                disconnect()
+                if (foreground) connect()
+            }
+        }
     }
 
     private fun connect() {
@@ -162,8 +198,12 @@ class LinkViewModel(application: Application) : AndroidViewModel(application) {
         client.start(viewModelScope)
     }
 
+    /** Closes the link; the Mac cancels a dictation whose link closed, so nothing is left waiting. */
     private fun disconnect() {
         cancel()
+        cancelWait?.cancel()
+        cancelWait = null
+        _dictation.update(Dictation::lost)
         watchers.forEach(Job::cancel)
         watchers = emptyList()
         link?.stop()
@@ -179,5 +219,9 @@ class LinkViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         disconnect()
+    }
+
+    private companion object {
+        const val CANCEL_WAIT_MS = 10_000L
     }
 }

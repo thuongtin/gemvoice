@@ -81,7 +81,7 @@ fun MainScreen(
         val ready = pairing != null && connection is Connection.Online
         TalkButton(dictation.phase, level, ready, onTalkDown, onTalkUp, Modifier.align(Alignment.CenterHorizontally))
         Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
-            val running = dictation.phase != Phase.Idle
+            val running = dictation.phase.running
             TextButton(onClick = onCancel, enabled = running, modifier = Modifier.alpha(if (running) 1f else 0f)) {
                 Text("Cancel", color = Palette.ink2)
             }
@@ -119,6 +119,7 @@ private fun hint(pairing: Pairing?, connection: Connection, dictation: Dictation
     dictation.phase == Phase.Recording -> "Listening. Release or tap to paste on the Mac"
     dictation.phase == Phase.Transcribing -> "Transcribing on the Mac"
     dictation.phase == Phase.Pasting -> "Pasting on the Mac"
+    dictation.phase == Phase.Cancelling -> "Cancelling on the Mac"
     else -> "Hold to talk, or tap to start"
 }
 
@@ -139,7 +140,7 @@ private fun Transcript(pairing: Pairing?, connection: Connection, dictation: Dic
             Button(onClick = onPair) { Text("Pair with a Mac") }
             return@Column
         }
-        val running = dictation.phase != Phase.Idle
+        val running = dictation.phase.running
         val words = if (running) dictation.words else dictation.result
         val placeholder = when {
             running && dictation.live -> "Listening..."

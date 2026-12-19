@@ -2,8 +2,17 @@ package com.thuongtin.gemvoice.ui
 
 import com.thuongtin.gemvoice.link.ServerMessage
 
-/** Where a dictation started from this phone is, as far as the phone knows. */
-enum class Phase { Idle, Recording, Transcribing, Pasting }
+/**
+ * Where a dictation started from this phone is, as far as the phone knows. [Cancelling]
+ * waits for the Mac to end a dictation the phone gave up on: messages carry no session,
+ * so a new dictation may only start once the old one's result is in.
+ */
+enum class Phase {
+    Idle, Recording, Transcribing, Pasting, Cancelling;
+
+    /** A dictation runs and can still be stopped or cancelled. */
+    val running: Boolean get() = this == Recording || this == Transcribing || this == Pasting
+}
 
 /** What the main screen shows about the current or last dictation. */
 data class DictationUi(
@@ -27,34 +36,49 @@ object Dictation {
 
     fun stopped(ui: DictationUi): DictationUi = if (ui.phase == Phase.Recording) ui.copy(phase = Phase.Transcribing) else ui
 
-    fun cancelled(ui: DictationUi): DictationUi = ui.copy(phase = Phase.Idle, words = "", message = "Cancelled", ok = true)
+    /** The phone cancelled; the Mac's result for it is still to come. */
+    fun cancelled(ui: DictationUi): DictationUi = ui.copy(phase = Phase.Cancelling, words = "", message = "Cancelled", ok = true)
+
+    /** The phone gave up on a dictation it had started (sent a cancel) because of [message]. */
+    fun abandoned(ui: DictationUi, message: String): DictationUi =
+        ui.copy(phase = Phase.Cancelling, words = "", message = message, ok = false)
 
     fun failed(ui: DictationUi, message: String): DictationUi = ui.copy(phase = Phase.Idle, words = "", message = message, ok = false)
 
     /** The link dropped: a running dictation is over (the Mac cancels it too). */
-    fun lost(ui: DictationUi): DictationUi =
-        if (ui.phase == Phase.Idle) ui else failed(ui, "The connection to the Mac dropped.")
+    fun lost(ui: DictationUi): DictationUi = when (ui.phase) {
+        Phase.Idle -> ui
+        Phase.Cancelling -> ui.copy(phase = Phase.Idle)
+        else -> failed(ui, "The connection to the Mac dropped.")
+    }
 
     fun onServer(ui: DictationUi, message: ServerMessage): DictationUi = when (message) {
         is ServerMessage.State -> {
             val reported = phaseOf(message.phase)
-            if (ui.phase == Phase.Idle || reported == null) {
+            if (!ui.phase.running || reported == null) {
                 ui
             } else {
                 val phase = if (reported.ordinal > ui.phase.ordinal) reported else ui.phase
                 ui.copy(phase = phase, live = message.live, words = message.text, message = message.message)
             }
         }
-        is ServerMessage.Result -> DictationUi(
-            phase = Phase.Idle,
-            live = ui.live,
-            result = message.text,
-            message = message.message ?: if (message.ok) "Pasted" else "Nothing was transcribed",
-            ok = message.ok,
-        )
-        is ServerMessage.Error -> when (message.code) {
-            "busy" -> failed(ui, "The Mac is already dictating.")
-            else -> if (ui.phase == Phase.Idle) ui else failed(ui, "The Mac refused the dictation (${message.code}).")
+        is ServerMessage.Result -> if (ui.phase == Phase.Cancelling && !message.ok) {
+            // The cancelled dictation ended as the phone asked: keep what the phone said about it.
+            ui.copy(phase = Phase.Idle)
+        } else {
+            DictationUi(
+                phase = Phase.Idle,
+                live = ui.live,
+                result = message.text,
+                message = message.message ?: if (message.ok) "Pasted" else "Nothing was transcribed",
+                ok = message.ok,
+            )
+        }
+        is ServerMessage.Error -> when {
+            ui.phase == Phase.Cancelling -> ui.copy(phase = Phase.Idle)
+            message.code == "busy" -> failed(ui, "The Mac is already dictating.")
+            ui.phase == Phase.Idle -> ui
+            else -> failed(ui, "The Mac refused the dictation (${message.code}).")
         }
         else -> ui
     }
