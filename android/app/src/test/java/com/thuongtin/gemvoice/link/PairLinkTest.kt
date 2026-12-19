@@ -3,6 +3,7 @@ package com.thuongtin.gemvoice.link
 import kotlin.random.Random
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import okhttp3.Request
 import org.junit.Test
 
 class PairLinkTest {
@@ -44,9 +45,13 @@ class PairLinkTest {
         assertNull(Endpoint.parse("[fd7a::1]"))
         assertNull(Endpoint.parse("10.0.0.1"))
         assertNull(Endpoint.parse("10.0.0.1:0"))
+        assertEquals(Endpoint("fd7a:115c:a1e0::e63b:da7e", 47832), Endpoint.parse("[fd7a:115c:a1e0::e63b:da7e]:47832"))
+        assertNull(Endpoint.parse("[a:b]:47832"))
+        assertNull(Endpoint.parse("[1:2:3:4:5:6:7:8:9]:47832"))
+        assertNull(Endpoint.parse("[::1::2]:47832"))
     }
 
-    /** Property: no input, random or a mutation of a valid link, makes the parser throw. */
+    /** Property: no input, random or a mutation of a valid link, makes the parser, or the request it leads to, throw. */
     @Test
     fun neverThrowsOnMutatedInput() {
         val random = Random(47832)
@@ -57,8 +62,11 @@ class PairLinkTest {
             val mutated = String(chars).take(random.nextInt(1, chars.size + 1))
             PairLink.parse(mutated)?.let { link ->
                 check(link.endpoints.isNotEmpty() && link.fingerprint.length == 64 && link.code.isNotBlank())
+                link.endpoints.forEach { Request.Builder().url("https://${it.authority()}${Protocol.PAIR_PATH}") }
             }
             PairLink.parse(String(CharArray(random.nextInt(0, 80)) { alphabet[random.nextInt(alphabet.length)] }))
+            val bracketed = "[" + String(CharArray(random.nextInt(1, 40)) { "0123456789abcdef:."[random.nextInt(18)] }) + "]:47832"
+            Endpoint.parse(bracketed)?.let { Request.Builder().url("https://${it.authority()}/") }
         }
     }
 }

@@ -3,7 +3,8 @@
 //! block to the same [`Feeder`] a device callback uses, so levels, the HUD
 //! waveform, the Live tap and the recording are the ones a local microphone
 //! gets. Blocks that arrive before the stream plays wait (at most
-//! [`PENDING_SECS`]); nothing is fed after the stream is dropped.
+//! [`PENDING_SECS`]; more would leave a gap, so it fails the recording);
+//! nothing is fed after the stream is dropped.
 
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,8 +21,12 @@ const PENDING_SECS: usize = 2;
 struct Inner {
     feeder: Option<Feeder>,
     playing: bool,
+    /// The stream has played once: audio held back after that (a pause) is not part of the recording.
+    started: bool,
     /// The stream was dropped, or the phone hung up.
     closed: bool,
+    /// More audio arrived before the stream played than [`PENDING_SECS`] holds.
+    overflowed: bool,
     pending: Vec<f32>,
     scratch: Vec<f32>,
 }
@@ -61,10 +66,17 @@ impl RemoteMic {
             .extend(bytes.as_chunks::<2>().0.iter().map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0));
         match (&mut inner.feeder, inner.playing) {
             (Some(feeder), true) => feeder.feed(&inner.scratch),
+            _ if inner.started => {}
             _ => {
                 let room = (PENDING_SECS * REMOTE_RATE as usize).saturating_sub(inner.pending.len());
-                let n = room.min(inner.scratch.len());
-                inner.pending.extend_from_slice(&inner.scratch[..n]);
+                if inner.scratch.len() > room {
+                    // Dropping the rest would paste a transcript with a gap: end the audio instead.
+                    inner.overflowed = true;
+                    inner.closed = true;
+                    inner.pending = Vec::new();
+                    return false;
+                }
+                inner.pending.extend_from_slice(&inner.scratch);
             }
         }
         true
@@ -91,10 +103,14 @@ impl Tap {
     pub(super) fn play(&self) -> Result<(), String> {
         let mut guard = self.0.lock();
         let inner = &mut *guard;
+        if inner.overflowed {
+            return Err("the Mac was not ready for the phone's audio in time".into());
+        }
         if inner.closed {
             return Err("the phone stopped sending audio".into());
         }
         inner.playing = true;
+        inner.started = true;
         let pending = std::mem::take(&mut inner.pending);
         if let Some(feeder) = inner.feeder.as_mut()
             && !pending.is_empty()
@@ -165,15 +181,40 @@ mod tests {
     }
 
     #[test]
-    fn pending_audio_is_capped_and_a_closed_mic_refuses_play() {
+    fn audio_past_the_pending_cap_fails_the_recording() {
         let mic = RemoteMic::new();
         let block = pcm(&vec![1i16; REMOTE_RATE as usize]);
-        for _ in 0..5 {
+        for _ in 0..PENDING_SECS {
             assert!(mic.push_pcm16(&block));
         }
         assert_eq!(mic.lock().pending.len(), PENDING_SECS * REMOTE_RATE as usize);
+        assert!(!mic.push_pcm16(&pcm(&[1])), "one more sample would be dropped");
+        assert!(mic.is_closed());
+        let tap = Tap(mic.clone());
+        assert!(tap.play().unwrap_err().contains("not ready"));
+    }
+
+    #[test]
+    fn audio_after_a_pause_is_left_out_without_failing() {
+        let levels = Arc::new(Levels::new());
+        let mic = RemoteMic::new();
+        let mut active = open(mic.clone(), true, &levels, Instant::now());
+        active.stream.play().unwrap();
+        assert!(mic.push_pcm16(&pcm(&[8192])));
+        active.stream.pause();
+        let block = pcm(&vec![1i16; REMOTE_RATE as usize]);
+        for _ in 0..=PENDING_SECS {
+            assert!(mic.push_pcm16(&block));
+        }
+        active.drain();
+        assert_eq!(active.buffer, vec![0.25]);
+    }
+
+    #[test]
+    fn a_closed_mic_refuses_play() {
+        let mic = RemoteMic::new();
         let tap = Tap(mic.clone());
         mic.close();
-        assert!(tap.play().is_err());
+        assert!(tap.play().unwrap_err().contains("stopped"));
     }
 }

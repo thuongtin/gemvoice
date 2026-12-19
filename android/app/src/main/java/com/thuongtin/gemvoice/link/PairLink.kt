@@ -1,6 +1,7 @@
 package com.thuongtin.gemvoice.link
 
 import java.net.URLDecoder
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** One address the Mac listens on: an IPv4 or IPv6 literal and a port. */
 data class Endpoint(val host: String, val port: Int) {
@@ -22,7 +23,10 @@ data class Endpoint(val host: String, val port: Int) {
                 text.substring(0, colon) to text.substring(colon + 1)
             }
             val number = port.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
-            return if (isIpLiteral(host)) Endpoint(host, number) else null
+            if (!isIpLiteral(host)) return null
+            val endpoint = Endpoint(host, number)
+            // The full check of the literal (`[a:b]` has the right letters but is no IPv6 address) is the URL the link opens.
+            return endpoint.takeIf { "https://${it.authority()}/".toHttpUrlOrNull() != null }
         }
 
         private fun isIpLiteral(host: String): Boolean {
