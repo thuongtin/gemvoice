@@ -14,6 +14,11 @@ import okhttp3.OkHttpClient
  * Trusts exactly one certificate: the Mac's self-signed one, by the SHA-256 of its
  * DER bytes from the pairing QR code. The pin is the identity, so host names are not
  * compared (the Mac is reached by IP address and its address may change).
+ *
+ * Lint reports every class that implements X509TrustManager. This one is the pin
+ * itself: the Mac's certificate is self-signed and known only by the fingerprint in
+ * the QR code, which neither the platform trust manager nor a network security
+ * config can express, and both checks below refuse anything but that certificate.
  */
 @SuppressLint("CustomX509TrustManager")
 class PinnedTrust(fingerprint: String) : X509TrustManager {

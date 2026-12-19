@@ -56,12 +56,18 @@ class LinkViewModel(application: Application) : AndroidViewModel(application) {
     /** A frame of the current dictation could not be queued: the Mac would paste a transcript with a gap. */
     private val dropped = AtomicBoolean(false)
     private val mic = MicStreamer(
+        context = application,
         onFrame = { frame ->
             if (link?.send(frame) != true && dropped.compareAndSet(false, true)) {
                 viewModelScope.launch { abandon("The connection is too slow. The dictation was cancelled.") }
             }
         },
         onLevel = { _level.value = it },
+        onFailure = {
+            viewModelScope.launch {
+                if (_dictation.value.phase == Phase.Recording) abandon("The microphone stopped. The dictation was cancelled.")
+            }
+        },
     )
 
     /** The app came to the front or went away: the link and the microphone live only in front. */
@@ -121,7 +127,7 @@ class LinkViewModel(application: Application) : AndroidViewModel(application) {
         pressStarted = false
     }
 
-    /** Starts a dictation on the Mac and streams the microphone to it. Needs RECORD_AUDIO. */
+    /** Starts a dictation on the Mac and streams the microphone to it. */
     private fun begin() {
         val client = link ?: return
         if (_connection.value !is Connection.Online || _dictation.value.phase != Phase.Idle) return
@@ -190,8 +196,8 @@ class LinkViewModel(application: Application) : AndroidViewModel(application) {
                 client.messages.collect { message ->
                     val before = _dictation.value
                     _dictation.update { Dictation.onServer(it, message) }
-                    // The Mac ended or refused the dictation while the phone was still recording.
-                    if (before.phase == Phase.Recording && _dictation.value.phase == Phase.Idle) mic.stop {}
+                    // The Mac ended, refused or moved on from the recording while the phone was still recording.
+                    if (before.phase == Phase.Recording && _dictation.value.phase != Phase.Recording) mic.stop {}
                 }
             },
         )

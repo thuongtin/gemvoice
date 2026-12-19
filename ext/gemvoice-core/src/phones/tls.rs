@@ -1,4 +1,4 @@
-//! The listener's identity: a self-signed ECDSA P-256 certificate made on
+//! The listener's identity: a self-signed ECDSA P-384 certificate made on
 //! first use and kept with its key (owner-only) in the data folder. No CA
 //! vouches for it; the phone learns its SHA-256 from the pairing QR code
 //! and accepts only that certificate, so the link is encrypted and the
