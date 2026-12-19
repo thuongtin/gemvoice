@@ -4,3 +4,7 @@ local.properties
 .kotlin/
 *.iml
 .idea/
+*.jks
+*.keystore
+*.p12
+signing.properties
