@@ -20,6 +20,7 @@
 
 ## Android companion (`android/`)
 - Kotlin + Jetpack Compose (minSdk 28, targetSdk 36, AGP 8.7.3, Kotlin 2.0.21, JDK 17: `JAVA_HOME=/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home ./gradlew assembleDebug testDebugUnitTest lintDebug`). App id `com.thuongtin.gemvoice`. It pairs from the Mac's QR code (Google code scanner, a pasted link or a `gemvoice://pair` link, always confirmed), keeps the token sealed by an Android Keystore AES-GCM key, pins the Mac's certificate (`PinnedTrust`), and streams the microphone (`MicStreamer`, 100 ms frames) only while the app is in front. Hold the button for push to talk, tap to toggle. Sheets use `AppModalBottomSheet` (bottom insets only, `statusBarsPadding().padding(top = 12.dp)`, `skipPartiallyExpanded`), and every screen region has a fixed height.
+- Release APK: signed from `~/.config/gemvoice-release/android-signing.properties` (outside the repo, 600; `GEMVOICE_ANDROID_SIGNING` overrides), unsigned without it; `versionName`/`versionCode` follow `nsh.json`. Steps in `docs/android/RELEASE.md`.
 - Device checks: Pixel 10 Pro XL with `adb -s <serial>` and `install --user 0`; never install on the Samsung A32 (`RF8R31QVBDT`); never switch on Wireless debugging on the Pixel.
 
 ## Engineering Rules

@@ -1,9 +1,22 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
 }
+
+// Release signing reads a properties file kept outside the repository
+// (storeFile, storePassword, keyAlias, keyPassword). Without it the release
+// build is left unsigned. See docs/android/RELEASE.md.
+val releaseSigning: Properties? =
+    (
+        providers.environmentVariable("GEMVOICE_ANDROID_SIGNING").orNull
+            ?: "${System.getProperty("user.home")}/.config/gemvoice-release/android-signing.properties"
+    ).let(::File)
+        .takeIf { it.isFile }
+        ?.let { file -> Properties().apply { file.inputStream().use { load(it) } } }
 
 android {
     namespace = "com.thuongtin.gemvoice"
@@ -13,8 +26,19 @@ android {
         applicationId = "com.thuongtin.gemvoice"
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 17
+        versionName = "0.3.8"
+    }
+
+    signingConfigs {
+        releaseSigning?.let { props ->
+            create("release") {
+                storeFile = File(props.getProperty("storeFile"))
+                storePassword = props.getProperty("storePassword")
+                keyAlias = props.getProperty("keyAlias")
+                keyPassword = props.getProperty("keyPassword")
+            }
+        }
     }
 
     buildTypes {
@@ -22,6 +46,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
     }
 
