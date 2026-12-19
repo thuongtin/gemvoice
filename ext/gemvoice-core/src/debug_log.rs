@@ -97,8 +97,6 @@ pub fn word_count(text: &str) -> usize {
 
 fn line(name: &str, fields: Value, now: SystemTime) -> String {
     let mut map = Map::new();
-    map.insert("ts".into(), Value::String(timestamp(now)));
-    map.insert("event".into(), Value::String(name.to_owned()));
     match fields {
         Value::Object(extra) => map.extend(extra),
         Value::Null => {}
@@ -106,6 +104,9 @@ fn line(name: &str, fields: Value, now: SystemTime) -> String {
             map.insert("value".into(), other);
         }
     }
+    // Inserted last, so a field of the same name can never hide them.
+    map.insert("ts".into(), Value::String(timestamp(now)));
+    map.insert("event".into(), Value::String(name.to_owned()));
     redact_home(&redact_secrets(&Value::Object(map).to_string()), std::env::var_os("HOME").as_deref())
 }
 
@@ -230,6 +231,14 @@ mod tests {
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
         let t = UNIX_EPOCH + Duration::from_millis(1_765_411_200_123);
         assert_eq!(timestamp(t), "2025-12-11T00:00:00.123Z");
+    }
+
+    #[test]
+    fn fields_never_replace_the_event_name_or_time() {
+        let line = line("phones.link", serde_json::json!({ "event": "close", "ts": "x" }), UNIX_EPOCH);
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["event"], "phones.link");
+        assert_eq!(value["ts"], "1970-01-01T00:00:00.000Z");
     }
 
     #[test]

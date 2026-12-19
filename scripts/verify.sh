@@ -24,6 +24,14 @@ nsh build --release
 echo "== nsh package --target macos"
 nsh package --target macos
 
+echo "== android (assembleDebug, unit tests, lint)"
+ANDROID_JDK=${ANDROID_JDK:-/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home}
+if [ -d "$ANDROID_JDK" ]; then
+  (cd android && JAVA_HOME="$ANDROID_JDK" ./gradlew --console=plain -q assembleDebug testDebugUnitTest lintDebug)
+else
+  echo "skipped: no JDK 17 at $ANDROID_JDK (set ANDROID_JDK)"
+fi
+
 echo "== em dash scan"
 if git ls-files -z | xargs -0 grep -l "$(printf '\342\200\224')" 2>/dev/null; then
   echo "found U+2014 in the files above" >&2

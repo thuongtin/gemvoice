@@ -5,6 +5,7 @@
 mod hud;
 #[cfg(target_os = "macos")]
 mod hud_spaces;
+mod phones;
 mod types;
 
 use std::cell::RefCell;
@@ -310,6 +311,7 @@ impl GemVoice {
     /// The engine's live status; updates by itself.
     pub async fn status() -> Signal<Status> {
         let state = global::<Status>();
+        phones::start();
         start_pump(state);
         publish_status(state);
         sync_meter(state);
@@ -690,6 +692,7 @@ fn native(registry: &mut Registry) {
     one_instance();
     LAUNCHED_AT_LOGIN.get_or_init(read_launched_at_login);
     registry.module::<GemVoice>();
+    registry.module::<phones::GemVoicePhones>();
 }
 
 #[cfg(test)]

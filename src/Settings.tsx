@@ -1,4 +1,4 @@
-// Settings: API key, hotkey, microphone, recording, the recording pill, output, general and,
+// Settings: API key, hotkey, microphone, recording, the recording pill, output, general, phones and,
 // at the bottom, the version with diagnostics and updates.
 
 import { resource, Scroll, signal, Text, View } from "nsh";
@@ -19,6 +19,7 @@ import {
 } from "./state";
 import { Badge, Btn, Card, Field, Heading, Segmented, Toggle } from "./ui";
 import { IS_WINDOWS, KEY_STORE, KEY_STORE_SHORT, WINDOWS_OUTPUT } from "./platformText";
+import { PhonesCard } from "./Phones";
 import { checkNow, installedVersion } from "./updates";
 import { HotkeyCard, MicrophoneCard } from "./widgets";
 
@@ -39,6 +40,7 @@ export function Settings() {
           <GeneralCard />
         </View>
       </View>
+      <PhonesCard />
       <ContextCard />
       <AboutCard />
     </Scroll>

@@ -74,6 +74,7 @@ enum Source {
     Device(cpal::Stream),
     #[cfg(feature = "test-hooks")]
     Injected(injected::Player),
+    Remote(remote::Tap),
 }
 
 /// An open input stream. The source is dropped before the gauge.
@@ -100,6 +101,7 @@ impl Stream {
                 player.play();
                 Ok(())
             }
+            Source::Remote(tap) => tap.play(),
         }
     }
 
@@ -111,6 +113,7 @@ impl Stream {
             }
             #[cfg(feature = "test-hooks")]
             Source::Injected(player) => player.pause(),
+            Source::Remote(tap) => tap.pause(),
         }
     }
 }
@@ -285,6 +288,8 @@ pub(crate) struct Open {
     pub reply: Box<dyn FnOnce(Result<Opened, String>) + Send>,
     /// Live dictation: receives the audio as 16 kHz PCM while it records.
     pub live: Option<LiveSink>,
+    /// A paired phone's audio instead of a local device.
+    pub remote: Option<RemoteMic>,
 }
 
 pub(crate) struct Opened {
@@ -514,7 +519,8 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 drop(active.take());
                 recovery = None;
                 levels.reset();
-                let Open { device, collect, requested, cancelled, monitor_lost, preflight, reply, live } = request;
+                let Open { device, collect, requested, cancelled, monitor_lost, preflight, reply, live, remote } =
+                    request;
                 let stale = || cancelled.load(Ordering::Acquire);
                 if stale() || !preflight() || stale() {
                     continue;
@@ -525,8 +531,13 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                     debug_log::event("audio.reopen_after_silence", json!({ "collect": collect }));
                 }
                 let begin = Instant::now();
-                let result =
-                    open_stream(DeviceSelection::Initial(device.as_deref()), collect, levels, requested, &mut cache);
+                let from_phone = remote.is_some();
+                let result = match remote {
+                    Some(mic) => Ok(remote::open(mic, collect, levels, requested)),
+                    None => {
+                        open_stream(DeviceSelection::Initial(device.as_deref()), collect, levels, requested, &mut cache)
+                    }
+                };
                 let built = Instant::now();
                 if stale() {
                     continue;
@@ -542,7 +553,8 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                 }
                 match result {
                     Ok(mut a) => {
-                        recovery = Some(Recovery::new(device, cancelled));
+                        // A phone has no device to recover.
+                        recovery = (!from_phone).then(|| Recovery::new(device, cancelled));
                         a.monitor_lost = monitor_lost;
                         a.live = live.map(|sink| sink.bind(a.sample_rate, a.channels));
                         a.last_chunk = playing;
@@ -838,6 +850,10 @@ fn report_stream_error(levels: &Levels, kind: cpal::ErrorKind) {
 
 #[cfg(feature = "test-hooks")]
 pub use injected::{inject, inject_errors};
+pub use remote::{REMOTE_RATE, RemoteMic};
+
+#[path = "audio_remote.rs"]
+mod remote;
 
 #[cfg(feature = "test-hooks")]
 #[path = "audio_injected.rs"]

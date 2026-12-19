@@ -66,6 +66,11 @@ thiserror = "2"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 webpki-roots = "1"
+# Phone link: random codes and tokens, SHA-256, the listener's self-signed
+# certificate (pinned by the phone) and the pairing QR code.
+aws-lc-rs = "1.19"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 ureq = { version = "3.5", features = ["json"] }
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]

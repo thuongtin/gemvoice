@@ -38,6 +38,8 @@ const PREFS = {
   debugLogging: true,
 };
 
+const PHONES_OFF = { enabled: false, port: 47832, addresses: [], error: null, phones: [], pairing: null };
+
 /** Calls the app made to the faked native module, by method. */
 type Calls = Record<string, unknown[][]>;
 
@@ -107,6 +109,11 @@ function fakes(calls: Calls) {
       "GemVoice.openLogFolder": record("openLogFolder"),
       // No quit request: the wait ends at once instead of pending when the test stops.
       "GemVoice.nextQuitRequest": async () => false,
+      "GemVoicePhones.status": async () => PHONES_OFF,
+      "GemVoicePhones.setEnabled": record("phonesSetEnabled", PHONES_OFF),
+      "GemVoicePhones.startPairing": record("startPairing"),
+      "GemVoicePhones.cancelPairing": record("cancelPairing"),
+      "GemVoicePhones.forget": record("forget"),
     },
   };
 }
@@ -631,5 +638,36 @@ describe("GemVoice", () => {
     await app.waitFor("text:Timestamps & Diarization");
     expect(app.texts()).toContain("No file chosen");
     expect(app.enabled("role:button[Transcribe]")).toBe(false);
+  });
+  test("Settings pairs a phone with a QR code and forgets a paired one", async () => {
+    const calls: Calls = {};
+    const pairing = { code: "ABCDE-FGHJK", expiresMs: Date.now() + 299_000, link: "gemvoice://pair?v=1", qrSize: 2, qr: "1001" };
+    const phone = { id: "p1", name: "Pixel 10 Pro XL", pairedMs: 1, seenMs: 0, connected: true };
+    let paired = false;
+    const app = await launch(calls, {
+      "GemVoicePhones.status": async () => ({
+        ...PHONES_OFF,
+        enabled: true,
+        addresses: ["100.68.0.1:47832"],
+        phones: [phone],
+        pairing: paired ? pairing : null,
+      }),
+      "GemVoicePhones.startPairing": async () => {
+        paired = true;
+        (calls.startPairing ??= []).push([]);
+        return pairing;
+      },
+    });
+    await app.press("id:nav-settings");
+    await app.waitFor("text:Pixel 10 Pro XL");
+    expect(app.texts()).toContain("Connected");
+    expect(app.texts()).toContain("Listening on 100.68.0.1:47832");
+    await app.press("id:pair-phone");
+    await app.waitFor("text:ABCDE-FGHJK");
+    expect(app.accessibility("id:pairing-qr")?.label).toBe("Pairing QR code");
+    expect(app.texts().some((text) => text.startsWith("Expires in 4:"))).toBe(true);
+    await app.press("role:button[Forget]");
+    await app.waitUntil(() => (calls.forget ?? []).length === 1);
+    expect(calls.forget[0]).toEqual(["p1"]);
   });
 });

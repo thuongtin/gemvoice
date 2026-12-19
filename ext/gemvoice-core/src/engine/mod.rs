@@ -11,6 +11,7 @@ mod files;
 mod history_api;
 mod observation;
 mod preferences;
+mod remote;
 mod runner;
 mod transcriber;
 
@@ -25,6 +26,7 @@ use serde_json::json;
 
 pub use crate::ax_observe::Correction;
 pub use files::{FileResult, FileView};
+pub use remote::PhoneView;
 
 use crate::debug_log;
 use crate::gemini::{Client, ClientConfig, GeminiError};
@@ -48,18 +50,32 @@ use crate::vocab::{ImportSummary, MAX_TERMS, VocabEntry, VocabSource, Vocabulary
 enum Command {
     Key(KeyInput, Instant),
     TapInterrupted(crate::hotkey::Modifiers),
-    Opened { session: u64, result: Result<audio::Opened, String> },
+    Opened {
+        session: u64,
+        result: Result<audio::Opened, String>,
+    },
     MissingKey(u64),
     MonitorFailed(Arc<AtomicBool>, String),
     Start,
     Stop,
     Toggle,
     Cancel(Instant),
-    Transcribed { session: u64, result: Box<Result<Outcome, GeminiError>> },
-    Pasted { session: u64, outcome: PasteOutcome },
+    Transcribed {
+        session: u64,
+        result: Box<Result<Outcome, GeminiError>>,
+    },
+    Pasted {
+        session: u64,
+        outcome: PasteOutcome,
+    },
     SaveSettings(preferences::Edit, Sender<Result<Settings, String>>),
     CaptureHotkey(bool),
     Monitor(bool),
+    /// A paired phone starts a dictation with its audio; the reply is the
+    /// session, or `None` when one is already running.
+    PhoneStart(audio::RemoteMic, Sender<Option<u64>>),
+    PhoneStop(u64),
+    PhoneCancel(u64),
     Shutdown,
 }
 
@@ -82,6 +98,8 @@ struct View {
     live: bool,
     live_text: LiveText,
     words_revision: u64,
+    /// The dictation a paired phone started, and its text once transcribed.
+    phone: Option<remote::PhoneSession>,
 }
 
 /// What the Live API has heard so far in this dictation.
@@ -110,6 +128,7 @@ impl Default for View {
             live: false,
             live_text: LiveText::default(),
             words_revision: 0,
+            phone: None,
         }
     }
 }

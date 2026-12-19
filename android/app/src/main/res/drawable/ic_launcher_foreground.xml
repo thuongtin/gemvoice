@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The GemVoice mark from assets/brand/icon.svg: a cut gem holding a sound wave. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="1.6"
+        android:scaleY="1.6"
+        android:translateX="28.4"
+        android:translateY="28.4">
+        <path
+            android:pathData="M10,9h12l4,4v6l-4,4H10l-4,-4v-6z"
+            android:strokeWidth="1.2"
+            android:strokeColor="#3CC8B4"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M11,16v0.01M13.5,14v4M16,11.75v8.5M18.5,14v4M21,16v0.01"
+            android:strokeWidth="1.6"
+            android:strokeColor="#3CC8B4"
+            android:strokeLineCap="round" />
+    </group>
+</vector>

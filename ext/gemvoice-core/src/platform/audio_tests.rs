@@ -144,6 +144,7 @@ fn open_injected() -> Recorder {
         monitor_lost: None,
         preflight: Box::new(|| true),
         live: None,
+        remote: None,
         reply: Box::new(move |r| {
             let _ = opened.send(r.is_ok());
         }),
