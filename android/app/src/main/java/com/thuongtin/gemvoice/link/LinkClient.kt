@@ -37,6 +37,7 @@ class LinkClient(private val pairing: Pairing, private val prefer: (Endpoint) ->
 
     @Volatile private var socket: Socket? = null
     private var job: Job? = null
+    private var endpoints = pairing.endpoints
     private val client = PinnedTrust.client(pairing.fingerprint)
 
     fun start(scope: CoroutineScope) {
@@ -65,7 +66,7 @@ class LinkClient(private val pairing: Pairing, private val prefer: (Endpoint) ->
         while (isActive) {
             _connection.value = Connection.Connecting
             var certificate = false
-            for (endpoint in pairing.endpoints) {
+            for (endpoint in endpoints) {
                 when (val end = session(endpoint)) {
                     Ended.Refused -> {
                         _connection.value = Connection.Unauthorized
@@ -94,11 +95,11 @@ class LinkClient(private val pairing: Pairing, private val prefer: (Endpoint) ->
         val current = Socket(client, endpoint, Protocol.LINK_PATH, pairing.token)
         socket = current
         var opened = false
-        var heard = System.currentTimeMillis()
+        var heard = System.nanoTime()
         val pinger = launch {
             while (isActive) {
                 delay(PING_MS)
-                if (System.currentTimeMillis() - heard > DEAD_MS) current.close() else current.send(Protocol.PING)
+                if (System.nanoTime() - heard > DEAD_NS) current.close() else current.send(Protocol.PING)
             }
         }
         try {
@@ -108,11 +109,12 @@ class LinkClient(private val pairing: Pairing, private val prefer: (Endpoint) ->
                 when (event) {
                     SocketEvent.Open -> {
                         opened = true
-                        heard = System.currentTimeMillis()
+                        heard = System.nanoTime()
+                        endpoints = endpoints.preferring(endpoint)
                         prefer(endpoint)
                     }
                     is SocketEvent.Text -> {
-                        heard = System.currentTimeMillis()
+                        heard = System.nanoTime()
                         val message = ServerMessage.parse(event.text) ?: continue
                         if (message is ServerMessage.Hello) _connection.value = Connection.Online(message.mac, message.mode)
                         _messages.emit(message)
@@ -136,7 +138,7 @@ class LinkClient(private val pairing: Pairing, private val prefer: (Endpoint) ->
     private companion object {
         const val OPEN_MS = 5_000L
         const val PING_MS = 15_000L
-        const val DEAD_MS = 40_000L
+        const val DEAD_NS = 40_000_000_000L
         const val MAX_PAUSE_MS = 15_000L
 
         /** 3 s of audio. */

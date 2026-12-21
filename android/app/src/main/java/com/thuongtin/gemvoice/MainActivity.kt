@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.thuongtin.gemvoice.ui.GemVoiceTheme
+import com.thuongtin.gemvoice.ui.KeepScreenOn
 import com.thuongtin.gemvoice.ui.LinkViewModel
 import com.thuongtin.gemvoice.ui.MacSheet
 import com.thuongtin.gemvoice.ui.MainScreen
@@ -41,6 +42,7 @@ class MainActivity : ComponentActivity() {
                 val level by model.level.collectAsStateWithLifecycle()
                 val pairState by model.pairState.collectAsStateWithLifecycle()
                 val offered by model.offered.collectAsStateWithLifecycle()
+                KeepScreenOn(dictation.phase.running)
                 MainScreen(
                     pairing = pairing,
                     connection = connection,
@@ -58,6 +60,7 @@ class MainActivity : ComponentActivity() {
                         offered = offered,
                         state = pairState,
                         onPair = { link -> model.pair(link) { sheet = Sheet.None } },
+                        onNewCode = model::clearPairFailure,
                         onDismiss = {
                             sheet = Sheet.None
                             model.dismissOffer()
@@ -89,7 +92,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        model.setForeground(false)
+        // A rotation only rebuilds the activity: the link and a running dictation go on.
+        if (!isChangingConfigurations) model.setForeground(false)
         super.onStop()
     }
 

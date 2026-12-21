@@ -29,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
@@ -37,6 +38,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -47,6 +49,16 @@ import com.thuongtin.gemvoice.link.Pairing
 
 /** A press held this long is push to talk; a shorter tap toggles. */
 private const val HOLD_MS = 350L
+
+/** Holds the screen on while [active]: a screen that times out stops the app, which would cancel the dictation. */
+@Composable
+fun KeepScreenOn(active: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(view, active) {
+        view.keepScreenOn = active
+        onDispose { view.keepScreenOn = false }
+    }
+}
 
 /**
  * The one screen: who the phone talks to, the words of the current or last dictation
@@ -194,9 +206,14 @@ private fun TalkButton(
                     awaitEachGesture {
                         val press = awaitFirstDown()
                         down()
-                        val release = waitForUpOrCancellation()
-                        val held = (release?.uptimeMillis ?: Long.MAX_VALUE) - press.uptimeMillis >= HOLD_MS
-                        up(held)
+                        // A press whose release never comes (the screen was rebuilt under it) ends like a held one.
+                        var held = true
+                        try {
+                            val release = waitForUpOrCancellation()
+                            held = release == null || release.uptimeMillis - press.uptimeMillis >= HOLD_MS
+                        } finally {
+                            up(held)
+                        }
                     }
                 },
             contentAlignment = Alignment.Center,
