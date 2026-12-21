@@ -269,21 +269,34 @@ pub fn transcribe_path(
     Ok(Outcome::new(transcript, options.mode, duration, latency))
 }
 
-/// SubRip subtitles: one cue per segment, timed by its words. Segments
-/// without word timings (vocabulary mode) become one cue for the whole file.
+/// SubRip subtitles: one cue per segment, timed by its words. A segment
+/// without word timings fills the gap between its timed neighbors; when no
+/// segment has any (vocabulary mode), the whole file is one cue.
 pub fn to_srt(outcome: &Outcome) -> String {
-    let mut cues = Vec::new();
+    let mut cues: Vec<(u64, u64, String)> = Vec::new();
+    // Whether the last cue is untimed, so it still ends where the next begins.
+    let mut open = false;
     for segment in &outcome.segments {
-        let (start, end) = match (segment.words.first(), segment.words.last()) {
-            (Some(first), Some(last)) => (first.start_ms, last.end_ms.max(first.start_ms)),
-            _ => (0, outcome.duration_ms),
-        };
         let text = match &segment.speaker {
             Some(speaker) => format!("{speaker}: {}", segment.text.trim()),
             None => segment.text.trim().to_owned(),
         };
-        if !text.is_empty() {
-            cues.push((start, end, text));
+        if text.is_empty() {
+            continue;
+        }
+        if let (Some(first), Some(last)) = (segment.words.first(), segment.words.last()) {
+            if let Some(gap) = cues.last_mut().filter(|_| open) {
+                gap.1 = first.start_ms.max(gap.0);
+            }
+            cues.push((first.start_ms, last.end_ms.max(first.start_ms), text));
+            open = false;
+        } else if let Some(gap) = cues.last_mut().filter(|_| open) {
+            gap.2.push('\n');
+            gap.2.push_str(&text);
+        } else {
+            let start = cues.last().map_or(0, |cue| cue.1);
+            cues.push((start, outcome.duration_ms.max(start), text));
+            open = true;
         }
     }
     cues.iter()
@@ -417,6 +430,32 @@ mod tests {
         std::fs::write(&foreign, b"RIFF\0\0\0\0WAVEjunk").unwrap();
         assert!(reject_silent_wav(&foreign).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn untimed_segments_never_overlap_the_timed_ones() {
+        let seg = |text: &str, times: Option<(u64, u64)>| Segment {
+            speaker: None,
+            text: text.into(),
+            words: times.map(|(start_ms, end_ms)| Word { word: text.into(), start_ms, end_ms }).into_iter().collect(),
+        };
+        let mut all = outcome(vec![seg("a", None), seg("b", None)]);
+        all.duration_ms = 9_000;
+        assert_eq!(to_srt(&all), "1\n00:00:00,000 --> 00:00:09,000\na\nb\n");
+
+        all.segments =
+            vec![seg("a", Some((500, 1_000))), seg("b", None), seg("c", Some((3_000, 4_000))), seg("d", None)];
+        let srt = to_srt(&all);
+        let times: Vec<&str> = srt.lines().filter(|l| l.contains("-->")).collect();
+        assert_eq!(
+            times,
+            [
+                "00:00:00,500 --> 00:00:01,000",
+                "00:00:01,000 --> 00:00:03,000",
+                "00:00:03,000 --> 00:00:04,000",
+                "00:00:04,000 --> 00:00:09,000",
+            ]
+        );
     }
 
     #[test]
