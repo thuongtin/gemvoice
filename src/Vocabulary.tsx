@@ -3,7 +3,7 @@
 import { computed, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { GemVoice, type Term } from "gemvoice-native";
 import { parseSpellings } from "./format";
-import { attempt, fail, inform, status, suggestions, version } from "./state";
+import { attempt, fail, inform, status, succeeds, suggestions, version } from "./state";
 import { ICONS } from "./icons";
 import { Badge, Btn, Field, Heading, OnOff } from "./ui";
 
@@ -108,7 +108,7 @@ function TermRow(props: { term: Term }) {
   const spellings = signal(props.term.soundsLike.join(", "));
   const save = () => {
     const term = text().trim();
-    const renamed = term === props.term.term || attempt(() => GemVoice.renameTerm(props.term.id, term)) !== undefined;
+    const renamed = term === props.term.term || succeeds(() => GemVoice.renameTerm(props.term.id, term));
     if (!renamed) return;
     if (attempt(() => GemVoice.setTermSoundsLike(props.term.id, parseSpellings(spellings()))) !== undefined) {
       editing.set(false);
@@ -124,7 +124,7 @@ function TermRow(props: { term: Term }) {
       {editing() ? (
         <View class="gap-2">
           <View class="flex-row items-center gap-2">
-            <Field value={text()} onChange={text.set} onSubmit={save} />
+            <Field testID="vocab-name" value={text()} onChange={text.set} onSubmit={save} />
             <Btn label="Save" tone="primary" onPress={save} />
             <Btn label="Cancel" tone="quiet" onPress={() => editing.set(false)} />
           </View>
