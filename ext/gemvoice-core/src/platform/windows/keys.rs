@@ -179,6 +179,9 @@ fn from_sides(sides: u8) -> Modifiers {
     }
 }
 
+/// The mouse buttons (`VK_LBUTTON`, `VK_RBUTTON`, `VK_MBUTTON`, `VK_XBUTTON1`, `VK_XBUTTON2`).
+pub const MOUSE_BUTTONS: [u32; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
+
 /// The physical modifier keys (left and right of each), in [`side_bit`] order.
 pub const MODIFIER_KEYS: [u32; 8] = [0x5B, 0x5C, 0xA4, 0xA5, 0xA2, 0xA3, 0xA0, 0xA1];
 
@@ -255,9 +258,14 @@ impl HookState {
 
     /// After a gap in which key edges may have been missed (Windows removed
     /// the hook for a while): takes the physical modifier keys `sides` and
-    /// forgets held shortcut keys that `down` says are up. Whether anything
-    /// differed, so the shortcut matcher can be told.
-    pub fn reconcile(&mut self, sides: u8, down: impl Fn(u16) -> bool) -> bool {
+    /// forgets held shortcut keys that `down` says are up. Whether any key
+    /// differed, so the shortcut matcher can be told. With no mouse button
+    /// down (`button_down`), a press whose release went unseen is over: left
+    /// counted, every later move would read as a drag and spoil the shortcut.
+    pub fn reconcile(&mut self, sides: u8, button_down: bool, down: impl Fn(u16) -> bool) -> bool {
+        if !button_down {
+            self.buttons = 0;
+        }
         let sides = without_altgr_fake(sides, self.sides);
         let held = self.held.len();
         self.held.retain(|&code| code == OTHER_KEY || down(code));
@@ -452,6 +460,19 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_button_release_does_not_turn_later_moves_into_drags() {
+        let mut state = HookState::default();
+        state.feed_mouse(RawMouse::ButtonDown);
+        state.feed(key(0xA2, true), F18_ONLY);
+        let held = sides_from(|vk| vk == 0xA2);
+        let mut dragging = state.clone();
+        dragging.reconcile(held, true, |_| true);
+        assert!(dragging.feed_mouse(RawMouse::Move).is_some(), "a button still down is a drag");
+        state.reconcile(held, false, |_| true);
+        assert_eq!(state.feed_mouse(RawMouse::Move), None);
+    }
+
+    #[test]
     fn the_mask_key_covers_alt_and_windows_shortcuts_only() {
         let ctrl_win = Modifiers { control: true, command: true, ..Modifiers::NONE };
         let alt = Modifiers { option: true, ..Modifiers::NONE };
@@ -469,12 +490,12 @@ mod tests {
         assert_eq!(HookState::with_sides(sides_from(altgr)).modifiers(), Modifiers { option: true, ..Modifiers::NONE });
         let mut state = HookState::default();
         state.feed(key(VK_RMENU, true), F18_ONLY);
-        assert!(!state.reconcile(sides_from(altgr), |_| true), "an Alt hold with AltGr stays as it is");
+        assert!(!state.reconcile(sides_from(altgr), false, |_| true), "an Alt hold with AltGr stays as it is");
         let mut real = HookState::default();
         real.feed(key(VK_LCONTROL, true), F18_ONLY);
         real.feed(key(VK_RMENU, true), F18_ONLY);
-        assert!(!real.reconcile(sides_from(altgr), |_| true), "a Left Control the hook saw is kept");
-        assert!(real.reconcile(sides_from(|vk| vk == VK_RMENU), |_| true), "its missed release is taken");
+        assert!(!real.reconcile(sides_from(altgr), false, |_| true), "a Left Control the hook saw is kept");
+        assert!(real.reconcile(sides_from(|vk| vk == VK_RMENU), false, |_| true), "its missed release is taken");
         assert_eq!(real.modifiers(), Modifiers { option: true, ..Modifiers::NONE });
     }
 
@@ -483,8 +504,8 @@ mod tests {
         let mut state = HookState::default();
         state.feed(key(0xA0, true), F18_ONLY);
         state.feed(key(VK_F18, true), F18_ONLY);
-        assert!(!state.reconcile(sides_from(|vk| vk == 0xA0), |_| true), "nothing missed");
-        assert!(state.reconcile(0, |_| false), "Shift and F18 went up unseen");
+        assert!(!state.reconcile(sides_from(|vk| vk == 0xA0), false, |_| true), "nothing missed");
+        assert!(state.reconcile(0, false, |_| false), "Shift and F18 went up unseen");
         assert_eq!(state.modifiers(), Modifiers::NONE);
         assert_eq!(
             state.feed(key(VK_F18, true), F18_ONLY),
