@@ -543,7 +543,9 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
                     continue;
                 }
                 let result = result.and_then(|a| {
-                    levels.recovering.store(true, Ordering::Release);
+                    // Without a recovery a stalled phone would only be found
+                    // out at the stop, with everything said since then lost.
+                    levels.recovering.store(!from_phone, Ordering::Release);
                     a.stream.play()?;
                     Ok(a)
                 });
