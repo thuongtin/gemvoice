@@ -4,6 +4,7 @@
 //! `x-goog-api-key` header and is never formatted into messages.
 
 use std::fs::File;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,6 +132,22 @@ pub fn with_retry<T>(
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// A request body that fails its next read once `cancel` is set, so a
+/// cancelled upload stops within one buffer instead of sending the rest.
+struct CancelReader<'a, R> {
+    inner: R,
+    cancel: &'a AtomicBool,
+}
+
+impl<R: Read> Read for CancelReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(io::Error::other("cancelled"));
+        }
+        self.inner.read(buf)
     }
 }
 
@@ -339,8 +356,9 @@ impl Client {
             if cancel.load(Ordering::SeqCst) {
                 return Err(GeminiError::Cancelled);
             }
-            let mut reader = File::open(path).map_err(|e| GeminiError::Io(e.to_string()))?;
-            exchange("upload.data", attempt, size as usize, || {
+            let file = File::open(path).map_err(|e| GeminiError::Io(e.to_string()))?;
+            let mut reader = CancelReader { inner: file, cancel };
+            let sent = exchange("upload.data", attempt, size as usize, || {
                 self.agent
                     .post(&upload_url)
                     .config()
@@ -351,7 +369,9 @@ impl Client {
                     .header("X-Goog-Upload-Offset", "0")
                     .header("X-Goog-Upload-Command", "upload, finalize")
                     .send(ureq::SendBody::from_reader(&mut reader))
-            })
+            });
+            // The reader ends a cancelled transfer with a plain I/O error.
+            if sent.is_err() && cancel.load(Ordering::SeqCst) { Err(GeminiError::Cancelled) } else { sent }
         })?;
         let value: Value = serde_json::from_str(&body).map_err(|e| GeminiError::Decode(e.to_string()))?;
         RemoteFile::from_json(value.get("file").unwrap_or(&value))
@@ -642,6 +662,51 @@ mod tests {
         );
         assert_eq!(seen[3].1, 4096, "the retry sends the whole file again");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelling_stops_a_running_upload() {
+        let cancel = AtomicBool::new(false);
+        let mut reader = CancelReader { inner: &[7u8; 64][..], cancel: &cancel };
+        let mut buf = [0u8; 16];
+        assert_eq!(reader.read(&mut buf).unwrap(), 16);
+        cancel.store(true, Ordering::SeqCst);
+        assert!(reader.read(&mut buf).is_err());
+
+        // The peer accepts the transfer but never drains it: only the cancel
+        // can end this upload before the 30 minute timeout.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let started = reply("200 OK", &format!("x-goog-upload-url: {base}/data\r\n"), "{}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let server_cancel = cancel.clone();
+        let server = std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut first, _) = listener.accept().unwrap();
+            let mut head = [0u8; 4096];
+            let _ = first.read(&mut head).unwrap();
+            first.write_all(started.as_bytes()).unwrap();
+            drop(first);
+            let (mut second, _) = listener.accept().unwrap();
+            let _ = second.read(&mut head).unwrap();
+            server_cancel.store(true, Ordering::SeqCst);
+            // Drain until the client gives up; the total stays short of the file.
+            let mut chunk = vec![0u8; 64 * 1024];
+            let mut total = 0;
+            while let Ok(n @ 1..) = second.read(&mut chunk) {
+                total += n;
+            }
+            total
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audio.wav");
+        let size = 64 * 1024 * 1024;
+        File::create(&path).unwrap().set_len(size).unwrap();
+        let config = ClientConfig { base_url: base, backoff: Duration::from_millis(1), ..ClientConfig::default() };
+        let client = Client::new("test-key", config).unwrap();
+        assert!(matches!(client.upload(&path, "audio/wav", size, &cancel), Err(GeminiError::Cancelled)));
+        drop(client);
+        assert!((server.join().unwrap() as u64) < size);
     }
 
     #[test]

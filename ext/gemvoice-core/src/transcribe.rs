@@ -157,22 +157,41 @@ fn extract_audio(video: &Path, cancel: &AtomicBool) -> Result<TempAudio, GeminiE
 }
 
 /// Extracts the audio track of a video into mono AAC with `afconvert`.
+/// A cancel ends the conversion, and the partial file goes.
 #[cfg(not(windows))]
-fn extract_audio(video: &Path, _cancel: &AtomicBool) -> Result<TempAudio, GeminiError> {
+fn extract_audio(video: &Path, cancel: &AtomicBool) -> Result<TempAudio, GeminiError> {
     let name = format!("gemvoice-{}-{}.m4a", std::process::id(), crate::storage::now_ms());
     let out = TempAudio(std::env::temp_dir().join(name));
-    let status = std::process::Command::new("/usr/bin/afconvert")
+    let mut command = std::process::Command::new("/usr/bin/afconvert");
+    command
         .args(["-f", "m4af", "-d", "aac", "-c", "1", "-b", "64000"])
         .arg(video)
         .arg(&out.0)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| GeminiError::Io(format!("afconvert: {e}")))?;
-    if !status.success() {
+        .stderr(std::process::Stdio::null());
+    if !run_cancellable(&mut command, cancel)? {
         return Err(GeminiError::InvalidRequest("the video has no readable audio track".into()));
     }
     Ok(out)
+}
+
+/// Runs `command` to its end, or kills it when `cancel` is set. True when it
+/// succeeded.
+#[cfg(not(windows))]
+fn run_cancellable(command: &mut std::process::Command, cancel: &AtomicBool) -> Result<bool, GeminiError> {
+    let failed = |e: std::io::Error| GeminiError::Io(format!("afconvert: {e}"));
+    let mut child = command.spawn().map_err(failed)?;
+    loop {
+        if let Some(status) = child.try_wait().map_err(failed)? {
+            return Ok(status.success());
+        }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GeminiError::Cancelled);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Duration of a PCM WAV file from its header only.
@@ -246,7 +265,7 @@ pub fn transcribe_path(
     }
     let transcript = client.transcribe_file(audio, mime, options, cancel, progress)?;
     let latency = started.elapsed().as_millis() as u64;
-    let duration = if mime == "audio/wav" { wav_header_duration_ms(path) } else { None };
+    let duration = if mime == "audio/wav" { wav_header_duration_ms(audio) } else { None };
     Ok(Outcome::new(transcript, options.mode, duration, latency))
 }
 
@@ -367,6 +386,20 @@ mod tests {
         let o = outcome(vec![Segment { speaker: Some("Speaker 1".into()), text: "hello world".into(), words }]);
         assert_eq!(to_srt(&o), "1\n00:00:00,120 --> 00:00:01,250\nSpeaker 1: hello world\n");
         assert!(to_text(&o).starts_with("[00:00.120] Speaker 1: hello world"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_cancel_ends_the_audio_extraction() {
+        use std::process::Command;
+        let running = AtomicBool::new(false);
+        assert!(run_cancellable(&mut Command::new("/usr/bin/true"), &running).unwrap());
+        assert!(!run_cancellable(&mut Command::new("/usr/bin/false"), &running).unwrap());
+        let started = Instant::now();
+        let cancelled = AtomicBool::new(true);
+        let result = run_cancellable(Command::new("/bin/sleep").arg("30"), &cancelled);
+        assert!(matches!(result, Err(GeminiError::Cancelled)));
+        assert!(started.elapsed().as_secs() < 10);
     }
 
     #[test]
