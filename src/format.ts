@@ -24,13 +24,15 @@ export function usd(amount: number): string {
   return `$${amount.toFixed(2)}`;
 }
 
-/** Relative time against `now`: `just now`, `5 min ago`, `3 h ago`, then the date. */
+/** Relative time against `now`: `just now`, `5 min ago`, `3 h ago`, then the local date. */
 export function ago(timestampMs: number, now: number): string {
   const delta = Math.max(0, now - timestampMs);
   if (delta < 45_000) return "just now";
   if (delta < 3_600_000) return `${Math.round(delta / 60_000)} min ago`;
   if (delta < 86_400_000) return `${Math.round(delta / 3_600_000)} h ago`;
-  return new Date(timestampMs).toISOString().slice(0, 10);
+  const date = new Date(timestampMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
 /** The local time of day as `HH:MM`. */
@@ -103,9 +105,12 @@ export function parseSpellings(text: string): string[] {
     .filter((part) => part.length > 0);
 }
 
-/** The base name of a path, for titles and default export names. */
+/**
+ * The base name of a path, for titles and default export names. A backslash
+ * separates only in a Windows path (`C:\...`, `\\server`): macOS names may hold one.
+ */
 export function baseName(path: string): string {
-  const parts = path.split("/");
+  const parts = path.split(/^(?:[A-Za-z]:|\\\\)/.test(path) ? /[\\/]/ : "/");
   return parts[parts.length - 1] || path;
 }
 

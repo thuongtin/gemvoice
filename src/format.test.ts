@@ -44,6 +44,10 @@ describe("format", () => {
     expect(ago(now - 5 * 60_000, now)).toBe("5 min ago");
     expect(ago(now - 3 * 3_600_000, now)).toBe("3 h ago");
     expect(ago(now + 1000, now)).toBe("just now");
+    // An early morning and a late evening are the same local day, whatever the time zone.
+    const later = new Date(2026, 0, 20).getTime();
+    expect(ago(new Date(2026, 0, 5, 0, 30).getTime(), later)).toBe("2026-01-05");
+    expect(ago(new Date(2026, 0, 5, 23, 30).getTime(), later)).toBe("2026-01-05");
   });
 
   test("meter and decibels clamp", () => {
@@ -67,6 +71,9 @@ describe("format", () => {
 
   test("file names", () => {
     expect(baseName("/a/b/talk.m4a")).toBe("talk.m4a");
+    expect(baseName("C:\\Users\\me\\talk.m4a")).toBe("talk.m4a");
+    expect(baseName("\\\\nas\\share\\talk.m4a")).toBe("talk.m4a");
+    expect(baseName("/a/b/one\\two.m4a")).toBe("one\\two.m4a");
     expect(withExtension("/a/b/talk.m4a", "srt")).toBe("talk.srt");
     expect(withExtension("notes", "txt")).toBe("notes.txt");
     expect(withExtension(".hidden", "txt")).toBe(".hidden.txt");
