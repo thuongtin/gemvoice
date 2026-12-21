@@ -115,8 +115,8 @@ pub fn from_http(status: u16, body: &str) -> GeminiError {
     }
 }
 
-/// Replaces anything that looks like a Google API key (`AIza` followed by 35
-/// key characters) or a `key=` query value with `[redacted]`.
+/// Replaces anything that looks like a Google API key (`AIza` or `AQ.`
+/// followed by key characters) or a `key=` query value with `[redacted]`.
 pub fn redact_secrets(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -129,6 +129,14 @@ pub fn redact_secrets(text: &str) -> String {
             if run >= 20 {
                 out.push_str("[redacted]");
                 i += run;
+                continue;
+            }
+        }
+        if rest.len() >= 3 && rest[..3] == ['A', 'Q', '.'] && (i == 0 || !is_key_char(chars[i - 1])) {
+            let run = rest[3..].iter().take_while(|c| is_key_char(**c)).count();
+            if run >= 20 {
+                out.push_str("[redacted]");
+                i += 3 + run;
                 continue;
             }
         }
@@ -150,6 +158,15 @@ pub fn redact_secrets(text: &str) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn both_key_formats_are_redacted() {
+        for prefix in ["AIza", "AQ."] {
+            let key = format!("{prefix}{}", "Ab8_-".repeat(8));
+            assert_eq!(redact_secrets(&format!("bad \"{key}\"!")), "bad \"[redacted]\"!");
+        }
+        assert_eq!(redact_secrets("See the FAQ. AQ.short"), "See the FAQ. AQ.short");
+    }
 
     #[test]
     fn maps_documented_errors() {
