@@ -3,9 +3,9 @@
 //! `x-goog-api-key` header: no URL carries it, so no log line can.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -138,6 +138,26 @@ fn ws_kind(e: &tungstenite::Error) -> &'static str {
     }
 }
 
+/// The time left until `deadline`; `None` once it has passed.
+fn remaining(deadline: Instant) -> Option<Duration> {
+    Some(deadline.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero())
+}
+
+/// Connects to the first address that answers. Each one gets an equal share
+/// of the time left, so a dead route (often IPv6) cannot use all of it.
+fn connect_any(addresses: &[SocketAddr], deadline: Instant) -> Result<TcpStream, GeminiError> {
+    let mut error = GeminiError::Network("no address for the API host".into());
+    for (index, address) in addresses.iter().enumerate() {
+        let left = remaining(deadline).ok_or(GeminiError::Timeout)?;
+        let share = left / u32::try_from(addresses.len() - index).unwrap_or(u32::MAX);
+        match TcpStream::connect_timeout(address, share.max(Duration::from_millis(1))) {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => error = io_error(e),
+        }
+    }
+    Err(error)
+}
+
 impl LiveSocket {
     /// Connects and upgrades within `timeout`. Reads then poll every [`POLL`].
     pub fn connect(base_url: &str, key: &str, timeout: Duration) -> Result<LiveSocket, GeminiError> {
@@ -149,15 +169,13 @@ impl LiveSocket {
         let host = uri.host().ok_or_else(|| GeminiError::InvalidRequest("the API URL has no host".into()))?;
         let secure = uri.scheme_str() == Some("wss");
         let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-        let address = (host, port)
-            .to_socket_addrs()
-            .map_err(io_error)?
-            .next()
-            .ok_or_else(|| GeminiError::Network("no address for the API host".into()))?;
-        let tcp = TcpStream::connect_timeout(&address, timeout).map_err(io_error)?;
+        let deadline = Instant::now() + timeout;
+        let addresses: Vec<SocketAddr> = (host, port).to_socket_addrs().map_err(io_error)?.collect();
+        let tcp = connect_any(&addresses, deadline)?;
+        let left = remaining(deadline).ok_or(GeminiError::Timeout)?;
         tcp.set_nodelay(true).map_err(io_error)?;
-        tcp.set_read_timeout(Some(timeout)).map_err(io_error)?;
-        tcp.set_write_timeout(Some(timeout)).map_err(io_error)?;
+        tcp.set_read_timeout(Some(left)).map_err(io_error)?;
+        tcp.set_write_timeout(Some(left)).map_err(io_error)?;
         let transport = if secure {
             let name = ServerName::try_from(host.to_owned())
                 .map_err(|_| GeminiError::InvalidRequest("the API host is not a valid name".into()))?;
@@ -203,5 +221,26 @@ impl LiveSocket {
     pub fn close(mut self) {
         let _ = self.socket.close(None);
         let _ = self.socket.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn a_dead_first_address_does_not_stop_the_connection() {
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = {
+            let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+            closed.local_addr().unwrap()
+        };
+        let good = live.local_addr().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(connect_any(&[dead, good], deadline).unwrap().peer_addr().unwrap(), good);
+        assert!(connect_any(&[dead], deadline).is_err());
+        assert!(connect_any(&[], deadline).is_err());
+        assert!(matches!(connect_any(&[good], Instant::now()), Err(GeminiError::Timeout)));
     }
 }

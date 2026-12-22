@@ -105,6 +105,17 @@ export function attempt<T>(call: () => T): T | undefined {
   }
 }
 
+/**
+ * Runs a native call that returns nothing; whether it worked. `attempt` cannot
+ * tell for these: success is `undefined` too.
+ */
+export function succeeds(call: () => void): boolean {
+  return attempt(() => {
+    call();
+    return true;
+  }) ?? false;
+}
+
 /** Connects to the engine's status signal once. */
 export function connect(): void {
   if (live() !== null) return;

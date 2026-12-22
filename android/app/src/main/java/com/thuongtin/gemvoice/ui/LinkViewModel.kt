@@ -14,6 +14,7 @@ import com.thuongtin.gemvoice.link.Pairer
 import com.thuongtin.gemvoice.link.Pairing
 import com.thuongtin.gemvoice.link.PairingStore
 import com.thuongtin.gemvoice.link.Protocol
+import com.thuongtin.gemvoice.link.preferring
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -78,11 +79,17 @@ class LinkViewModel(application: Application) : AndroidViewModel(application) {
 
     fun offer(raw: String?) {
         _offered.value = PairLink.parse(raw)
-        _pairState.value = PairState.None
+        clearPairFailure()
     }
 
     fun dismissOffer() {
         _offered.value = null
+        clearPairFailure()
+    }
+
+    /** Another code or a closed sheet: the last failure no longer applies. A running attempt goes on. */
+    fun clearPairFailure() {
+        if (_pairState.value is PairState.Failed) _pairState.value = PairState.None
     }
 
     /** Pairs with the Mac in [link]; [done] runs when it worked. */
@@ -180,7 +187,10 @@ class LinkViewModel(application: Application) : AndroidViewModel(application) {
     private fun connect() {
         val pairing = _pairing.value ?: return
         if (link != null) return
-        val client = LinkClient(pairing, store::prefer)
+        val client = LinkClient(pairing) { endpoint ->
+            store.prefer(endpoint)
+            _pairing.update { it?.copy(endpoints = it.endpoints.preferring(endpoint)) }
+        }
         link = client
         watchers = listOf(
             viewModelScope.launch {

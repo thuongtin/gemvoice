@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SendError, Sender};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -198,7 +198,11 @@ impl Runner {
                 self.publish();
             }
             Command::PhoneStart(mic, reply) => {
-                let _ = reply.send(self.phone_start(mic));
+                // The link gave up waiting: nobody would ever stop the session this
+                // request started. A refused one leaves another phone's alone.
+                if let Err(SendError(Some(_))) = reply.send(self.phone_start(mic)) {
+                    self.cancel();
+                }
             }
             Command::PhoneStop(session) if self.is_phone(session) => self.stop(),
             Command::PhoneCancel(session) if self.is_phone(session) => self.cancel(),
@@ -289,9 +293,14 @@ impl Runner {
                 CaptureStep::Cancelled => debug_log::event("hotkey.capture_cancelled", serde_json::Value::Null),
                 CaptureStep::Done(hotkey) => {
                     debug_log::event("hotkey.captured", json!({ "label": hotkey.label(), "valid": hotkey.is_valid() }));
+                    // Settings keep showing the old shortcut when the new one
+                    // could not be saved, so the old one must keep working.
                     if hotkey.is_valid() {
-                        let _ = self.shared.change_settings(|s| s.hotkey = hotkey);
-                        self.matcher.set_hotkey(hotkey);
+                        if self.shared.change_settings(|s| s.hotkey = hotkey).is_ok() {
+                            self.matcher.set_hotkey(hotkey);
+                        } else {
+                            debug_log::event("hotkey.save_failed", serde_json::Value::Null);
+                        }
                     }
                 }
             }

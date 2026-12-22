@@ -51,6 +51,14 @@ class PairLinkTest {
         assertNull(Endpoint.parse("[::1::2]:47832"))
     }
 
+    @Test
+    fun prefersAKnownAddressAndKeepsTheRestInOrder() {
+        val (a, b, c) = (1..3).map { Endpoint("10.0.0.$it", 47832) }
+        assertEquals(listOf(c, a, b), listOf(a, b, c).preferring(c))
+        assertEquals(listOf(a, b), listOf(a, b).preferring(a))
+        assertEquals(listOf(a, b), listOf(a, b).preferring(c))
+    }
+
     /** Property: no input, random or a mutation of a valid link, makes the parser, or the request it leads to, throw. */
     @Test
     fun neverThrowsOnMutatedInput() {

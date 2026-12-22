@@ -73,6 +73,53 @@ fn down(code: u16) -> KeyInput {
 const UP: KeyInput = KeyInput::Up { code: KEY_F18, modifiers: Modifiers::NONE };
 
 #[test]
+fn a_phone_that_gave_up_waiting_leaves_no_dictation() {
+    let mut f = Fixture::new();
+    let (reply, answer) = mpsc::channel();
+    f.runner.handle(Command::PhoneStart(crate::platform::audio::RemoteMic::new(), reply));
+    let session = answer.try_recv().unwrap().unwrap();
+    assert_eq!(f.view().phase, Phase::Recording);
+    f.runner.handle(Command::PhoneCancel(session));
+    assert_eq!(f.view().phase, Phase::Idle);
+
+    let (reply, answer) = mpsc::channel();
+    drop(answer);
+    f.runner.handle(Command::PhoneStart(crate::platform::audio::RemoteMic::new(), reply));
+    assert_eq!(f.view().phase, Phase::Idle);
+}
+
+#[test]
+fn a_late_refused_phone_start_leaves_the_running_dictation_alone() {
+    let mut f = Fixture::new();
+    let (reply, answer) = mpsc::channel();
+    f.runner.handle(Command::PhoneStart(crate::platform::audio::RemoteMic::new(), reply));
+    let session = answer.try_recv().unwrap().unwrap();
+
+    let (reply, answer) = mpsc::channel();
+    drop(answer);
+    f.runner.handle(Command::PhoneStart(crate::platform::audio::RemoteMic::new(), reply));
+    assert_eq!(f.view().phase, Phase::Recording);
+    assert!(f.runner.is_phone(session));
+}
+
+#[test]
+fn a_captured_shortcut_that_cannot_be_saved_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("file");
+    std::fs::write(&blocked, b"").unwrap();
+    let mut f = Fixture::new();
+    Arc::get_mut(&mut f.runner.shared).unwrap().store = Store::new(&blocked);
+    let before = f.runner.matcher.hotkey();
+    f.runner.handle(Command::CaptureHotkey(true));
+    let code = 9; // V on macOS, any mapped key elsewhere.
+    let modifiers = Modifiers { command: true, ..Modifiers::NONE };
+    f.key(KeyInput::Down { code, modifiers, repeat: false });
+    f.key(KeyInput::Up { code, modifiers });
+    assert!(!f.view().capturing_hotkey);
+    assert_eq!(f.runner.matcher.hotkey(), before);
+}
+
+#[test]
 fn context_is_dispatched_after_hud_wake_and_mic_open() {
     let mut f = Fixture::new();
     let (tx, rx) = mpsc::channel();

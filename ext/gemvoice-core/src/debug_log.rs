@@ -107,13 +107,15 @@ fn line(name: &str, fields: Value, now: SystemTime) -> String {
     // Inserted last, so a field of the same name can never hide them.
     map.insert("ts".into(), Value::String(timestamp(now)));
     map.insert("event".into(), Value::String(name.to_owned()));
-    redact_home(&redact_secrets(&Value::Object(map).to_string()), std::env::var_os("HOME").as_deref())
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    redact_home(&redact_secrets(&Value::Object(map).to_string()), home.as_deref())
 }
 
 /// Replaces the home folder with `~`, so paths do not carry the account name.
+/// `text` is JSON, where a Windows path has its backslashes escaped.
 fn redact_home(text: &str, home: Option<&std::ffi::OsStr>) -> String {
-    match home.and_then(|h| h.to_str()).map(|h| h.trim_end_matches('/')) {
-        Some(home) if home.len() > 1 => text.replace(home, "~"),
+    match home.and_then(|h| h.to_str()).map(|h| h.trim_end_matches(['/', '\\'])) {
+        Some(home) if home.len() > 1 => text.replace(&home.replace('\\', r"\\"), "~"),
         _ => text.to_owned(),
     }
 }
@@ -261,6 +263,9 @@ mod tests {
         assert_eq!(text, r#"{"exe":"~/Applications/GemVoice.app"}"#);
         assert_eq!(redact_home("/Users/x", Some(std::ffi::OsStr::new("/"))), "/Users/x");
         assert_eq!(redact_home("/Users/x", None), "/Users/x");
+        let line = serde_json::json!({ "exe": r"C:\Users\someone\GemVoice.exe" }).to_string();
+        let text = redact_home(&line, Some(std::ffi::OsStr::new(r"C:\Users\someone")));
+        assert_eq!(text, r#"{"exe":"~\\GemVoice.exe"}"#);
     }
 
     #[test]

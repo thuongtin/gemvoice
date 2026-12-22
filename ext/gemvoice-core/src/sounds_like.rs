@@ -6,6 +6,8 @@
 //! so a spelling that occurs inside its own term ("next" in "Next.js") never
 //! rewrites it. The longest match wins, and outputs are never matched again.
 
+use std::collections::HashMap;
+
 /// Shortest usable spelling, counting letters, digits and non-ASCII characters.
 const MIN_SPELLING_CHARS: usize = 2;
 
@@ -21,6 +23,9 @@ struct Rule {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Corrections {
     rules: Vec<Rule>,
+    /// Rule indexes by the pattern's first character, in rule order, so a
+    /// character of the text is only compared with rules that can start there.
+    by_first: HashMap<char, Vec<usize>>,
 }
 
 /// Result of [`Corrections::apply`].
@@ -79,7 +84,16 @@ impl Corrections {
                 rules.push(Rule { pattern: folded(spelling), output: Some(term.to_owned()) });
             }
         }
-        if any { Corrections { rules } } else { Corrections::default() }
+        if !any {
+            return Corrections::default();
+        }
+        let mut by_first: HashMap<char, Vec<usize>> = HashMap::new();
+        for (index, rule) in rules.iter().enumerate() {
+            if let Some(first) = rule.pattern.first() {
+                by_first.entry(*first).or_default().push(index);
+            }
+        }
+        Corrections { rules, by_first }
     }
 
     /// Whether there is nothing to correct.
@@ -91,7 +105,8 @@ impl Corrections {
     /// go to the earlier rule, so protection rules win them.
     fn longest_at(&self, chars: &[char], folded: &[char], start: usize) -> Option<(usize, usize)> {
         let mut best: Option<(usize, usize)> = None;
-        for (index, rule) in self.rules.iter().enumerate() {
+        for &index in self.by_first.get(folded.get(start)?)? {
+            let rule = &self.rules[index];
             let len = rule.pattern.len();
             let Some(window) = folded.get(start..start + len) else { continue };
             if window != rule.pattern.as_slice() || best.is_some_and(|(_, l)| l >= len) {

@@ -40,12 +40,12 @@ fun pairFailure(code: String): String = when (code) {
  * the user to confirm, never paired silently.
  */
 @Composable
-fun PairSheet(offered: PairLink?, state: PairState, onPair: (PairLink) -> Unit, onDismiss: () -> Unit) {
+fun PairSheet(offered: PairLink?, state: PairState, onPair: (PairLink) -> Unit, onNewCode: () -> Unit, onDismiss: () -> Unit) {
     val context = LocalContext.current
     var text by remember { mutableStateOf("") }
-    var scanned by remember { mutableStateOf<PairLink?>(null) }
+    var scanned by remember(offered) { mutableStateOf<PairLink?>(null) }
     var note by remember { mutableStateOf<String?>(null) }
-    val candidate = offered ?: scanned ?: PairLink.parse(text)
+    val candidate = scanned ?: offered ?: PairLink.parse(text)
     val working = state == PairState.Working
     AppModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -64,6 +64,7 @@ fun PairSheet(offered: PairLink?, state: PairState, onPair: (PairLink) -> Unit, 
                     val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
                     GmsBarcodeScanning.getClient(context, options).startScan()
                         .addOnSuccessListener { barcode ->
+                            onNewCode()
                             scanned = PairLink.parse(barcode.rawValue)
                             if (scanned == null) note = "That QR code is not a GemVoice pairing code."
                         }
@@ -74,7 +75,7 @@ fun PairSheet(offered: PairLink?, state: PairState, onPair: (PairLink) -> Unit, 
             ) { Text("Scan QR code") }
             OutlinedTextField(
                 value = text,
-                onValueChange = { text = it; scanned = null },
+                onValueChange = { text = it; scanned = null; onNewCode() },
                 label = { Text("Or paste the pairing link") },
                 singleLine = true,
                 enabled = !working && offered == null,

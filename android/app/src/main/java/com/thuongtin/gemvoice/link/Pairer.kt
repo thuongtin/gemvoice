@@ -42,9 +42,8 @@ object Pairer {
                 SocketEvent.Open -> socket.send(Protocol.pair(link.code, phoneName))
                 is SocketEvent.Text -> when (val message = ServerMessage.parse(event.text)) {
                     is ServerMessage.Paired -> {
-                        val endpoints = listOf(endpoint) + (link.endpoints - endpoint)
                         val mac = message.mac.ifBlank { link.name }
-                        return PairOutcome.Paired(Pairing(message.id, mac, endpoints, link.fingerprint, message.token))
+                        return PairOutcome.Paired(Pairing(message.id, mac, link.endpoints.preferring(endpoint), link.fingerprint, message.token))
                     }
                     is ServerMessage.Error -> return PairOutcome.Failed(message.code)
                     else -> {}

@@ -38,6 +38,9 @@ data class Endpoint(val host: String, val port: Int) {
     }
 }
 
+/** The same addresses with the one that answered first, so the next connection tries it first. */
+fun List<Endpoint>.preferring(endpoint: Endpoint): List<Endpoint> = if (endpoint in this) listOf(endpoint) + (this - endpoint) else this
+
 /**
  * What the Mac's pairing QR code carries:
  * `gemvoice://pair?v=1&a=<addresses>&c=<code>&f=<sha256>&n=<name>`.

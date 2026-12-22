@@ -157,22 +157,41 @@ fn extract_audio(video: &Path, cancel: &AtomicBool) -> Result<TempAudio, GeminiE
 }
 
 /// Extracts the audio track of a video into mono AAC with `afconvert`.
+/// A cancel ends the conversion, and the partial file goes.
 #[cfg(not(windows))]
-fn extract_audio(video: &Path, _cancel: &AtomicBool) -> Result<TempAudio, GeminiError> {
+fn extract_audio(video: &Path, cancel: &AtomicBool) -> Result<TempAudio, GeminiError> {
     let name = format!("gemvoice-{}-{}.m4a", std::process::id(), crate::storage::now_ms());
     let out = TempAudio(std::env::temp_dir().join(name));
-    let status = std::process::Command::new("/usr/bin/afconvert")
+    let mut command = std::process::Command::new("/usr/bin/afconvert");
+    command
         .args(["-f", "m4af", "-d", "aac", "-c", "1", "-b", "64000"])
         .arg(video)
         .arg(&out.0)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| GeminiError::Io(format!("afconvert: {e}")))?;
-    if !status.success() {
+        .stderr(std::process::Stdio::null());
+    if !run_cancellable(&mut command, cancel)? {
         return Err(GeminiError::InvalidRequest("the video has no readable audio track".into()));
     }
     Ok(out)
+}
+
+/// Runs `command` to its end, or kills it when `cancel` is set. True when it
+/// succeeded.
+#[cfg(not(windows))]
+fn run_cancellable(command: &mut std::process::Command, cancel: &AtomicBool) -> Result<bool, GeminiError> {
+    let failed = |e: std::io::Error| GeminiError::Io(format!("afconvert: {e}"));
+    let mut child = command.spawn().map_err(failed)?;
+    loop {
+        if let Some(status) = child.try_wait().map_err(failed)? {
+            return Ok(status.success());
+        }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GeminiError::Cancelled);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// Duration of a PCM WAV file from its header only.
@@ -246,25 +265,38 @@ pub fn transcribe_path(
     }
     let transcript = client.transcribe_file(audio, mime, options, cancel, progress)?;
     let latency = started.elapsed().as_millis() as u64;
-    let duration = if mime == "audio/wav" { wav_header_duration_ms(path) } else { None };
+    let duration = if mime == "audio/wav" { wav_header_duration_ms(audio) } else { None };
     Ok(Outcome::new(transcript, options.mode, duration, latency))
 }
 
-/// SubRip subtitles: one cue per segment, timed by its words. Segments
-/// without word timings (vocabulary mode) become one cue for the whole file.
+/// SubRip subtitles: one cue per segment, timed by its words. A segment
+/// without word timings fills the gap between its timed neighbors; when no
+/// segment has any (vocabulary mode), the whole file is one cue.
 pub fn to_srt(outcome: &Outcome) -> String {
-    let mut cues = Vec::new();
+    let mut cues: Vec<(u64, u64, String)> = Vec::new();
+    // Whether the last cue is untimed, so it still ends where the next begins.
+    let mut open = false;
     for segment in &outcome.segments {
-        let (start, end) = match (segment.words.first(), segment.words.last()) {
-            (Some(first), Some(last)) => (first.start_ms, last.end_ms.max(first.start_ms)),
-            _ => (0, outcome.duration_ms),
-        };
         let text = match &segment.speaker {
             Some(speaker) => format!("{speaker}: {}", segment.text.trim()),
             None => segment.text.trim().to_owned(),
         };
-        if !text.is_empty() {
-            cues.push((start, end, text));
+        if text.is_empty() {
+            continue;
+        }
+        if let (Some(first), Some(last)) = (segment.words.first(), segment.words.last()) {
+            if let Some(gap) = cues.last_mut().filter(|_| open) {
+                gap.1 = first.start_ms.max(gap.0);
+            }
+            cues.push((first.start_ms, last.end_ms.max(first.start_ms), text));
+            open = false;
+        } else if let Some(gap) = cues.last_mut().filter(|_| open) {
+            gap.2.push('\n');
+            gap.2.push_str(&text);
+        } else {
+            let start = cues.last().map_or(0, |cue| cue.1);
+            cues.push((start, outcome.duration_ms.max(start), text));
+            open = true;
         }
     }
     cues.iter()
@@ -369,6 +401,20 @@ mod tests {
         assert!(to_text(&o).starts_with("[00:00.120] Speaker 1: hello world"));
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn a_cancel_ends_the_audio_extraction() {
+        use std::process::Command;
+        let running = AtomicBool::new(false);
+        assert!(run_cancellable(&mut Command::new("/usr/bin/true"), &running).unwrap());
+        assert!(!run_cancellable(&mut Command::new("/usr/bin/false"), &running).unwrap());
+        let started = Instant::now();
+        let cancelled = AtomicBool::new(true);
+        let result = run_cancellable(Command::new("/bin/sleep").arg("30"), &cancelled);
+        assert!(matches!(result, Err(GeminiError::Cancelled)));
+        assert!(started.elapsed().as_secs() < 10);
+    }
+
     #[test]
     fn silent_wav_is_refused_before_upload() {
         let dir = std::env::temp_dir().join(format!("gemvoice-silence-{}", std::process::id()));
@@ -384,6 +430,32 @@ mod tests {
         std::fs::write(&foreign, b"RIFF\0\0\0\0WAVEjunk").unwrap();
         assert!(reject_silent_wav(&foreign).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn untimed_segments_never_overlap_the_timed_ones() {
+        let seg = |text: &str, times: Option<(u64, u64)>| Segment {
+            speaker: None,
+            text: text.into(),
+            words: times.map(|(start_ms, end_ms)| Word { word: text.into(), start_ms, end_ms }).into_iter().collect(),
+        };
+        let mut all = outcome(vec![seg("a", None), seg("b", None)]);
+        all.duration_ms = 9_000;
+        assert_eq!(to_srt(&all), "1\n00:00:00,000 --> 00:00:09,000\na\nb\n");
+
+        all.segments =
+            vec![seg("a", Some((500, 1_000))), seg("b", None), seg("c", Some((3_000, 4_000))), seg("d", None)];
+        let srt = to_srt(&all);
+        let times: Vec<&str> = srt.lines().filter(|l| l.contains("-->")).collect();
+        assert_eq!(
+            times,
+            [
+                "00:00:00,500 --> 00:00:01,000",
+                "00:00:01,000 --> 00:00:03,000",
+                "00:00:03,000 --> 00:00:04,000",
+                "00:00:04,000 --> 00:00:09,000",
+            ]
+        );
     }
 
     #[test]

@@ -75,16 +75,21 @@ fn replace_history(tmp: &Path, path: &Path, dir: &Path) -> std::io::Result<()> {
 /// Reads JSON from `path`; a missing file is the default, a corrupt one is
 /// renamed to `<name>.corrupt` and also the default.
 pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> T {
-    let Ok(bytes) = fs::read(path) else {
-        return T::default();
+    try_read_json(path).unwrap_or_default()
+}
+
+/// As [`read_json`], but a file that exists and cannot be read is an error,
+/// so an edit never saves over data it did not see.
+fn try_read_json<T: DeserializeOwned + Default>(path: &Path) -> std::io::Result<T> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e),
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(_) => {
-            let _ = fs::rename(path, path.with_extension("json.corrupt"));
-            T::default()
-        }
-    }
+    Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        let _ = fs::rename(path, path.with_extension("json.corrupt"));
+        T::default()
+    }))
 }
 
 /// Writes `value` as pretty JSON, atomically.
@@ -174,7 +179,7 @@ impl Store {
         fs::create_dir_all(&self.dir)?;
         let lock = File::options().create(true).truncate(false).write(true).open(self.path("vocabulary.lock"))?;
         lock.lock()?;
-        let mut vocabulary = self.load_vocabulary();
+        let mut vocabulary: Vocabulary = try_read_json(&self.path("vocabulary.json"))?;
         let out = f(&mut vocabulary);
         self.save_vocabulary(&vocabulary)?;
         Ok((vocabulary, out))
@@ -190,6 +195,20 @@ pub fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::vocab::VocabSource;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_vocabulary_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.update_vocabulary(|v| v.add("Kubernetes", VocabSource::Manual, 1).map(|_| ())).unwrap().1.unwrap();
+        let path = dir.path().join("vocabulary.json");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(store.update_vocabulary(|v| v.add("Orca", VocabSource::Manual, 2).map(|_| ())).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(store.load_vocabulary().entries.len(), 1);
+    }
 
     #[test]
     fn roundtrip_and_corruption_recovery() {

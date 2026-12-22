@@ -44,7 +44,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::SYNTHETIC_EVENT_MARK;
-use super::keys::{Filter, HookState, RawKey, RawMouse, needs_mask, sides_from, virtual_key};
+use super::keys::{Filter, HookState, MOUSE_BUTTONS, RawKey, RawMouse, needs_mask, sides_from, virtual_key};
 use crate::debug_log;
 use crate::hotkey::{Hotkey, KeyInput, Modifiers};
 
@@ -175,7 +175,9 @@ fn reconcile() -> Option<Modifiers> {
     CONTEXT.with(|c| {
         let mut context = c.borrow_mut();
         let state = &mut context.as_mut()?.state;
-        let changed = state.reconcile(sides_from(key_down), |code| virtual_key(code).is_some_and(key_down));
+        let changed = state.reconcile(sides_from(key_down), MOUSE_BUTTONS.into_iter().any(key_down), |code| {
+            virtual_key(code).is_some_and(key_down)
+        });
         changed.then(|| state.modifiers())
     })
 }

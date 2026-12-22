@@ -419,6 +419,26 @@ describe("GemVoice", () => {
     expect(calls.setTermSoundsLike[0]).toEqual(["t2", ["gem boi", "dem voice", "gem voi"]]);
   });
 
+  test("vocabulary saves a renamed term and its spellings with one press", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls, {
+      // Native `Result<(), _>` calls give `undefined` when they work.
+      "GemVoice.renameTerm": (...args: unknown[]) => {
+        (calls.renameTerm ??= []).push(args);
+      },
+    });
+    await app.press("id:nav-vocabulary");
+    await app.press("id:vocab-edit-t2");
+    await app.waitFor("id:vocab-name");
+    await app.type("id:vocab-name", " App");
+    await app.type("id:vocab-sounds-like", ", gem voi");
+    await app.press("role:button[Save]");
+    await app.waitUntil(() => (calls.setTermSoundsLike ?? []).length === 1);
+    expect(calls.renameTerm).toEqual([["t2", "GemVoice App"]]);
+    expect(calls.setTermSoundsLike[0]).toEqual(["t2", ["gem boi", "dem voice", "gem voi"]]);
+    await app.waitFor("id:vocab-edit-t2");
+  });
+
   test("settings shows the masked key and saves prefs", async () => {
     const calls: Calls = {};
     const app = await launch(calls);

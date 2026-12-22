@@ -42,8 +42,9 @@ class PairingStore(context: Context) {
     /** Puts the address that answered first, so the next connection tries it first. */
     fun prefer(endpoint: Endpoint) {
         val current = prefs.getString(ENDPOINTS, null)?.split(',')?.mapNotNull(Endpoint::parse) ?: return
-        if (current.firstOrNull() == endpoint || endpoint !in current) return
-        prefs.edit().putString(ENDPOINTS, (listOf(endpoint) + (current - endpoint)).joinToString(",") { it.authority() }).apply()
+        val preferred = current.preferring(endpoint)
+        if (preferred == current) return
+        prefs.edit().putString(ENDPOINTS, preferred.joinToString(",") { it.authority() }).apply()
     }
 
     fun clear() {
