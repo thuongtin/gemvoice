@@ -89,6 +89,20 @@ fn a_phone_that_gave_up_waiting_leaves_no_dictation() {
 }
 
 #[test]
+fn a_late_refused_phone_start_leaves_the_running_dictation_alone() {
+    let mut f = Fixture::new();
+    let (reply, answer) = mpsc::channel();
+    f.runner.handle(Command::PhoneStart(crate::platform::audio::RemoteMic::new(), reply));
+    let session = answer.try_recv().unwrap().unwrap();
+
+    let (reply, answer) = mpsc::channel();
+    drop(answer);
+    f.runner.handle(Command::PhoneStart(crate::platform::audio::RemoteMic::new(), reply));
+    assert_eq!(f.view().phase, Phase::Recording);
+    assert!(f.runner.is_phone(session));
+}
+
+#[test]
 fn a_captured_shortcut_that_cannot_be_saved_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let blocked = dir.path().join("file");

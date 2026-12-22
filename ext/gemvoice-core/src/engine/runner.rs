@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SendError, Sender};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -198,8 +198,9 @@ impl Runner {
                 self.publish();
             }
             Command::PhoneStart(mic, reply) => {
-                // The link gave up waiting: nobody would ever stop this one.
-                if reply.send(self.phone_start(mic)).is_err() && self.is_phone(self.machine.session()) {
+                // The link gave up waiting: nobody would ever stop the session this
+                // request started. A refused one leaves another phone's alone.
+                if let Err(SendError(Some(_))) = reply.send(self.phone_start(mic)) {
                     self.cancel();
                 }
             }
