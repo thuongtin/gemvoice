@@ -106,7 +106,10 @@ impl KeyTap {
         let thread_control = control.clone();
         let thread = std::thread::Builder::new()
             .name("gemvoice-keytap".into())
-            .spawn(move || run(&sink, &changed, &interrupted, &thread_control))
+            .spawn(move || {
+                super::qos::user_interactive();
+                run(&sink, &changed, &interrupted, &thread_control);
+            })
             .ok();
         KeyTap { control, thread }
     }

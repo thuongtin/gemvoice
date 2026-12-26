@@ -27,6 +27,8 @@ pub mod permissions;
 #[cfg(target_os = "macos")]
 pub mod pointer;
 #[cfg(target_os = "macos")]
+pub(crate) mod qos;
+#[cfg(target_os = "macos")]
 pub mod terminate;
 
 #[cfg(windows)]
