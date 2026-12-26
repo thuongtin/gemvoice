@@ -110,6 +110,8 @@ impl Runner {
     }
 
     pub(super) fn run(mut self, rx: &Receiver<Command>) {
+        #[cfg(target_os = "macos")]
+        crate::platform::qos::user_interactive();
         self.sync_key_filter();
         loop {
             let received = match self.next_wait() {
