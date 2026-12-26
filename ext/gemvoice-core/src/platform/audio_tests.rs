@@ -201,3 +201,49 @@ proptest! {
         prop_assert_eq!(chunk, expected);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn first_burst_uses_primed_storage_and_keeps_the_onset() {
+    let levels = Arc::new(Levels::new());
+    let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
+    let (recycle, spare) = mpsc::sync_channel(QUEUE_CHUNKS);
+    prime_recycle(&recycle, 48_000, 2, 128);
+    let primed: Vec<_> = spare.try_iter().collect();
+    assert_eq!(primed.len(), 11);
+    let pointers: Vec<_> = primed.iter().map(Vec::as_ptr).collect();
+    for buffer in primed {
+        recycle.try_send(buffer).unwrap();
+    }
+    let mut feeder = Feeder::new(tx, spare, &levels);
+    for i in 0..12 {
+        feeder.feed(&[i as f32 / 16.0 + 0.125; 256]);
+    }
+    for i in 0..12 {
+        let chunk = rx.try_recv().unwrap();
+        if let Some(pointer) = pointers.get(i) {
+            assert_eq!(*pointer, chunk.samples.as_ptr());
+        }
+        assert_eq!(chunk.samples, [i as f32 / 16.0 + 0.125; 256]);
+        assert_eq!(chunk.first.is_some(), i == 0);
+    }
+    assert_eq!(levels.dropped.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn priming_is_bounded_and_an_unexpected_callback_size_still_works() {
+    let (recycle, spare) = mpsc::sync_channel(QUEUE_CHUNKS);
+    prime_recycle(&recycle, 48_000, 1, 0);
+    prime_recycle(&recycle, 48_000, u16::MAX, u32::MAX);
+    assert!(spare.try_recv().is_err());
+    prime_recycle(&recycle, u32::MAX, 1, 1);
+    assert_eq!(spare.try_iter().count(), 32);
+    prime_recycle(&recycle, 192_000, 32, 1024);
+    assert_eq!(spare.try_iter().count(), 2);
+    prime_recycle(&recycle, 48_000, 1, 128);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut feeder = Feeder::new(tx, spare, &Arc::new(Levels::new()));
+    feeder.feed(&[0.5f32; 512]);
+    assert_eq!(rx.try_recv().unwrap().samples, [0.5; 512]);
+}

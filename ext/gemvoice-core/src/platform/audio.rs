@@ -36,6 +36,8 @@ use crate::wav::{FLOOR_DBFS, downmix_owned, peak_dbfs, rms_dbfs};
 
 /// Chunks queued between the callback and the owner thread.
 const QUEUE_CHUNKS: usize = 2048;
+/// How often the active owner drains chunks in the absence of commands.
+const DRAIN_MS: u64 = 25;
 /// Seconds of audio reserved up front so a typical dictation never regrows.
 const PREALLOCATED_SECS: usize = 20;
 /// A lost USB device can stop calling back without reporting an error.
@@ -491,7 +493,7 @@ fn owner_loop(commands: &Receiver<Command>, levels: &Arc<Levels>) {
         let command = if active.is_none() {
             Some(commands.recv().unwrap_or(Command::Shutdown))
         } else {
-            match commands.recv_timeout(Duration::from_millis(25)) {
+            match commands.recv_timeout(Duration::from_millis(DRAIN_MS)) {
                 Ok(command) => Some(command),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => Some(Command::Shutdown),
@@ -754,6 +756,10 @@ fn open_stream(
         Err(e) => Err(e),
     }
     .map_err(|e| format!("cannot open the microphone: {e}"))?;
+    #[cfg(target_os = "macos")]
+    if let Ok(frames) = stream.buffer_size() {
+        prime_recycle(&recycle, stream_config.sample_rate, stream_config.channels, frames);
+    }
     let stream = Stream::new(Source::Device(stream));
     Ok(Active {
         monitor_lost: None,
@@ -777,6 +783,26 @@ fn open_stream(
         device_id,
         live: None,
     })
+}
+
+/// Seed the existing return queue on the owner before play, not on the
+/// CoreAudio thread. Cover one drain interval plus a callback at the edge.
+/// A missing or changing size, or a late drain, can still use the normal
+/// growth path. Bound speculative storage even for unusual device formats.
+#[cfg(target_os = "macos")]
+fn prime_recycle(recycle: &SyncSender<Vec<f32>>, rate: u32, channels: u16, frames: u32) {
+    const MAX_SAMPLES: usize = 256 * 1024 / size_of::<f32>();
+    let samples = (frames as usize).saturating_mul(usize::from(channels));
+    if samples == 0 || samples > MAX_SAMPLES {
+        return;
+    }
+    let interval = (u64::from(rate) * DRAIN_MS).div_ceil(1000);
+    let count = interval.div_ceil(u64::from(frames)) as usize + 1;
+    for _ in 0..count.min(32).min(MAX_SAMPLES / samples) {
+        if recycle.try_send(Vec::with_capacity(samples)).is_err() {
+            break;
+        }
+    }
 }
 
 /// Converts one callback's samples into a (reused) chunk buffer.
@@ -813,7 +839,7 @@ impl Feeder {
         }
         let first = self.first_buffer.then(Instant::now);
         self.first_buffer = false;
-        // Reuse a drained buffer; only the first few callbacks allocate.
+        // Prefer a primed or drained buffer, but never wait for one.
         let mut chunk = self.spare.try_recv().unwrap_or_default();
         fill_chunk(&mut chunk, data);
         self.levels.sample(&chunk, first.is_some());
