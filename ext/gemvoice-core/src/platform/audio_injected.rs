@@ -106,6 +106,8 @@ fn run(clip: &Clip, mut feeder: Feeder, flags: &Flags, errors: &[(usize, cpal::E
 pub(super) fn open(clip: &Arc<Clip>, collect: bool, levels: &Arc<Levels>, requested: Instant) -> Active {
     let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
     let (recycle, spare) = mpsc::sync_channel(QUEUE_CHUNKS);
+    #[cfg(target_os = "macos")]
+    super::prime_recycle(&recycle, clip.rate, 1, (clip.rate / 100).max(1));
     let feeder = Feeder::new(tx, spare, levels);
     let flags = Arc::new(Flags { playing: AtomicBool::new(false), stop: AtomicBool::new(false) });
     let thread_flags = flags.clone();
