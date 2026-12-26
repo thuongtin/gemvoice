@@ -4,6 +4,9 @@ use std::sync::mpsc;
 
 use proptest::prelude::*;
 
+#[cfg(target_os = "macos")]
+mod hold_guard_tests;
+
 use super::*;
 use crate::engine::{View, lock};
 use crate::hotkey::{KEY_F18, Modifiers};
@@ -27,6 +30,11 @@ impl Fixture {
         let mut runner = Runner::new(shared, tx, recorder);
         // These scenarios press F18; the product default is Option.
         runner.matcher = Matcher::new(crate::hotkey::Hotkey::f18());
+        // Never read the real keyboard.
+        #[cfg(target_os = "macos")]
+        {
+            runner.hold_guard = hold_guard::HoldGuard::new(|_| crate::platform::key_state::KeyState::Unknown);
+        }
         Self { runner, commands, audio: Box::new(audio), wakes }
     }
 
