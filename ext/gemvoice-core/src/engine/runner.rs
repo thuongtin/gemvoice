@@ -28,6 +28,9 @@ use crate::storage::now_ms;
 use crate::transcribe::Outcome;
 use crate::wav::{Rejection, duration_ms, peak_dbfs, rms_dbfs};
 
+#[cfg(target_os = "macos")]
+mod hold_guard;
+
 /// How long an error stays on screen before returning to idle.
 const ERROR_HOLD: Duration = Duration::from_secs(5);
 
@@ -54,6 +57,9 @@ pub(super) struct Runner {
     machine: Machine,
     matcher: Matcher,
     held_session: Option<u64>,
+    /// Ends a Hold recording whose release never reached the key tap.
+    #[cfg(target_os = "macos")]
+    hold_guard: hold_guard::HoldGuard,
     recorder: Recorder,
     duck: Ducker,
     monitor_cancel: Arc<AtomicBool>,
@@ -93,6 +99,8 @@ impl Runner {
             machine: Machine::default(),
             matcher: Matcher::new(hotkey),
             held_session: None,
+            #[cfg(target_os = "macos")]
+            hold_guard: hold_guard::HoldGuard::new(crate::platform::key_state::read),
             recorder,
             duck,
             monitor_cancel: Arc::new(AtomicBool::new(false)),
@@ -147,10 +155,16 @@ impl Runner {
         match command {
             Command::Key(input, at) => self.key(input, at),
             Command::TapInterrupted(flags) => {
-                self.matcher.interrupt(flags);
                 if self.capture.is_some() {
                     self.capture = Some(Capture::default());
                 }
+                // The guard sees the release the gap may have swallowed, so
+                // the recording is kept and the press stays held until then.
+                #[cfg(target_os = "macos")]
+                if self.hold_is_guarded() {
+                    return;
+                }
+                self.matcher.interrupt(flags);
                 if self.held_session.take() == Some(self.machine.session()) && self.machine.phase() == Phase::Recording
                 {
                     self.cancel();
@@ -258,6 +272,8 @@ impl Runner {
     }
 
     fn tick(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.check_hold(Instant::now());
         let phase = self.machine.phase();
         if phase == Phase::Recording {
             if let Some(at) = self.opening {
@@ -341,6 +357,8 @@ impl Runner {
                 self.start(at);
                 if mode == HotkeyMode::Hold {
                     self.held_session = Some(self.machine.session());
+                    #[cfg(target_os = "macos")]
+                    self.hold_guard.arm(self.matcher.hotkey());
                 }
             }
             Some(Action::Stop) if mode == HotkeyMode::Hold && self.opening.is_none() => {

@@ -17,6 +17,8 @@ pub mod app;
 #[cfg(target_os = "macos")]
 pub mod focus;
 #[cfg(target_os = "macos")]
+pub(crate) mod key_state;
+#[cfg(target_os = "macos")]
 pub mod key_tap;
 #[cfg(target_os = "macos")]
 pub mod login;
