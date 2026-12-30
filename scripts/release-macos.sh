@@ -110,6 +110,29 @@ fi
 # Keep the build machine's home folder out of the panic paths in the binary.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
 
+# Release builds must use the toolchain's own Cargo even if `cargo` on PATH was
+# replaced. Its folder goes first on PATH because nsh runs `cargo` from there;
+# CARGO is unset because nsh would prefer it over PATH.
+if command -v rustup >/dev/null 2>&1; then
+  REAL_CARGO="$(rustup which cargo)" || {
+    echo "release: \`rustup which cargo\` failed" >&2
+    exit 1
+  }
+  PATH="$(dirname "$REAL_CARGO"):$PATH"
+  export PATH
+fi
+unset CARGO
+CARGO_VERSION="$(cargo -V)" || {
+  echo "release: cargo is missing or does not run" >&2
+  exit 1
+}
+case "$CARGO_VERSION" in
+  *huacnlee/cargo*)
+    echo "release: refusing to build with a replaced Cargo: $CARGO_VERSION" >&2
+    exit 1
+    ;;
+esac
+
 echo "== package and sign"
 nsh package --target macos --sign "$IDENTITY"
 codesign --verify --deep --strict "$APP"
