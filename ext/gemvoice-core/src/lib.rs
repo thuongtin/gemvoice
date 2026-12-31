@@ -27,6 +27,7 @@ pub mod settings;
 pub mod sounds_like;
 pub mod state_machine;
 pub mod storage;
+pub mod tiny;
 pub mod transcribe;
 pub mod vocab;
 pub mod wav;

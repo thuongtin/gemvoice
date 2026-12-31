@@ -73,6 +73,9 @@ pub(super) struct Runner {
     microphone: Option<String>,
     /// The live dictation worker of the current recording.
     live: Option<LiveHandle>,
+    // Pin the local route at key-down. Settings may change before release.
+    local: Option<super::offline::Route>,
+    preview: Option<crate::tiny::Preview>,
     context: Option<Pending>,
     /// The phone's audio for the dictation about to start.
     phone_mic: Option<RemoteMic>,
@@ -112,6 +115,8 @@ impl Runner {
             monitor: false,
             microphone,
             live: None,
+            local: None,
+            preview: None,
             context: None,
             phone_mic: None,
         }
@@ -245,6 +250,16 @@ impl Runner {
     }
 
     fn save_settings(&mut self, edit: Edit) -> Result<Settings, String> {
+        if matches!(self.machine.phase(), Phase::Recording | Phase::Transcribing) {
+            let local = match &edit {
+                Edit::Preferences(p) => Some(p.tiny_asr),
+                Edit::Replace(s) => Some(s.tiny_asr),
+                Edit::Hotkey(_) => None,
+            };
+            if local.is_some_and(|value| value != self.shared.settings().tiny_asr) {
+                return Err("Finish or cancel this dictation before changing engines.".into());
+            }
+        }
         let may_change_hotkey = !matches!(&edit, Edit::Preferences(_));
         let explicit_hotkey = matches!(&edit, Edit::Hotkey(_));
         let settings = self.shared.change_settings(|s| edit.apply(s))?;
@@ -276,6 +291,14 @@ impl Runner {
         self.check_hold(Instant::now());
         let phase = self.machine.phase();
         if phase == Phase::Recording {
+            if self.preview.as_ref().is_some_and(crate::tiny::Preview::failed) && super::lock(&self.shared.view).live {
+                self.publish_with(|v| {
+                    v.live = false;
+                    v.live_text = LiveText::default();
+                    v.words_revision += 1;
+                    v.message = Some("TinyASR preview stopped. The full recording will be decoded locally.".into());
+                });
+            }
             if let Some(at) = self.opening {
                 if at.elapsed() >= OPEN_TIMEOUT {
                     self.fault("start_timeout", "The microphone did not respond".into());
@@ -483,7 +506,14 @@ impl Runner {
         let remote = self.phone_mic.take();
         let phone = remote.is_some().then_some(super::remote::PhoneSession { session, result: None });
         // The live socket connects on its own thread, never on this path.
+        let local = settings.tiny_asr;
+        self.local = local.then(|| super::offline::Route::new(&settings));
         let (live, sink) = match settings.dictation_mode {
+            _ if local => {
+                let (preview, sink) = super::offline::preview(&self.shared, &settings, session).unzip();
+                self.preview = preview;
+                (None, sink)
+            }
             DictationMode::Live => {
                 LiveHandle::spawn(session, self.shared.clone(), self.tx.clone(), self.cancel.clone(), pending).unzip()
             }
@@ -492,7 +522,7 @@ impl Runner {
                 (None, None)
             }
         };
-        let live_hud = live.is_some();
+        let live_hud = live.is_some() || self.preview.is_some();
         self.live = live;
         // Windows inserts only into the target that had the focus now.
         #[cfg(windows)]
@@ -523,6 +553,9 @@ impl Runner {
             requested: at,
             cancelled: self.cancel.clone(),
             preflight: Box::new(move || {
+                if local {
+                    return !cancelled.load(Ordering::Acquire);
+                }
                 match shared.preflight_client(&cancelled) {
                     Some(client) => {
                         // Refresh the pooled connection while the user is still speaking.
@@ -545,7 +578,9 @@ impl Runner {
         self.shared.observation.stop(false);
         // Live reads only app identity at startup. Field observation waits
         // until the released recording passes the speech gate.
-        dispatch(reader, settings.field_context_enabled && !live_hud, self.cancel.clone());
+        if !local {
+            dispatch(reader, settings.field_context_enabled && !live_hud, self.cancel.clone());
+        }
         debug_log::event("dictation.opening", json!({"session":session, "publish_us":published.as_micros()}));
     }
 
@@ -593,6 +628,18 @@ impl Runner {
         let recording = self.recorder.stop();
         // Dropped unfinished (no audio, silence) the worker ends on its own.
         let live = self.live.take();
+        let preview = self.preview.take();
+        if self.local.as_ref().is_some_and(|r| r.transport == crate::history::Transport::Live) {
+            let preview_chars = super::lock(&self.shared.view).live_text.text.chars().count();
+            debug_log::event(
+                "tinyasr.preview",
+                json!({
+                    "session": self.machine.session(), "chars": preview_chars,
+                    "failed": preview.as_ref().is_none_or(crate::tiny::Preview::failed),
+                }),
+            );
+        }
+        drop(preview);
         let held_ms = self.started.map(|t| t.elapsed().as_millis() as u64);
         let Some(recording) = recording else {
             debug_log::event("dictation.no_audio", json!({ "session": self.machine.session(), "held_ms": held_ms }));
@@ -627,7 +674,9 @@ impl Runner {
                 "rejected": verdict.as_ref().err().map(|r| format!("{r:?}")),
             }),
         );
-        if let Err(rejection) = verdict {
+        if let Err(rejection) = verdict
+            && !(self.local.is_some() && recording.dropped_chunks > 0)
+        {
             let _ = self.machine.apply(Event::Rejected);
             let text = match rejection {
                 Rejection::TooShort => "Too short, nothing was sent",
@@ -654,6 +703,7 @@ impl Runner {
     }
 
     fn spawn_transcription(&mut self, recording: Recording) {
+        let local = self.local.take();
         let session = self.machine.session();
         let cancel = self.cancel.clone();
         let tx = self.tx.clone();
@@ -661,6 +711,9 @@ impl Runner {
         let context = self.context.take();
         let spawned = std::thread::Builder::new().name("gemvoice-transcribe".into()).spawn(move || {
             let result = transcriber::guard(|| {
+                if let Some(route) = &local {
+                    return super::offline::transcribe(&shared, route, &recording, &cancel);
+                }
                 transcriber::batch(
                     &shared,
                     session,
@@ -669,7 +722,7 @@ impl Runner {
                     &context.map(Pending::resolve).unwrap_or_default(),
                 )
             });
-            transcriber::log_result(session, &result);
+            transcriber::log_result(session, &result, local.map(|route| route.transport));
             let _ = tx.send(Command::Transcribed { session, result: Box::new(result) });
         });
         if spawned.is_err() {
@@ -796,6 +849,7 @@ impl Runner {
             Phase::Recording | Phase::Transcribing => {
                 self.cancel.store(true, Ordering::SeqCst);
                 self.live = None;
+                self.preview = None;
                 #[cfg(windows)]
                 paste::disarm();
                 if self.machine.phase() == Phase::Recording {
@@ -850,6 +904,7 @@ impl Runner {
         );
         self.cancel.store(true, Ordering::Release);
         self.live = None;
+        self.preview = None;
         self.context = None;
         #[cfg(windows)]
         paste::disarm();

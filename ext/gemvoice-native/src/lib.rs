@@ -6,6 +6,7 @@ mod hud;
 #[cfg(target_os = "macos")]
 mod hud_spaces;
 mod phones;
+mod tiny;
 mod types;
 
 use std::cell::RefCell;
@@ -693,6 +694,7 @@ fn native(registry: &mut Registry) {
     LAUNCHED_AT_LOGIN.get_or_init(read_launched_at_login);
     registry.module::<GemVoice>();
     registry.module::<phones::GemVoicePhones>();
+    registry.module::<tiny::GemVoiceTiny>();
 }
 
 #[cfg(test)]

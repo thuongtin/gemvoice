@@ -372,3 +372,15 @@ fn reported_usage_wins_over_the_estimate() {
     let estimate = live_usage(Usage::default(), 1_000, "abcde");
     assert_eq!(estimate, Usage { prompt_tokens: 25, audio_tokens: 0, output_tokens: 2 });
 }
+
+#[test]
+fn local_diagnostics_keep_the_pinned_mode_even_on_failure_without_text() {
+    let result = Err(GeminiError::Offline("private".into()));
+    for transport in [Transport::Live, Transport::Batch] {
+        let fields = result_fields(42, &result, Some(transport));
+        assert_eq!(fields["engine"], "tinyasr");
+        assert_eq!(fields["transport"], json!(transport));
+        assert!(!fields.to_string().contains("private"));
+    }
+    assert_eq!(result_fields(42, &Err(GeminiError::Cancelled), None)["engine"], "gemini");
+}

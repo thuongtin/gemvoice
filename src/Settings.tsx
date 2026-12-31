@@ -19,6 +19,7 @@ import {
 } from "./state";
 import { Badge, Btn, Card, Field, Heading, Segmented, Toggle } from "./ui";
 import { IS_WINDOWS, KEY_STORE, KEY_STORE_SHORT, WINDOWS_OUTPUT } from "./platformText";
+import { EngineCard, EngineChoice } from "./TinyASR";
 import { PhonesCard } from "./Phones";
 import { checkNow, installedVersion } from "./updates";
 import { HotkeyCard, MicrophoneCard } from "./widgets";
@@ -26,8 +27,10 @@ import { HotkeyCard, MicrophoneCard } from "./widgets";
 export function Settings() {
   return (
     <Scroll class="flex-1" contentClass="px-10 pt-2 pb-10 gap-5">
-      <Heading title="Settings" subtitle="Changes save as you make them." />
-      <KeyCard />
+      <Heading title="Settings" subtitle="Changes save as you make them.">
+        {!prefs()?.tinyAsr ? <EngineChoice /> : null}
+      </Heading>
+      {prefs()?.tinyAsr ? <EngineCard /> : <KeyCard />}
       <View class="flex-row flex-wrap gap-5">
         <View class="gap-5" style={{ flexGrow: 1, flexShrink: 1, flexBasis: 380 }}>
           <HotkeyCard />
@@ -134,8 +137,9 @@ function AudioCard() {
         onChange={(mode) => updatePrefs({ dictationMode: mode })}
       />
       <Text class="text-xs leading-normal text-ink-3">
-        Live streams while you speak and shows the words on the pill, at about twice the price per minute; it
-        falls back to Batch when the stream fails. Transcribe File always uses Batch.
+        {p()?.tinyAsr
+          ? "Live shows words as you speak. Short clips or a stopped preview may show only the final text. TinyASR always processes the full recording locally."
+          : "Live streams while you speak and shows the words on the pill, at about twice the price per minute; it falls back to Batch when the stream fails. Transcribe File always uses Batch."}
       </Text>
       <Toggle
         label="Lower other audio while recording"
@@ -283,6 +287,9 @@ function ContextCard() {
   };
   return (
     <Card title="Dictation context">
+      {prefs()?.tinyAsr ? (
+        <Text class="text-sm text-ink-2">TinyASR uses the first 64 enabled terms and all local replacements. Field hints and formatting rules apply to Gemini only.</Text>
+      ) : null}
       <Toggle
         label="Use surrounding text context"
         hint="Extract up to 32 technical terms and names before the cursor as vocabulary hints in Batch, including when Live falls back to Batch. Full field text never leaves your device or logs."
@@ -333,7 +340,7 @@ function GeneralCard() {
   };
   return (
     <Card title="General">
-      <Text class="text-sm font-medium text-ink">Languages hint</Text>
+      <Text class="text-sm font-medium text-ink">{p()?.tinyAsr ? "Gemini file language hints" : "Languages hint"}</Text>
       <View class="flex-row items-center gap-2.5">
         <Field value={languages()} placeholder="vi, en (empty: detect)" onChange={languages.set} onSubmit={saveLanguages} />
         <Btn label="Save" onPress={saveLanguages} />
