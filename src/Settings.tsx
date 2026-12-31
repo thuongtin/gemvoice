@@ -138,7 +138,7 @@ function AudioCard() {
       />
       <Text class="text-xs leading-normal text-ink-3">
         {p()?.tinyAsr
-          ? "Live previews one selected language. Auto-detect uses Batch. TinyASR always decodes the full recording locally after release."
+          ? "Live shows words as you speak. Short clips or a stopped preview may show only the final text. TinyASR always processes the full recording locally."
           : "Live streams while you speak and shows the words on the pill, at about twice the price per minute; it falls back to Batch when the stream fails. Transcribe File always uses Batch."}
       </Text>
       <Toggle

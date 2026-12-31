@@ -467,6 +467,7 @@ describe("GemVoice", () => {
     });
     await app.press("id:nav-settings");
     await app.waitFor("text:vi · 25%");
+    expect(app.texts().some((text) => text.includes("Auto-detect listens first"))).toBe(true);
     await app.type("id:tiny-search", "Việt");
     expect(app.texts().includes("English")).toBe(false);
     await app.press("role:button[Cancel download]");

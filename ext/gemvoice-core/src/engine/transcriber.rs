@@ -98,8 +98,12 @@ fn log_corrections(session: u64, replaced: usize) {
 }
 
 /// Logs a dictation's result: sizes, timings and tokens, never the text.
-pub(super) fn log_result(session: u64, result: &Result<Outcome, GeminiError>) {
-    let fields = match result {
+pub(super) fn log_result(session: u64, result: &Result<Outcome, GeminiError>, local: Option<Transport>) {
+    debug_log::event("dictation.result", result_fields(session, result, local));
+}
+
+fn result_fields(session: u64, result: &Result<Outcome, GeminiError>, local: Option<Transport>) -> serde_json::Value {
+    let mut fields = match result {
         Ok(o) => json!({
             "session": session,
             "ok": true,
@@ -115,7 +119,13 @@ pub(super) fn log_result(session: u64, result: &Result<Outcome, GeminiError>) {
         }),
         Err(e) => json!({ "session": session, "ok": false, "error": e.code() }),
     };
-    debug_log::event("dictation.result", fields);
+    if let Some(transport) = local {
+        fields["engine"] = json!("tinyasr");
+        fields["transport"] = json!(transport);
+    } else {
+        fields["engine"] = json!("gemini");
+    }
+    fields
 }
 
 /// What the live worker receives: PCM, then the released recording (the
@@ -153,7 +163,7 @@ impl LiveHandle {
                 let mut worker = Worker::new(session, shared, cancel, rx);
                 worker.pending = Some(pending);
                 let result = guard(|| worker.run());
-                log_result(session, &result);
+                log_result(session, &result, None);
                 let _ = tx.send(Command::Transcribed { session, result: Box::new(result) });
             })
             .ok()?;

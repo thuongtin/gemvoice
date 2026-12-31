@@ -196,8 +196,10 @@ Khóa được lưu trong Keychain của macOS hoặc Credential Manager của W
 ## Quyền riêng tư
 
 - Gemini vẫn là mặc định. Khi chọn TinyASR, ứng dụng xử lý chính tả trên
-  máy, kể cả khi có lỗi. Auto-detect chọn một ngôn ngữ đã cài sau khi thả
-  phím. Chọn một ngôn ngữ cụ thể để xem trước bằng Live. Kết quả cuối
+  máy, kể cả khi có lỗi. Live bắt đầu ngay nếu đã chọn ngôn ngữ hoặc chỉ
+  cài một ngôn ngữ. Với nhiều ngôn ngữ, Auto-detect nghe đoạn đầu, kiểm
+  tra lại khi có thêm tiếng nói và nhận diện độc lập sau khi thả phím.
+  Câu ngắn có thể kết thúc trước khi hiện chữ xem trước. Kết quả cuối
   dùng toàn bộ bản ghi, 64 thuật ngữ đang bật đầu tiên theo thứ tự lưu
   sau khi lọc trùng và tất cả quy tắc thay thế cục bộ.
 - Khi TinyASR gặp lỗi, chỉ bản ghi lỗi gần nhất được giữ trong thư mục dữ

@@ -21,10 +21,25 @@ impl Engine {
     }
 }
 
+/// The empty language stays empty until final decoding, even after the
+/// preview has settled on an installed language.
+pub(super) struct Route {
+    pub language: String,
+    pub transport: Transport,
+}
+
+impl Route {
+    pub fn new(settings: &Settings) -> Self {
+        let transport = match settings.dictation_mode {
+            DictationMode::Live => Transport::Live,
+            DictationMode::Batch => Transport::Batch,
+        };
+        Self { language: settings.tiny_language.clone(), transport }
+    }
+}
+
 pub(super) fn preview(shared: &Arc<Shared>, settings: &Settings, session: u64) -> Option<(Preview, LiveSink)> {
-    // Session must know a single recognizer and language before the first
-    // frame. Auto-detect waits for the recording instead of guessing early.
-    if settings.dictation_mode != DictationMode::Live || settings.tiny_language.is_empty() {
+    if settings.dictation_mode != DictationMode::Live {
         return None;
     }
     let terms = shared.clone();
@@ -39,21 +54,18 @@ pub(super) fn preview(shared: &Arc<Shared>, settings: &Settings, session: u64) -
 
 pub(super) fn transcribe(
     shared: &Shared,
-    code: &str,
+    route: &Route,
     recording: &Recording,
     cancel: &AtomicBool,
-    preview_failed: bool,
 ) -> Result<Outcome, GeminiError> {
     let started = Instant::now();
     let run = || {
         if recording.dropped_chunks != 0 {
             return Err("Some microphone audio was lost. Try again.".to_owned());
         }
-        if preview_failed {
-            crate::debug_log::event("tinyasr.preview_failed", serde_json::Value::Null);
-        }
         let pcm = wav::resample(&recording.mono, recording.sample_rate, TARGET_RATE);
-        let result = shared.tiny.decode(&pcm, Request { language: code, terms: &shared.active_terms(), cancel })?;
+        let result =
+            shared.tiny.decode(&pcm, Request { language: &route.language, terms: &shared.active_terms(), cancel })?;
         let mut outcome = Outcome {
             text: result.text,
             model: "TinyASR".into(),
@@ -66,7 +78,7 @@ pub(super) fn transcribe(
             cost_usd: 0.0,
             segments: Vec::new(),
             truncated: false,
-            transport: Transport::Batch,
+            transport: route.transport,
         };
         outcome.correct(&shared.corrections());
         Ok(outcome)

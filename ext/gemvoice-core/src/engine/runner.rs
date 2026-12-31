@@ -74,7 +74,7 @@ pub(super) struct Runner {
     /// The live dictation worker of the current recording.
     live: Option<LiveHandle>,
     // Pin the local route at key-down. Settings may change before release.
-    local: Option<String>,
+    local: Option<super::offline::Route>,
     preview: Option<crate::tiny::Preview>,
     context: Option<Pending>,
     /// The phone's audio for the dictation about to start.
@@ -507,7 +507,7 @@ impl Runner {
         let phone = remote.is_some().then_some(super::remote::PhoneSession { session, result: None });
         // The live socket connects on its own thread, never on this path.
         let local = settings.tiny_asr;
-        self.local = local.then(|| settings.tiny_language.clone());
+        self.local = local.then(|| super::offline::Route::new(&settings));
         let (live, sink) = match settings.dictation_mode {
             _ if local => {
                 let (preview, sink) = super::offline::preview(&self.shared, &settings, session).unzip();
@@ -629,7 +629,16 @@ impl Runner {
         // Dropped unfinished (no audio, silence) the worker ends on its own.
         let live = self.live.take();
         let preview = self.preview.take();
-        let preview_failed = preview.as_ref().is_some_and(crate::tiny::Preview::failed);
+        if self.local.as_ref().is_some_and(|r| r.transport == crate::history::Transport::Live) {
+            let preview_chars = super::lock(&self.shared.view).live_text.text.chars().count();
+            debug_log::event(
+                "tinyasr.preview",
+                json!({
+                    "session": self.machine.session(), "chars": preview_chars,
+                    "failed": preview.as_ref().is_none_or(crate::tiny::Preview::failed),
+                }),
+            );
+        }
         drop(preview);
         let held_ms = self.started.map(|t| t.elapsed().as_millis() as u64);
         let Some(recording) = recording else {
@@ -689,11 +698,11 @@ impl Runner {
                 });
                 live.finish(recording, context);
             }
-            None => self.spawn_transcription(recording, preview_failed),
+            None => self.spawn_transcription(recording),
         }
     }
 
-    fn spawn_transcription(&mut self, recording: Recording, preview_failed: bool) {
+    fn spawn_transcription(&mut self, recording: Recording) {
         let local = self.local.take();
         let session = self.machine.session();
         let cancel = self.cancel.clone();
@@ -702,8 +711,8 @@ impl Runner {
         let context = self.context.take();
         let spawned = std::thread::Builder::new().name("gemvoice-transcribe".into()).spawn(move || {
             let result = transcriber::guard(|| {
-                if let Some(code) = local {
-                    return super::offline::transcribe(&shared, &code, &recording, &cancel, preview_failed);
+                if let Some(route) = &local {
+                    return super::offline::transcribe(&shared, route, &recording, &cancel);
                 }
                 transcriber::batch(
                     &shared,
@@ -713,7 +722,7 @@ impl Runner {
                     &context.map(Pending::resolve).unwrap_or_default(),
                 )
             });
-            transcriber::log_result(session, &result);
+            transcriber::log_result(session, &result, local.map(|route| route.transport));
             let _ = tx.send(Command::Transcribed { session, result: Box::new(result) });
         });
         if spawned.is_err() {

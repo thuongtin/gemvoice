@@ -21,7 +21,11 @@ fn no_gemini_preflight_socket_or_batch_even_after_changing_engine_during_capture
             Settings { tiny_asr: true, tiny_language: code.into(), dictation_mode: mode, ..Default::default() };
         let request = f.press();
         assert!(f.runner.live.is_none());
-        assert_eq!(request.live.is_some(), mode == DictationMode::Live && !code.is_empty());
+        assert_eq!(request.live.is_some(), mode == DictationMode::Live);
+
+        let route = f.runner.local.as_ref().unwrap();
+        assert_eq!(route.language, code);
+        assert_eq!(route.transport == crate::history::Transport::Live, mode == DictationMode::Live);
         assert!((request.preflight)());
         let mut prefs = Preferences::from(&f.runner.shared.settings());
         prefs.tiny_asr = false;
@@ -29,8 +33,7 @@ fn no_gemini_preflight_socket_or_batch_even_after_changing_engine_during_capture
         // Even a forced change outside the settings writer cannot reroute this session.
         lock(&f.runner.shared.data).settings.tiny_asr = false;
         f.runner.preview = None;
-        f.runner
-            .spawn_transcription(Recording { sample_rate: 16000, mono: vec![0.1; 16000], ..Default::default() }, false);
+        f.runner.spawn_transcription(Recording { sample_rate: 16000, mono: vec![0.1; 16000], ..Default::default() });
         let Command::Transcribed { result, .. } = f.commands.recv_timeout(Duration::from_secs(3)).unwrap() else {
             panic!("unexpected command")
         };
@@ -48,9 +51,36 @@ fn cancellation_never_keeps_audio_and_dropped_chunks_fail_loudly() {
     Arc::get_mut(&mut f.runner.shared).unwrap().tiny = crate::tiny::Tiny::new(dir.path());
     let shared = &f.runner.shared;
     let recording = Recording { sample_rate: 16000, mono: vec![0.3; 8000], dropped_chunks: 1, ..Default::default() };
-    let run = |cancel| crate::engine::offline::transcribe(shared, "vi", &recording, &AtomicBool::new(cancel), false);
+    let route = crate::engine::offline::Route::new(&Settings::default());
+    let run = |cancel| crate::engine::offline::transcribe(shared, &route, &recording, &AtomicBool::new(cancel));
     assert!(matches!(run(true), Err(GeminiError::Cancelled)));
     assert!(!shared.tiny.recovery_path().exists());
     assert!(run(false).unwrap_err().to_string().contains("lost"));
     assert!(shared.tiny.recovery_path().is_file());
+}
+
+#[test]
+fn tiny_auto_and_explicit_live_open_the_hud_before_any_model_or_samples() {
+    for (mode, language) in [(DictationMode::Live, ""), (DictationMode::Live, "vi"), (DictationMode::Batch, "")] {
+        let mut f = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        Arc::get_mut(&mut f.runner.shared).unwrap().tiny = crate::tiny::Tiny::new(dir.path());
+        lock(&f.runner.shared.data).settings = Settings {
+            tiny_asr: true,
+            tiny_language: language.into(),
+            dictation_mode: mode,
+            ducking: false,
+            ..Default::default()
+        };
+        f.runner.start(Instant::now());
+        let open = (f.audio)().unwrap();
+        assert_eq!(open.live.is_some(), mode == DictationMode::Live);
+        assert_eq!(f.view().live, mode == DictationMode::Live);
+        assert!(f.view().recording_started.is_none());
+        f.deliver(open, true);
+        let before = f.view();
+        f.runner.shared.set_live_text(before.session, LiveText { text: "sample".into(), committed_chars: 0 });
+        assert_eq!(f.view().words_revision > before.words_revision, mode == DictationMode::Live);
+        assert_eq!(f.view().live_text.text, if mode == DictationMode::Live { "sample" } else { "" });
+    }
 }

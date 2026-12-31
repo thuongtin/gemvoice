@@ -133,21 +133,30 @@ impl Tiny {
         result
     }
 
-    fn detect(&self, pcm: &[f32], cancel: &AtomicBool) -> Result<String, String> {
+    fn candidates(&self) -> Vec<&'static str> {
         let installed = self.status().installed;
-        let candidates: Vec<_> = PACKS
+        PACKS
             .iter()
             .filter(|p| installed.contains(&p.id))
             .flat_map(|p| p.languages.iter().map(|l| l[0].as_str()))
-            .collect();
+            .collect()
+    }
+
+    fn detector(&self) -> Result<lid::Model, String> {
+        let mut detector = lid::Model::from_bytes(&SHARED[2].read(self)?).map_err(|_| LOAD)?;
+        detector.set_vad(&SHARED[0].read(self)?).map_err(|_| LOAD)?;
+        detector.set_threads(4);
+        Ok(detector)
+    }
+
+    fn detect(&self, pcm: &[f32], cancel: &AtomicBool) -> Result<String, String> {
+        let candidates = self.candidates();
         match candidates.as_slice() {
             [] => return Err(MISSING.into()),
             [code] => return Ok((*code).into()),
             _ => {}
         }
-        let mut detector = lid::Model::from_bytes(&SHARED[2].read(self)?).map_err(|_| LOAD)?;
-        detector.set_vad(&SHARED[0].read(self)?).map_err(|_| LOAD)?;
-        detector.set_threads(4);
+        let detector = self.detector()?;
         // No growing prefix or repeated VAD over previously scanned silence.
         for window in pcm.chunks(WINDOW) {
             if cancel.load(Ordering::Acquire) {
@@ -253,52 +262,19 @@ impl Preview {
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let terms = terms();
-                    tiny.using(&code, |models| {
-                        let start = Instant::now();
-                        let mut live = Session::new(
-                            models,
-                            &code,
-                            Options {
-                                low_cpu: true,
-                                beam: 1,
-                                clock: Some(Box::new(move || start.elapsed().as_secs_f64())),
-                                ..Default::default()
-                            },
-                        )?;
-                        live.set_context_phrases(&phrases(&terms), SCORE);
-                        let mut committed = String::new();
+                    let frames = std::iter::from_fn(|| {
                         while !stop.load(Ordering::Acquire) && !failed.load(Ordering::Acquire) {
-                            let frame = match rx.recv_timeout(Duration::from_millis(100)) {
-                                Ok(frame) => frame,
+                            match rx.recv_timeout(Duration::from_millis(100)) {
+                                Ok(frame) => {
+                                    return Some(frame.into_iter().map(|v| f32::from(v) / 32768.0).collect::<Vec<_>>());
+                                }
                                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                                 Err(_) => break,
-                            };
-                            let pcm: Vec<_> = frame.iter().map(|&v| f32::from(v) / 32768.0).collect();
-                            for event in live.push(&pcm) {
-                                let mut text = String::new();
-                                match event {
-                                    Event::Commit(words) => append(&mut committed, &words),
-                                    Event::Replace(words) => {
-                                        committed.clear();
-                                        append(&mut committed, &words);
-                                    }
-                                    Event::Partial { open, tail } => {
-                                        text.clone_from(&committed);
-                                        append(&mut text, &open);
-                                        append(&mut text, &tail);
-                                    }
-                                    Event::Eou { .. } => continue,
-                                }
-                                if text.is_empty() {
-                                    text.clone_from(&committed);
-                                }
-                                if !stop.load(Ordering::Acquire) {
-                                    publish(text, committed.chars().count());
-                                }
                             }
                         }
-                        Ok(())
-                    })
+                        None
+                    });
+                    tiny.stream(code, frames, &terms, &stop, publish)
                 }));
                 if !matches!(result, Ok(Ok(()))) {
                     failed.store(true, Ordering::Release);
@@ -309,9 +285,186 @@ impl Preview {
     }
 }
 
+// Probe one second at a time with a half-second overlap. Silence costs
+// constant memory and linear work. Replay the whole probe into Session so
+// the first words are not skipped. Reconsider once with three seconds.
+const PROBE: usize = 10;
+const RECHECK: usize = 30;
+
+fn first_speech(
+    frames: &mut impl Iterator<Item = Vec<f32>>,
+    mut identify: impl FnMut(&[f32]) -> Option<String>,
+) -> Option<(String, Vec<Vec<f32>>)> {
+    let mut prefix = Vec::with_capacity(RECHECK);
+    for frame in frames {
+        prefix.push(frame);
+        if prefix.len() == PROBE {
+            if let Some(code) = identify(&prefix.concat()) {
+                return Some((code, prefix));
+            }
+            prefix.drain(..PROBE / 2);
+        }
+    }
+    None
+}
+
+/// The prefix has already reached the first session. Retain at most one
+/// recheck window for replay, and only if detection was necessary.
+fn recheck_language(
+    prefix: &mut Vec<Vec<f32>>,
+    recheck: &mut Option<impl Fn(&[f32]) -> Option<String>>,
+    code: &str,
+    frame: &[f32],
+) -> Option<String> {
+    recheck.as_ref()?;
+    prefix.push(frame.to_vec());
+    if prefix.len() < RECHECK {
+        return None;
+    }
+    if let Some(better) = recheck.take()?(&prefix.concat()).filter(|id| id != code) {
+        return Some(better);
+    }
+    prefix.clear();
+    None
+}
+
+impl Tiny {
+    fn stream(
+        self: &Arc<Self>,
+        mut code: String,
+        mut frames: impl Iterator<Item = Vec<f32>>,
+        terms: &[String],
+        stop: &AtomicBool,
+        publish: impl Fn(String, usize),
+    ) -> Result<(), String> {
+        let mut prefix = Vec::new();
+        let mut recheck = None;
+        if code.is_empty() {
+            let candidates = self.candidates();
+            match candidates.as_slice() {
+                [] => return Err(MISSING.into()),
+                [only] => code = (*only).into(),
+                _ => {
+                    let detector = self.detector()?;
+                    let identify = move |pcm: &[f32]| detector.detect(pcm, &candidates).map(|(id, _)| id);
+                    let Some(first) = first_speech(&mut frames, &identify) else { return Ok(()) };
+                    (code, prefix) = first;
+                    recheck = Some(identify);
+                }
+            }
+        }
+        // Never change the route pinned by the runner. Even a corrected
+        // preview is provisional: release detects again on the original PCM.
+        while !stop.load(Ordering::Acquire) {
+            let next = self.using(&code, |models| {
+                let start = Instant::now();
+                let mut live = Session::new(
+                    models,
+                    &code,
+                    Options {
+                        low_cpu: true,
+                        beam: 1,
+                        clock: Some(Box::new(move || start.elapsed().as_secs_f64())),
+                        ..Default::default()
+                    },
+                )?;
+                live.set_context_phrases(&phrases(terms), SCORE);
+                let mut committed = String::new();
+                let mut replay = std::mem::take(&mut prefix).into_iter();
+                while !stop.load(Ordering::Acquire) {
+                    let Some(pcm) = replay.next().or_else(|| frames.next()) else { break };
+                    if let Some(better) = recheck_language(&mut prefix, &mut recheck, &code, &pcm) {
+                        return Ok(Some(better));
+                    }
+                    for event in live.push(&pcm) {
+                        let mut text = String::new();
+                        match event {
+                            Event::Commit(words) => append(&mut committed, &words),
+                            Event::Replace(words) => {
+                                committed.clear();
+                                append(&mut committed, &words);
+                            }
+                            Event::Partial { open, tail } => {
+                                text.clone_from(&committed);
+                                append(&mut text, &open);
+                                append(&mut text, &tail);
+                            }
+                            Event::Eou { .. } => continue,
+                        }
+                        if text.is_empty() {
+                            text.clone_from(&committed);
+                        }
+                        if !stop.load(Ordering::Acquire) {
+                            publish(text, committed.chars().count());
+                        }
+                    }
+                }
+                Ok(None)
+            })?;
+            let Some(better) = next else { break };
+            code = better;
+            if !stop.load(Ordering::Acquire) {
+                publish(String::new(), 0);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auto_probes_bounded_windows_after_long_silence_and_replays_the_first_words() {
+        let mut calls = 0;
+        let mut frames = (0..4200).map(|i| vec![i as f32; FRAME]);
+        let (id, prefix) = first_speech(&mut frames, |pcm| {
+            calls += 1;
+            assert_eq!(pcm.len(), SAMPLE_RATE);
+            (pcm[0] == 4000.0).then(|| "vi".to_owned())
+        })
+        .unwrap();
+        assert_eq!(id, "vi");
+        assert_eq!(calls, 801);
+        assert_eq!(prefix.len(), PROBE);
+        assert_eq!(prefix[0][0], 4000.0);
+        assert_eq!(frames.next().unwrap()[0], 4010.0);
+        assert!(first_speech(&mut std::iter::empty(), |_| panic!()).is_none());
+    }
+
+    #[test]
+    fn an_early_wrong_language_replays_once_without_losing_or_duplicating_a_frame() {
+        for answer in ["vi", "en"] {
+            let mut prefix = Vec::new();
+            let mut detect = Some(|pcm: &[f32]| {
+                assert_eq!(pcm.len(), RECHECK);
+                Some(answer.to_owned())
+            });
+            for n in 0..RECHECK {
+                let change = recheck_language(&mut prefix, &mut detect, "en", &[n as f32]);
+                assert_eq!(change.is_some(), n + 1 == RECHECK && answer == "vi");
+            }
+            assert!(detect.is_none());
+            if answer == "vi" {
+                assert_eq!(prefix.concat(), (0..RECHECK).map(|n| n as f32).collect::<Vec<_>>());
+            } else {
+                assert!(prefix.is_empty());
+            }
+            prefix.clear();
+            assert!(recheck_language(&mut prefix, &mut detect, answer, &[1.0]).is_none());
+            assert!(prefix.is_empty());
+        }
+    }
+
+    #[test]
+    fn append_keeps_the_recognizers_sentence_end_verbatim() {
+        for last in ["mai", "mai.", "mai?", "mai..."] {
+            let mut text = "Ngày".to_owned();
+            append(&mut text, &[Word { text: last.to_owned(), start: 0.0, end: 0.1, join: false }]);
+            assert_eq!(text, format!("Ngày {last}"));
+        }
+    }
+
     #[test]
     fn context_is_the_first_64_nonempty_terms_in_order() {
         let mut terms = vec![String::new()];

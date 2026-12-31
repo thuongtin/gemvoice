@@ -106,7 +106,7 @@ function Packs() {
         <Text class="text-xs text-amber-ink">That language is missing. Choose an installed language or Auto-detect.</Text>
       ) : null}
       <Text class="text-xs leading-normal text-ink-3">
-        Auto-detect checks installed languages after release. Pick one language for a Live preview.
+        Live starts immediately with one language. With several, Auto-detect listens first and checks again after release.
       </Text>
       <View class="flex-row items-center gap-3">
         <Field testID="tiny-search" icon={ICONS.search} value={search()} onChange={search.set} placeholder="Search languages or codes" />

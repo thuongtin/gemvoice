@@ -197,8 +197,11 @@ English (shared with Russian and Ukrainian), or search the catalog. The first
 pack also installs Silero VAD, TinyPar and TinyLID. The pack browser shows the
 compressed size on disk. Delete the last pack to remove shared files too.
 
-Auto-detect picks one installed language after release. Choose a specific
-language for a streaming Live preview. In either mode a full-context pass over
+Live starts immediately with a selected language or a single installed language.
+With multiple languages (even in one pack), Auto-detect previews the first
+speech, checks again with more audio and can revise its guess. A short clip
+may finish before words appear. After release Auto-detect runs independently
+of the preview. In either mode a full-context pass over
 the entire recording produces the final text. TinyASR takes the first 64
 enabled, distinct vocabulary terms in saved order, then applies the complete
 local sounds-like list. A loaded pack is evicted after five idle minutes.

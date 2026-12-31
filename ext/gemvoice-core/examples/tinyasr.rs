@@ -39,6 +39,7 @@ fn main() -> Result<(), String> {
     }
     let pcm: Vec<_> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
     let language = op.strip_prefix("live:").unwrap_or(op);
+    let language = if language == "auto" { "" } else { language };
     if op.starts_with("live:") {
         let updates = Arc::new(AtomicUsize::new(0));
         let count = updates.clone();
@@ -58,10 +59,7 @@ fn main() -> Result<(), String> {
         }
         println!("preview_updates={}", updates.load(Ordering::Relaxed));
     }
-    let result = tiny.decode(
-        &pcm,
-        Request { language: if op == "auto" { "" } else { language }, terms: &[], cancel: &AtomicBool::new(false) },
-    )?;
+    let result = tiny.decode(&pcm, Request { language, terms: &[], cancel: &AtomicBool::new(false) })?;
     println!(
         "language={} audio_ms={} load_ms={} inference_ms={}",
         result.language,

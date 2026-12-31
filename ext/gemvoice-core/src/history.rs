@@ -12,14 +12,14 @@ pub enum EntryKind {
     File,
 }
 
-/// Which API produced a transcript.
+/// How a dictation was processed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
-    /// One `generateContent` request after the recording (older entries too).
+    /// Post-recording only (older entries too).
     #[default]
     Batch,
-    /// Streamed to the Live API while recording.
+    /// Live API or a TinyASR Live session with a full-context final pass.
     Live,
 }
 
