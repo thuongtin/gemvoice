@@ -140,6 +140,7 @@ codesign -dvv "$APP" 2>&1 | grep -q "flags=.*runtime" || {
   echo "release: hardened runtime missing" >&2
   exit 1
 }
+scripts/check-macos-bundle.sh "$APP"
 
 echo "== notarize"
 WORK="$(mktemp -d)"

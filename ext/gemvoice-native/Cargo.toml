@@ -19,12 +19,6 @@ async-channel = "2.5"
 gemvoice-core = { path = "../gemvoice-core" }
 nsh-core = "0.12.0"
 
-[package.metadata.nsh.macos.infoPlist]
-NSMicrophoneUsageDescription = "GemVoice records your voice while you hold the dictation hotkey and sends the audio to Gemini for transcription."
-
-[package.metadata.nsh.macos.entitlements]
-"com.apple.security.device.audio-input" = true
-
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = "0.3"
 objc2 = "0.6"
