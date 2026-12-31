@@ -6,6 +6,7 @@ use proptest::prelude::*;
 
 #[cfg(target_os = "macos")]
 mod hold_guard_tests;
+mod tiny_tests;
 
 use super::*;
 use crate::engine::{View, lock};

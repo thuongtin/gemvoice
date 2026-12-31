@@ -81,6 +81,9 @@ pub struct Settings {
     pub hotkey: Hotkey,
     pub hotkey_mode: HotkeyMode,
     pub dictation_mode: DictationMode,
+    pub tiny_asr: bool,
+    /// Empty selects Auto-detect among downloaded languages.
+    pub tiny_language: String,
     /// Input device id (from the microphone list); `None` is the system default.
     pub microphone: Option<String>,
     pub paste_method: PasteMethod,
@@ -110,6 +113,9 @@ pub struct Settings {
 pub struct Preferences {
     pub hotkey_mode: HotkeyMode,
     pub dictation_mode: DictationMode,
+    pub tiny_asr: bool,
+    /// Empty selects Auto-detect among downloaded languages.
+    pub tiny_language: String,
     pub microphone: Option<String>,
     pub paste_method: PasteMethod,
     pub restore_clipboard: bool,
@@ -132,6 +138,8 @@ impl From<&Settings> for Preferences {
         Self {
             hotkey_mode: settings.hotkey_mode,
             dictation_mode: settings.dictation_mode,
+            tiny_asr: settings.tiny_asr,
+            tiny_language: settings.tiny_language.clone(),
             microphone: settings.microphone.clone(),
             paste_method: settings.paste_method,
             restore_clipboard: settings.restore_clipboard,
@@ -157,6 +165,8 @@ impl Preferences {
         *settings = Settings {
             hotkey_mode: self.hotkey_mode,
             dictation_mode: self.dictation_mode,
+            tiny_asr: self.tiny_asr,
+            tiny_language: self.tiny_language,
             microphone: self.microphone,
             paste_method: self.paste_method,
             restore_clipboard: self.restore_clipboard,
@@ -184,6 +194,8 @@ impl Default for Settings {
             hotkey: Hotkey::default(),
             hotkey_mode: HotkeyMode::Hold,
             dictation_mode: DictationMode::Batch,
+            tiny_asr: false,
+            tiny_language: String::new(),
             microphone: None,
             paste_method: PasteMethod::Paste,
             restore_clipboard: true,
@@ -236,6 +248,24 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_is_opt_in_and_does_not_overwrite_a_saved_gemini_mode() {
+        for json in [r#"{}"#, r#"{"dictation_mode":"live"}"#] {
+            let mut settings: Settings = serde_json::from_str(json).unwrap();
+            assert!(!settings.tiny_asr);
+            assert!(settings.tiny_language.is_empty());
+            let original = settings.dictation_mode;
+            let mut prefs = Preferences::from(&settings);
+            prefs.tiny_asr = true;
+            prefs.tiny_language = "vi".into();
+            prefs.apply(&mut settings);
+            let saved: Settings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+            assert!(saved.tiny_asr);
+            assert_eq!(saved.tiny_language, "vi");
+            assert_eq!(saved.dictation_mode, original);
+        }
+    }
 
     #[test]
     fn partial_file_loads_with_defaults() {

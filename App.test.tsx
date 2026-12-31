@@ -21,6 +21,8 @@ const ENTRY = {
 const PREFS = {
   hotkeyMode: "hold",
   dictationMode: "live",
+  tinyAsr: false,
+  tinyLanguage: "",
   microphone: null,
   pasteMethod: "paste",
   restoreClipboard: true,
@@ -437,6 +439,47 @@ describe("GemVoice", () => {
     expect(calls.renameTerm).toEqual([["t2", "GemVoice App"]]);
     expect(calls.setTermSoundsLike[0]).toEqual(["t2", ["gem boi", "dem voice", "gem voi"]]);
     await app.waitFor("id:vocab-edit-t2");
+  });
+
+  test("TinyASR is opt-in, and an old Live preference survives the switch", async () => {
+    const calls: Calls = {};
+    const app = await launch(calls);
+    await app.press("id:nav-settings");
+    await app.press("role:button[TinyASR (on device)]");
+    await app.waitUntil(() => calls.savePrefs?.length === 1);
+    expect(calls.savePrefs[0]).toEqual([{ ...PREFS, tinyAsr: true }]);
+  });
+
+  test("TinyASR refreshes a filtered download, selects an installed language and never asks for a key", async () => {
+    const calls: Calls = {};
+    const start = { active: "vi", done: 25, total: 100, disk: 0, installed: [], incomplete: [], error: null, recovery: false };
+    let finished = false;
+    const app = await launch(calls, {
+      "GemVoice.prefs": { ...PREFS, tinyAsr: true },
+      "GemVoice.keyInfo": record(calls, "key"),
+      "GemVoiceTiny.catalog": [
+        { id: "vi", bytes: 36794068, languages: [{ code: "vi", name: "Vietnamese", nativeName: "Tiếng Việt" }] },
+        { id: "en-ru-uk", bytes: 33400935, languages: [{ code: "en", name: "English", nativeName: "English" }] },
+      ],
+      "GemVoiceTiny.status": async () => finished ? { ...start, active: null, done: 100, installed: ["vi"], disk: 43323751 } : start,
+      "GemVoiceTiny.cancel": record(calls, "cancel"),
+      "GemVoiceTiny.remove": record(calls, "remove"),
+    });
+    await app.press("id:nav-settings");
+    await app.waitFor("text:vi · 25%");
+    await app.type("id:tiny-search", "Việt");
+    expect(app.texts().includes("English")).toBe(false);
+    await app.press("role:button[Cancel download]");
+    await app.waitUntil(() => calls.cancel?.length === 1);
+    finished = true;
+    await app.waitFor("text:Installed");
+    await app.press("role:button[Vietnamese]");
+    await app.waitUntil(() => calls.savePrefs?.length === 1);
+    expect(calls.savePrefs[0]).toEqual([{ ...PREFS, tinyAsr: true, tinyLanguage: "vi" }]);
+    await app.press("id:tiny-remove-vi");
+    await app.waitUntil(() => calls.remove?.length === 1);
+    expect(calls.remove[0]).toEqual(["vi"]);
+    expect(calls.key ?? []).toEqual([]);
   });
 
   test("settings shows the masked key and saves prefs", async () => {

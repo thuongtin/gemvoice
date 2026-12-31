@@ -23,6 +23,7 @@ import {
   notice,
   page,
   phaseTitle,
+  prefs,
   refreshLaunchAtLogin,
   status,
   suggestions,
@@ -173,7 +174,8 @@ function App() {
 }
 
 function Sidebar() {
-  const key = resource(keyRevision, () => GemVoice.keyInfo());
+  const local = () => prefs()?.tinyAsr ?? false;
+  const key = resource(() => local() ? -1 : keyRevision(), () => local() ? Promise.resolve(null) : GemVoice.keyInfo());
   const listening = () => status().keyTapActive;
   const keySource = () => key()?.source ?? null;
   return (
@@ -218,9 +220,9 @@ function Sidebar() {
           tone={status().phase === "recording" ? "rec" : undefined}
         />
         <StatusLine
-          ok={keySource() !== null}
+          ok={local() || keySource() !== null}
           text={
-            keySource() === "keychain"
+            local() ? "TinyASR on device" : keySource() === "keychain"
               ? `Gemini key in ${KEY_STORE_SHORT}`
               : keySource()
                 ? "Gemini key from environment"

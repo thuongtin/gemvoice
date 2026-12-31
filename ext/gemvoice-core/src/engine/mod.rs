@@ -10,6 +10,7 @@ mod diag;
 mod files;
 mod history_api;
 mod observation;
+mod offline;
 mod preferences;
 mod remote;
 mod runner;
@@ -145,6 +146,7 @@ struct Preferences {
 }
 
 struct Shared {
+    tiny: Arc<crate::tiny::Tiny>,
     observation: observation::Observation,
     store: Store,
     data: Mutex<Preferences>,
@@ -573,6 +575,7 @@ impl Engine {
             });
             Shared {
                 observation: Default::default(),
+                tiny: crate::tiny::Tiny::new(store.dir()),
                 store,
                 data: Mutex::new(Preferences { settings, vocabulary }),
                 preference_writer: Mutex::new(()),
@@ -962,6 +965,7 @@ impl Drop for Engine {
 fn test_shared(recorder: &Recorder) -> Arc<Shared> {
     Arc::new(Shared {
         observation: Default::default(),
+        tiny: crate::tiny::Tiny::new(std::path::Path::new("unused")),
         store: Store::new("unused"),
         data: Mutex::new(Preferences {
             // Live dictation has its own tests; these drive the runner offline.

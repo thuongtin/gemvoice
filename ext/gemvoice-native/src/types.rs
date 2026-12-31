@@ -370,6 +370,8 @@ pub struct Prefs {
     pub hotkey_mode: String,
     /// `live` (words on the HUD while speaking) or `batch`.
     pub dictation_mode: String,
+    pub tiny_asr: bool,
+    pub tiny_language: String,
     /// Input device id; `null` follows the system default.
     pub microphone: Option<String>,
     /// `paste` or `copy_only`.
@@ -412,6 +414,8 @@ impl From<&Settings> for Prefs {
                 DictationMode::Batch => "batch",
             }
             .into(),
+            tiny_asr: s.tiny_asr,
+            tiny_language: s.tiny_language.clone(),
             microphone: s.microphone.clone(),
             paste_method: match s.paste_method {
                 PasteMethod::Paste => "paste",
@@ -458,6 +462,8 @@ impl Prefs {
                 "copy_only" => PasteMethod::CopyOnly,
                 other => return Err(format!("Unknown paste method {other}")),
             },
+            tiny_asr: self.tiny_asr,
+            tiny_language: self.tiny_language,
             microphone: self.microphone,
             restore_clipboard: self.restore_clipboard,
             ducking: self.ducking,

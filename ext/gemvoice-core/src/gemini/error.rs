@@ -31,6 +31,8 @@ pub enum GeminiError {
     Empty(String),
     #[error("Unexpected response from Gemini: {0}")]
     Decode(String),
+    #[error("TinyASR: {0}")]
+    Offline(String),
     #[error("Cancelled")]
     Cancelled,
     #[error("Could not read the audio: {0}")]
@@ -63,6 +65,7 @@ impl GeminiError {
             GeminiError::Network(_) => "network",
             GeminiError::Empty(_) => "empty",
             GeminiError::Decode(_) => "decode",
+            GeminiError::Offline(_) => "tinyasr",
             GeminiError::Cancelled => "cancelled",
             GeminiError::Io(_) => "io",
             GeminiError::NoSpeech(_) => "no_speech",

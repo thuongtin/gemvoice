@@ -4,7 +4,7 @@ import { Scroll, signal, Text, View } from "nsh";
 import { GemVoice, type FileOutput } from "gemvoice-native";
 import { baseName, duration, FILE_VIEWS, fileViews, type OutputTab, shownView, usd, withExtension } from "./format";
 import { ICONS } from "./icons";
-import { attempt, copyText, fail, inform, status } from "./state";
+import { attempt, copyText, fail, inform, prefs, status } from "./state";
 import { Badge, Btn, Card, Heading, Segmented } from "./ui";
 
 type Mode = "vocabulary" | "diarization";
@@ -55,6 +55,9 @@ export function TranscribeFile() {
         title="Transcribe File"
         subtitle={`Audio or video: ${GemVoice.fileExtensions().join(", ")}. Large files upload through the Files API.`}
       />
+      {prefs()?.tinyAsr ? (
+        <Text class="text-sm text-amber-ink">TinyASR is for dictation only. Transcribing a file uploads its audio to Gemini.</Text>
+      ) : null}
       <Card title="Source">
         <View class="flex-row items-center gap-3">
           <Text class="flex-1 line-clamp-1 text-sm font-medium text-ink">

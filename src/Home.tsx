@@ -88,6 +88,7 @@ function Banners() {
 /** How to dictate, the dictation buttons and the live microphone. */
 function Hero() {
   const phase = () => status().phase;
+  const engine = () => prefs()?.tinyAsr ? "TinyASR on this device" : "Gemini";
   const toggle = () => prefs()?.hotkeyMode === "toggle";
   return (
     <View class="flex-row flex-wrap gap-7 rounded-xl border border-panel-line bg-panel p-7">
@@ -104,8 +105,8 @@ function Hero() {
         </View>
         <Text class="max-w-[460px] text-sm leading-relaxed text-ink-2">
           {toggle()
-            ? `Press it again to transcribe with Gemini and ${OUTPUT_VERB}. Press Escape to cancel.`
-            : `Release to transcribe with Gemini and ${OUTPUT_VERB}. Press Escape to cancel.`}
+            ? `Press it again to transcribe with ${engine()} and ${OUTPUT_VERB}. Press Escape to cancel.`
+            : `Release to transcribe with ${engine()} and ${OUTPUT_VERB}. Press Escape to cancel.`}
         </Text>
         <View class="mt-1.5 flex-row flex-wrap gap-2.5">
           <Btn
@@ -132,7 +133,7 @@ function Hero() {
 /** The input device, its level and a waveform that moves while recording or testing. */
 function MicPanel() {
   const live = () => status().phase === "recording" || status().monitoring;
-  const languages = () => prefs()?.languageCodes ?? [];
+  const languages = () => prefs()?.tinyAsr ? [prefs()?.tinyLanguage || "Auto-detect"] : prefs()?.languageCodes ?? [];
   return (
     <View
       class="gap-3.5 rounded-[10px] border border-line bg-well p-[18px]"

@@ -18,7 +18,9 @@ của bạn hoặc kèm mốc thời gian và tên người nói.
 
 ![Home](docs/screenshots/home.png)
 
-- **Nhẹ bộ nhớ**: nhận dạng giọng nói chạy trên máy chủ của Google, nên máy
+- **Đọc chính tả ngoại tuyến**: chọn Settings > Dictation engine > TinyASR
+  rồi tải gói ngôn ngữ. Không cần khóa API. Xem [ghi công](THIRD-PARTY-NOTICES.md).
+- **Nhẹ bộ nhớ theo mặc định**: nhận dạng giọng nói với Gemini chạy trên máy chủ của Google, nên máy
   bạn không phải tải hay nạp mô hình nào. Khi đóng cửa sổ, ứng dụng chạy nền
   ở khoảng 41 đến 45 MB trên Mac (đo bằng Activity Monitor, Apple silicon) và
   6 đến 10 MB trên Windows (đo bằng Task Manager).
@@ -139,7 +141,7 @@ Yêu cầu: máy Mac chip Apple silicon, macOS 14 trở lên.
    - **Microphone**, để ghi âm;
    - **Accessibility**, để dán vào ứng dụng đang dùng;
    - **Input Monitoring**, để nhận phím tắt toàn cục.
-4. Dán khóa Gemini API vào Settings rồi bấm **Test Connection**.
+4. Chọn TinyASR và tải gói ngôn ngữ, hoặc thêm khóa Gemini API vào Settings rồi bấm **Test Connection**.
 
 Các bản sau tự cài qua "Check for Updates...". Nếu bạn đang dùng Hex với
 cùng phím tắt, hãy thoát Hex hoặc đổi phím tắt của một trong hai ứng dụng.
@@ -164,7 +166,7 @@ Windows 11.
 3. Nếu micro bị chặn, vào Settings > Privacy & security > Microphone và bật
    **Microphone access** cùng **Let desktop apps access your microphone**.
    Windows không cần cấp thêm quyền nào cho phím tắt hay việc chèn chữ.
-4. Dán khóa Gemini API vào Settings rồi bấm **Test Connection**.
+4. Chọn TinyASR và tải gói ngôn ngữ, hoặc thêm khóa Gemini API vào Settings rồi bấm **Test Connection**.
 
 Các bản sau tự cài qua "Check for Updates..." trong menu ở khay hệ thống.
 Gỡ bản cài bằng Settings > Apps > Installed apps; với bản portable, thoát
@@ -193,9 +195,16 @@ Khóa được lưu trong Keychain của macOS hoặc Credential Manager của W
 
 ## Quyền riêng tư
 
-- Âm thanh ghi được và các file bạn chép lời chỉ được gửi tới Gemini API,
-  không đi đâu khác. Dữ liệu đó tuân theo điều khoản của gói Gemini API bạn
-  đang dùng.
+- Gemini vẫn là mặc định. Khi chọn TinyASR, ứng dụng xử lý chính tả trên
+  máy, kể cả khi có lỗi. Auto-detect chọn một ngôn ngữ đã cài sau khi thả
+  phím. Chọn một ngôn ngữ cụ thể để xem trước bằng Live. Kết quả cuối
+  dùng toàn bộ bản ghi, 64 thuật ngữ đang bật đầu tiên theo thứ tự lưu
+  sau khi lọc trùng và tất cả quy tắc thay thế cục bộ.
+- Khi TinyASR gặp lỗi, chỉ bản ghi lỗi gần nhất được giữ trong thư mục dữ
+  liệu tại `tinyasr/last-failed.wav`. Mở Settings > TinyASR > Show saved
+  recording để tìm hoặc xóa file. Nhấn Escape để hủy mà không lưu.
+- Chính tả bằng Gemini và các file bạn chủ động chép lời được gửi đến
+  Gemini API theo điều khoản của gói đang dùng.
 - Bản ghi im lặng bị chặn ngay trên máy và không bao giờ được gửi đi.
 - Cài đặt, lịch sử và từ vựng (`settings.json`, `history.json`,
   `vocabulary.json`) nằm trên máy của bạn, tại:
@@ -211,8 +220,8 @@ Khóa được lưu trong Keychain của macOS hoặc Credential Manager của W
   File chỉ chứa thời gian xử lý, mức âm, mã lỗi, số token và kết quả dán;
   không bao giờ có khóa API, nội dung chép lời, từ vựng hay clipboard. Mỗi
   file tối đa 5 MB và bị xóa sau 7 ngày.
-- Kết nối mạng duy nhất còn lại là kiểm tra bản cập nhật từ trang phát hành
-  GitHub của repository này.
+- GemVoice tải gói ngôn ngữ từ Hugging Face khi bạn yêu cầu và kiểm tra
+  bản cập nhật trên GitHub.
 
 ## Build từ mã nguồn
 

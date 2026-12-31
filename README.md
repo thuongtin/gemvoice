@@ -16,7 +16,9 @@ with your custom vocabulary or with timestamps and speaker labels.
 
 ![Home](docs/screenshots/home.png)
 
-- **Light on memory**: speech recognition runs on Google's side, so no local
+- **Offline dictation**: choose Settings > Dictation engine > TinyASR and
+  download a language pack. No key is required. See [notices](THIRD-PARTY-NOTICES.md).
+- **Light on memory by default**: Gemini recognition runs on Google's side, so no local
   model is downloaded or loaded. With the window closed, the app idles at
   about 41 to 45 MB on a Mac (Activity Monitor, Apple silicon) and 6 to 10 MB
   on Windows (Task Manager).
@@ -136,7 +138,7 @@ Requirements: a Mac with Apple silicon and macOS 14 or later.
    - **Microphone**, to record;
    - **Accessibility**, to paste into the focused app;
    - **Input Monitoring**, to see the global shortcut.
-4. Paste your Gemini API key in Settings and press **Test Connection**.
+4. Choose TinyASR and download a pack, or add a Gemini API key in Settings and press **Test Connection**.
 
 Later versions install themselves through "Check for Updates...". If you also
 run Hex with the same shortcut, quit Hex or change one of the two shortcuts.
@@ -160,7 +162,7 @@ Requirements: Windows on x64. Releases are built and tested on Windows 11.
 3. If the microphone is blocked, turn on **Microphone access** and **Let
    desktop apps access your microphone** in Settings > Privacy & security >
    Microphone. Windows needs no other permission for the shortcut or typing.
-4. Paste your Gemini API key in Settings and press **Test Connection**.
+4. Choose TinyASR and download a pack, or add a Gemini API key in Settings and press **Test Connection**.
 
 Later versions install themselves through "Check for Updates..." in the tray
 menu. To uninstall the setup version, use Settings > Apps > Installed apps;
@@ -188,9 +190,26 @@ The key is stored in the macOS Keychain or in Windows Credential Manager
 (`com.thuongtin.gemvoice/GEMINI_API_KEY`). The CLI also reads
 `GEMINI_API_KEY` from the environment. The key is never printed or logged.
 
+## Offline dictation
+
+Gemini remains the default. In Settings, choose TinyASR, then download Vietnamese,
+English (shared with Russian and Ukrainian), or search the catalog. The first
+pack also installs Silero VAD, TinyPar and TinyLID. The pack browser shows the
+compressed size on disk. Delete the last pack to remove shared files too.
+
+Auto-detect picks one installed language after release. Choose a specific
+language for a streaming Live preview. In either mode a full-context pass over
+the entire recording produces the final text. TinyASR takes the first 64
+enabled, distinct vocabulary terms in saved order, then applies the complete
+local sounds-like list. A loaded pack is evicted after five idle minutes.
+
 ## Privacy
 
-- Recorded audio and the files you transcribe are sent to the Gemini API
+- TinyASR dictation runs locally, even if recognition fails. GemVoice keeps
+  only the last failed TinyASR recording at `tinyasr/last-failed.wav` in its
+  data folder (Settings > TinyASR > Show saved recording). Remove that WAV
+  to discard it. Escape does not save audio. There is no Gemini fallback.
+- Gemini dictations and files you explicitly transcribe are sent to the Gemini API
   and nowhere else. The terms of your Gemini API tier apply to that data.
 - Silent recordings are refused locally and never sent.
 - Settings, history and vocabulary stay on your computer
@@ -207,8 +226,7 @@ The key is stored in the macOS Keychain or in Windows Credential Manager
   timings, audio levels, error codes, token counts and paste results; never
   the API key, transcript text, vocabulary or clipboard. Files rotate at 5 MB
   and are deleted after 7 days.
-- The only other network call is the update check against this repository's
-  GitHub releases.
+- Pack downloads contact Hugging Face on request. The app also checks GitHub releases for updates.
 
 ## Build from source
 
