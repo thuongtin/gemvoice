@@ -39,7 +39,7 @@ unless an issue has agreed to them beforehand:
   the MSVC Rust toolchain for the Windows port. `scripts/verify.sh` packages
   the macOS app, so run it on a Mac; on Windows run the same `nsh` and
   `cargo` checks and `scripts\windows\build-installer.ps1`.
-- [`nsh`](https://github.com/longbridge/nsh) 0.9.0 and a Rust toolchain
+- [`nsh`](https://github.com/longbridge/nsh) 0.12.0 and a Rust toolchain
   (edition 2024) with `rustfmt` and `clippy`.
 - A Gemini API key with access to `gemini-transcribe-1`, only for live checks.
   Export it as `GEMINI_API_KEY` in your shell; never write it into a file in
