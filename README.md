@@ -216,7 +216,7 @@ Requirements:
 
 - macOS 14 or later on Apple silicon, or Windows on x64 with the MSVC Rust
   toolchain.
-- [`nsh`](https://github.com/longbridge/nsh) 0.9.0 and a Rust toolchain
+- [`nsh`](https://github.com/longbridge/nsh) 0.12.0 and a Rust toolchain
   (edition 2024).
 - A Gemini API key with access to `gemini-transcribe-1` for live checks.
 
@@ -226,7 +226,7 @@ On macOS:
 nsh run                         # development run
 GEMVOICE_DATA_DIR=$(mktemp -d) nsh run  # run with a throwaway profile
 nsh build --release             # .nsh/out
-nsh package --target macos      # .nsh/out/GemVoice.app (ad hoc signed)
+nsh package --target macos --sign -  # .nsh/out/GemVoice.app (ad hoc signed)
 scripts/verify.sh               # check, clippy, tests, build, package
 ```
 

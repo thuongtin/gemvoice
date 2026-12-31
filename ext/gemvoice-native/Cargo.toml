@@ -17,7 +17,7 @@ strip = "symbols"
 [dependencies]
 async-channel = "2.5"
 gemvoice-core = { path = "../gemvoice-core" }
-nsh-core = "0.9.0"
+nsh-core = "0.12.0"
 
 [package.metadata.nsh.macos.infoPlist]
 NSMicrophoneUsageDescription = "GemVoice records your voice while you hold the dictation hotkey and sends the audio to Gemini for transcription."

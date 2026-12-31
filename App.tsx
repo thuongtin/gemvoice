@@ -82,8 +82,12 @@ function App() {
   });
   // Command-Q (and the app menu's Quit) closes the window instead of
   // quitting, so the hotkey keeps working; Quit GemVoice in the menu bar
-  // item quits for real. Logging out and shutting down still quit.
-  Application.on("quitRequest", hide);
+  // item quits for real. Logging out and shutting down still quit. Cancelling
+  // the request answers a script's quit at once (it would wait 110 s).
+  Application.on("quitRequest", () => {
+    hide();
+    Application.cancelQuitRequest();
+  });
   // Opening the app again (Dock, Finder, Spotlight) brings the window back.
   Application.on("reopen", () => show());
   // On Windows a second GemVoice.exe exits before it starts anything and

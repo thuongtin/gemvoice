@@ -220,7 +220,7 @@ Yêu cầu:
 
 - macOS 14 trở lên trên Apple silicon, hoặc Windows x64 có Rust toolchain
   MSVC.
-- [`nsh`](https://github.com/longbridge/nsh) 0.9.0 và Rust toolchain
+- [`nsh`](https://github.com/longbridge/nsh) 0.12.0 và Rust toolchain
   (edition 2024).
 - Một khóa Gemini API có quyền dùng `gemini-transcribe-1` nếu muốn chạy thử
   với API thật.
@@ -231,7 +231,7 @@ Trên macOS:
 nsh run                         # development run
 GEMVOICE_DATA_DIR=$(mktemp -d) nsh run  # run with a throwaway profile
 nsh build --release             # .nsh/out
-nsh package --target macos      # .nsh/out/GemVoice.app (ad hoc signed)
+nsh package --target macos --sign -  # .nsh/out/GemVoice.app (ad hoc signed)
 scripts/verify.sh               # check, clippy, tests, build, package
 ```
 

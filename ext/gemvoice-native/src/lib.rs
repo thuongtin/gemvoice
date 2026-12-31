@@ -18,7 +18,7 @@ use gemvoice_core::engine::Engine;
 use gemvoice_core::hotkey::Hotkey;
 use gemvoice_core::storage::Store;
 use gemvoice_core::transcribe::FILE_EXTENSIONS;
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::file_dialog::FileFilter;
 use nsh_core::prelude::*;
 
 pub use types::{
@@ -231,7 +231,7 @@ fn sync_meter(state: Signal<Status>) {
     });
 }
 
-/// nsh 0.9 spawn_future detaches its tasks. Dropping the handle alone
+/// An nsh task ends with its owner or on `cancel`. Dropping the handle alone
 /// leaves another 20 Hz interval running after every microphone session.
 fn sync_interval<T>(slot: &mut Option<T>, needed: bool, start: impl FnOnce() -> T, cancel: impl FnOnce(T)) {
     if needed {
@@ -508,12 +508,13 @@ impl GemVoice {
 
     /// Lets the user choose an audio or video file; its path, or `null`.
     pub async fn pick_audio_file() -> Result<Option<String>, String> {
-        let dialog = OpenDialog::files()
+        let picked = file_dialog()
             .filter(FileFilter::new("Audio or video", FILE_EXTENSIONS))
             .title("Choose a file to transcribe")
-            .button_label("Transcribe");
-        let picked = pick_paths(dialog).await?;
-        Ok(picked.and_then(|paths| paths.into_iter().next()).map(|p| p.to_string_lossy().into_owned()))
+            .button_label("Transcribe")
+            .open_file()
+            .await?;
+        Ok(picked.map(|p| p.to_string_lossy().into_owned()))
     }
 
     /// Starts transcribing `path`; `diarize` picks timestamps and speakers
@@ -531,9 +532,8 @@ impl GemVoice {
     /// the saved path, or `null` when cancelled.
     pub async fn export_text(text: String, file_name: String) -> Result<Option<String>, String> {
         let extension = file_name.rsplit_once('.').map(|(_, e)| e.to_owned()).unwrap_or_else(|| "txt".into());
-        let dialog =
-            SaveDialog::new().file_name(file_name).filter(FileFilter::new(extension.to_uppercase(), [extension]));
-        let Some(path) = pick_save_path(dialog).await? else {
+        let dialog = file_dialog().file_name(file_name).filter(FileFilter::new(extension.to_uppercase(), [extension]));
+        let Some(path) = dialog.save_file().await? else {
             return Ok(None);
         };
         let shown = path.to_string_lossy().into_owned();
