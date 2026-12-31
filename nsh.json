@@ -1,9 +1,17 @@
 {
   "name": "GemVoice",
   "id": "com.thuongtin.gemvoice",
-  "version": "0.3.9",
-  "build": 18,
+  "version": "0.3.10",
+  "build": 19,
   "icon": "assets/AppIcon.png",
+  "macos": {
+    "infoPlist": {
+      "NSMicrophoneUsageDescription": "GemVoice records your voice while you hold the dictation hotkey and sends the audio to Gemini for transcription."
+    },
+    "entitlements": {
+      "com.apple.security.device.audio-input": true
+    }
+  },
   "updater": {
     "github": "thuongtin/gemvoice",
     "publicKey": "7Md5wfszH5SNCequMflm8ZJqWkGrxRs4nRndCAvpsYE="
