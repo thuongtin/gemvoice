@@ -13,7 +13,12 @@
 2. Punctuation only, no behavior change: the U+2014 character, which the GemVoice
    repository does not allow, is written as `-` in comments and `Cargo.toml` and as
    `\u{2014}` in character literals (`context.rs`, `model.rs`, `text.rs`, `tinypar.rs`).
-3. `Cargo.toml`: the `readme` key is dropped.
+3. `Cargo.toml`: the `readme` key is dropped and an empty `[workspace]` is added,
+   because the manifest at the repository root is not a workspace.
+
+4. `src/model.rs`: `LangInfo::code0`, read only by the C API, is compiled with the
+   `c-api` feature only. Cargo shows warnings for a path dependency, and this one
+   would otherwise appear in every build.
 
 ## Updating
 

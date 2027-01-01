@@ -16,7 +16,7 @@ echo "== nsh test"
 nsh test
 
 echo "== cargo test (ext/gemvoice-core)"
-(cd ext/gemvoice-core && cargo test)
+(cd ext/gemvoice-core && cargo test && cargo test -p tinyasr --lib context)
 
 echo "== nsh build --release"
 nsh build --release

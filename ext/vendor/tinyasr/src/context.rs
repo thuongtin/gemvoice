@@ -17,8 +17,17 @@ use alloc::vec::Vec;
 /// (strong enough to rescue rare / cross-script words without crowding out true paths).
 pub const DEFAULT_CONTEXT_SCORE: f32 = 1.3;
 
-/// Maximum number of extracted phrases kept in a context graph.
+/// Maximum number of phrases extracted from raw text sources.
 const MAX_PHRASES: usize = 32;
+
+/// Maximum number of explicit phrases [`ContextGraph::from_phrases`] takes; the rest are dropped.
+pub const MAX_CONTEXT_PHRASES: usize = 1000;
+/// Casing variants added per phrase: as written, lowercase, title case.
+const VARIANTS: usize = 3;
+/// Longest token sequence biased; longer and single-token encodings are skipped.
+const MAX_PHRASE_TOKENS: usize = 12;
+// Node ids are u16: every phrase at its longest in every variant must still fit.
+const _: () = assert!(MAX_CONTEXT_PHRASES * VARIANTS * MAX_PHRASE_TOKENS < u16::MAX as usize);
 
 #[derive(Clone, Debug)]
 struct Node {
@@ -54,13 +63,13 @@ impl ContextGraph {
         let score = if score > 0.0 && score.is_finite() { score } else { DEFAULT_CONTEXT_SCORE };
         let bpe = BpeEncoder::new(pieces, allowed_ids);
         let mut seqs: Vec<Vec<u32>> = Vec::new();
-        for &raw in phrases.iter().take(MAX_PHRASES * 2) {
+        for &raw in phrases.iter().take(MAX_CONTEXT_PHRASES) {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
             }
             // Add original casing, lowercase, and title-case variants so cased models match mid-sentence & sentence-start.
-            let mut variants: Vec<String> = Vec::with_capacity(3);
+            let mut variants: Vec<String> = Vec::with_capacity(VARIANTS);
             variants.push(String::from(trimmed));
             let lower = to_lower(trimmed);
             if lower != trimmed {
@@ -72,7 +81,7 @@ impl ContextGraph {
             }
             for v in variants {
                 if let Some(ids) = bpe.encode_phrase(&v) {
-                    if ids.len() >= 2 && ids.len() <= 12 && !seqs.contains(&ids) {
+                    if ids.len() >= 2 && ids.len() <= MAX_PHRASE_TOKENS && !seqs.contains(&ids) {
                         seqs.push(ids);
                     }
                 }
@@ -578,6 +587,74 @@ mod tests {
             let _ = cg.step(u16::MAX, u32::MAX);
             let _ = cg.delta(u16::MAX, u32::MAX);
             let _ = cg.finalize(u16::MAX);
+        }
+    }
+
+    /// A character per token (`a`..`z` after a word start), so distinct words give distinct sequences.
+    fn letter_pieces() -> (Vec<String>, Vec<u32>) {
+        let mut pieces: Vec<String> = vec![String::from("<blk>"), String::from("\u{2581}")];
+        pieces.extend(('a'..='z').map(String::from));
+        // The end-of-utterance id is never encoded, so give it a filler piece.
+        pieces.insert(crate::text::EOU_TOKEN as usize, String::from("<eou>"));
+        let allowed = (1..pieces.len() as u32).collect();
+        (pieces, allowed)
+    }
+
+    /// `length` letters, unique per `i` (the last three spell `i` in base 26).
+    fn word(i: usize, length: usize) -> String {
+        let letter = |n: usize| char::from(b'a' + (n % 26) as u8);
+        let mut out: String = (0..length - 3).map(|k| letter(i * 7 + k * 11)).collect();
+        out.extend([letter(i / 676), letter(i / 26), letter(i)]);
+        out
+    }
+
+    /// The bonus the graph gives `phrase` when the decoder emits exactly its tokens.
+    fn bonus(graph: &ContextGraph, pieces: &[String], allowed: &[u32], phrase: &str) -> f32 {
+        let ids = BpeEncoder::new(pieces, allowed).encode_phrase(phrase).unwrap();
+        let (mut state, mut total) = (0, 0.0);
+        for id in ids {
+            let (next, delta) = graph.step(state, id);
+            state = next;
+            total += delta;
+        }
+        total + graph.finalize(state)
+    }
+
+    #[test]
+    fn explicit_phrases_are_biased_up_to_the_limit_in_order() {
+        let (pieces, allowed) = letter_pieces();
+        for count in [65, MAX_CONTEXT_PHRASES, MAX_CONTEXT_PHRASES + 200] {
+            let words: Vec<String> = (0..count).map(|i| word(i, 6)).collect();
+            let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+            let graph = ContextGraph::from_phrases(&pieces, &allowed, &refs, 1.0).unwrap();
+            for (i, w) in words.iter().enumerate() {
+                let expected = if i < MAX_CONTEXT_PHRASES { 7.0 } else { 0.0 };
+                let got = bonus(&graph, &pieces, &allowed, w);
+                // A dropped word may still share a prefix, which is refunded in full.
+                assert!((got - expected).abs() < 1e-3, "{count} phrases, #{i}: {got}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_longest_variants_of_a_full_list_fit_u16_node_ids() {
+        // Add uppercase letters so all three casing variants encode.
+        let (mut pieces, _) = letter_pieces();
+        pieces.extend(('A'..='Z').map(String::from));
+        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+        // Mixed case, 11 letters plus the word start: 12 tokens, and three distinct variants.
+        let words: Vec<String> = (0..MAX_CONTEXT_PHRASES)
+            .map(|i| {
+                let w = word(i, 11);
+                format!("{}{}", &w[..10], w[10..].to_uppercase())
+            })
+            .collect();
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        let graph = ContextGraph::from_phrases(&pieces, &allowed, &refs, 1.0).unwrap();
+        assert!(graph.nodes.len() < u16::MAX as usize);
+        let last = &words[MAX_CONTEXT_PHRASES - 1];
+        for form in [last.clone(), to_lower(last), title_case(&to_lower(last))] {
+            assert!((bonus(&graph, &pieces, &allowed, &form) - 12.0).abs() < 1e-3, "{form}");
         }
     }
 

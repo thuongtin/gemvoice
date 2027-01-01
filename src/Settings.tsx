@@ -288,7 +288,7 @@ function ContextCard() {
   return (
     <Card title="Dictation context">
       {prefs()?.tinyAsr ? (
-        <Text class="text-sm text-ink-2">TinyASR uses the first 64 enabled terms and all local replacements. Field hints and formatting rules apply to Gemini only.</Text>
+        <Text class="text-sm text-ink-2">TinyASR favors your enabled terms and applies all local replacements. Field hints and formatting rules apply to Gemini only.</Text>
       ) : null}
       <Toggle
         label="Use surrounding text context"

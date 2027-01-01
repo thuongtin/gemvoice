@@ -9,6 +9,9 @@ keywords = ["speech-to-text", "asr", "speech-recognition", "transcription", "aud
 repository = "https://github.com/dkaraush/tinyasr"
 include = ["src/**", "include/**", "Cargo.toml", "LICENSE"]
 
+# Its own root: the repository root manifest is not a workspace.
+[workspace]
+
 [lib]
 crate-type = ["rlib", "staticlib"]
 
