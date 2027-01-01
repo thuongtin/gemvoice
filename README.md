@@ -202,9 +202,10 @@ With multiple languages (even in one pack), Auto-detect previews the first
 speech, checks again with more audio and can revise its guess. A short clip
 may finish before words appear. After release Auto-detect runs independently
 of the preview. In either mode a full-context pass over
-the entire recording produces the final text. TinyASR takes the first 64
-enabled, distinct vocabulary terms in saved order, then applies the complete
-local sounds-like list. A loaded pack is evicted after five idle minutes.
+the entire recording produces the final text. TinyASR favors every enabled,
+distinct vocabulary term (up to 1000, in saved order), then applies the complete
+local sounds-like list. A term the model writes as a single token is not
+favored. A loaded pack is evicted after five idle minutes.
 
 ## Privacy
 

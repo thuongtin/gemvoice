@@ -54,7 +54,7 @@ impl Cache {
 }
 
 fn phrases(terms: &[String]) -> Vec<&str> {
-    terms.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).take(64).collect()
+    terms.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).take(tinyasr::MAX_CONTEXT_PHRASES).collect()
 }
 
 fn append(text: &mut String, words: &[Word]) {
@@ -466,11 +466,12 @@ mod tests {
     }
 
     #[test]
-    fn context_is_the_first_64_nonempty_terms_in_order() {
+    fn context_is_every_nonempty_term_up_to_the_vocabulary_limit_in_order() {
+        const { assert!(tinyasr::MAX_CONTEXT_PHRASES == crate::vocab::MAX_TERMS) };
         let mut terms = vec![String::new()];
-        terms.extend((0..100).map(|i| format!(" term{i} ")));
+        terms.extend((0..1200).map(|i| format!(" term{i} ")));
         let list = phrases(&terms);
-        assert_eq!((list.len(), list[0], list[63]), (64, "term0", "term63"));
+        assert_eq!((list.len(), list[0], list[64], list[999]), (1000, "term0", "term64", "term999"));
     }
     #[test]
     fn preview_backpressure_is_bounded_and_visible() {

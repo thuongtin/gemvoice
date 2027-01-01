@@ -200,8 +200,9 @@ Khóa được lưu trong Keychain của macOS hoặc Credential Manager của W
   cài một ngôn ngữ. Với nhiều ngôn ngữ, Auto-detect nghe đoạn đầu, kiểm
   tra lại khi có thêm tiếng nói và nhận diện độc lập sau khi thả phím.
   Câu ngắn có thể kết thúc trước khi hiện chữ xem trước. Kết quả cuối
-  dùng toàn bộ bản ghi, 64 thuật ngữ đang bật đầu tiên theo thứ tự lưu
-  sau khi lọc trùng và tất cả quy tắc thay thế cục bộ.
+  dùng toàn bộ bản ghi, ưu tiên mọi thuật ngữ đang bật (tối đa 1000,
+  theo thứ tự lưu, sau khi lọc trùng) và áp dụng tất cả quy tắc thay thế
+  cục bộ. Thuật ngữ mà mô hình viết bằng một token thì không được ưu tiên.
 - Khi TinyASR gặp lỗi, chỉ bản ghi lỗi gần nhất được giữ trong thư mục dữ
   liệu tại `tinyasr/last-failed.wav`. Mở Settings > TinyASR > Show saved
   recording để tìm hoặc xóa file. Nhấn Escape để hủy mà không lưu.
